@@ -303,3 +303,106 @@ fn the_reserved_key_sweep_changes_the_revision_but_not_updated_at() {
     assert_eq!(after["text_projection_revision"], Value::Null);
     assert_eq!(store.strip_stale_frontmatter_keys(&strip).unwrap(), 0);
 }
+
+fn lag(store: &Store, value: Value) -> Result<ExtractionLagCounts> {
+    store.read_extraction_lag_counts(&serde_json::from_value(value).unwrap())
+}
+
+#[test]
+fn the_lag_counts_keep_guests_live_but_not_stale_and_refuse_a_bad_version() {
+    let dir = TempDir::new("extraction-lag");
+    let store = open(&dir);
+    source(&store, "guest-text", json!({"guest": "true"}));
+    put(&store, "notes/stale");
+    let blocked = put(&store, "notes/blocked");
+    put_in(&store, "notes/q", json!({"quarantine": true}), None);
+    put_in(&store, "notes/g", json!({}), Some("guest-text"));
+    block(
+        &store,
+        json!([{"slug": "notes/blocked", "source_id": "default", "revision": blocked["knowledge_revision"]}]),
+    )
+    .unwrap();
+    let counts = |total, stale, attendance_blocked| ExtractionLagCounts {
+        total,
+        stale,
+        attendance_blocked,
+        held: 0,
+    };
+    let version = json!({"versionTs": FRESH, "attendance": true, "held": true});
+    assert_eq!(lag(&store, version.clone()).unwrap(), counts(3, 1, 1));
+    assert_eq!(
+        lag(&store, json!({"versionTs": FRESH, "guests": false})).unwrap(),
+        counts(3, 3, 0)
+    );
+    // A guest source counts its own live pages, none of them stale.
+    assert_eq!(
+        lag(
+            &store,
+            json!({"sourceId": "guest-text", "attendance": true})
+        )
+        .unwrap(),
+        counts(1, 0, 0)
+    );
+    // The counts survive a reopen; the store keeps no lag state of its own.
+    drop(store);
+    let store = open(&dir);
+    assert_eq!(lag(&store, version).unwrap(), counts(3, 1, 1));
+    let err = lag(&store, json!({"versionTs": "not a time"})).unwrap_err();
+    assert_eq!(err.code, INVALID_ARGUMENT);
+}
+
+#[test]
+fn the_comparison_read_returns_the_three_stored_columns_and_skips_pages_that_do_not_exist() {
+    let dir = TempDir::new("extraction-comparison-read");
+    let store = open(&dir);
+    let a = put(&store, "notes/a");
+    let revision = a["knowledge_revision"].as_str().unwrap().to_string();
+    put(&store, "notes/b");
+    let refs = |names: &[&str]| -> Vec<ComparisonRef> {
+        names
+            .iter()
+            .map(|n| ComparisonRef {
+                slug: n.to_string(),
+                source_id: "default".to_string(),
+            })
+            .collect()
+    };
+
+    // Nothing stamped: every column is null, and a page that does not exist has no row.
+    let rows = store
+        .read_page_comparison_columns(&refs(&["notes/a", "notes/none"]))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["slug"], "notes/a");
+    assert!(rows[0]["links_extracted_at"].is_null());
+    assert!(rows[0]["links_attendance_blocked_revision"].is_null());
+    assert!(rows[0]["embedding_signature"].is_null());
+
+    // The stamps read back as written: microseconds as text, the revision, the signature.
+    stamp(
+        &store,
+        json!([{"slug": "notes/b", "source_id": "default"}]),
+        FRESH,
+    );
+    block(
+        &store,
+        json!([{"slug": "notes/a", "source_id": "default", "revision": revision}]),
+    )
+    .unwrap();
+    let options: gbrain_store::embeddings::SignatureOptions =
+        serde_json::from_value(json!({"signature": "model-a:1536"})).unwrap();
+    store
+        .set_page_embedding_signature("notes/a", &options)
+        .unwrap();
+    let rows = store
+        .read_page_comparison_columns(&refs(&["notes/a", "notes/b"]))
+        .unwrap();
+    assert_eq!(
+        rows[0]["links_attendance_blocked_revision"],
+        revision.as_str()
+    );
+    assert_eq!(rows[0]["embedding_signature"], "model-a:1536");
+    assert!(rows[0]["links_extracted_at"].is_null());
+    assert_eq!(rows[1]["links_extracted_at"], "4070908800000000"); // 2099-01-01T00:00:00Z
+    assert!(rows[1]["links_attendance_blocked_revision"].is_null());
+}

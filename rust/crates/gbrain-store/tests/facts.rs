@@ -5,8 +5,8 @@ mod memory_env;
 use gbrain_store::env::iso;
 use gbrain_store::error::{CONSTRAINT_VIOLATION, INVALID_ARGUMENT};
 use gbrain_store::facts::{
-    DuplicateQuery, ExpireFactArgs, FactQuery, InsertFactArgs, InsertFactsArgs, PageDeleteArgs,
-    SupersessionQuery, TrajectoryQuery,
+    DuplicateQuery, ExpireFactArgs, ExpireFactUntilArgs, FactQuery, InsertFactArgs,
+    InsertFactsArgs, PageDeleteArgs, SupersessionQuery, TrajectoryQuery,
 };
 use memory_env::{T0, brain};
 use serde_json::{Value, json};
@@ -172,6 +172,54 @@ fn supersede_and_expire_close_the_old_fact() {
             .unwrap()
     );
     assert!(by_entity(&b, "people/bob", json!({})).is_empty());
+}
+
+#[test]
+fn expire_until_ends_at_the_given_time_else_at_the_rows_own_end_or_now() {
+    let b = brain("facts-expire-until");
+    let open = insert(
+        &b,
+        json!({ "fact": "open", "entity_slug": "people/x", "source": "s", "valid_from": iso(T0 - 10 * DAY) }),
+    );
+    let given = insert(
+        &b,
+        json!({ "fact": "given", "entity_slug": "people/x", "source": "s", "valid_from": iso(T0 - 10 * DAY) }),
+    );
+    let ended = insert(
+        &b,
+        json!({ "fact": "ended", "entity_slug": "people/x", "source": "s", "valid_from": iso(T0 - 10 * DAY), "valid_until": iso(T0 - 2 * DAY) }),
+    );
+    let future = insert(
+        &b,
+        json!({ "fact": "future", "entity_slug": "people/x", "source": "s", "valid_from": iso(T0 + 5 * DAY) }),
+    );
+    b.clock.advance(1_000);
+    let now = iso(T0 + 1_000);
+    let expire = |id: u64, until: Value| {
+        b.expire_fact_until(&args::<ExpireFactUntilArgs>(
+            json!({ "id": id, "until": until }),
+        ))
+    };
+    assert!(expire(open, Value::Null).unwrap());
+    assert!(expire(given, json!("2026-06-01T00:00:00.000Z")).unwrap());
+    assert!(expire(ended, Value::Null).unwrap());
+    assert!(expire(future, Value::Null).unwrap());
+    // Idempotent-as-false: an expired row and a missing id change nothing.
+    assert!(!expire(given, json!("2027-01-01T00:00:00.000Z")).unwrap());
+    assert!(!expire(99, Value::Null).unwrap());
+    assert_eq!(
+        expire(open, json!("June 1")).unwrap_err().code,
+        INVALID_ARGUMENT
+    );
+    let rows = by_entity(&b, "people/x", json!({ "activeOnly": false }));
+    let row = |fact: &str| rows.iter().find(|r| r["fact"] == fact).unwrap().clone();
+    for fact in ["open", "given", "ended", "future"] {
+        assert_eq!(row(fact)["expired_at"], now, "{fact}");
+    }
+    assert_eq!(row("open")["valid_until"], now);
+    assert_eq!(row("given")["valid_until"], "2026-06-01T00:00:00.000000Z");
+    assert_eq!(row("ended")["valid_until"], iso(T0 - 2 * DAY));
+    assert_eq!(row("future")["valid_until"], iso(T0 + 5 * DAY));
 }
 
 #[test]
@@ -710,7 +758,7 @@ fn exclude_private_hides_rows_the_private_provenance_policy_hides() {
     batch(&b, Value::Array(rows));
     let all = by_entity(&b, "subject", json!({}));
     assert_eq!(all.len(), 7);
-    let policy = json!({ "honorAliases": true, "entityPrivacy": true, "ownerOnly": "lineage" });
+    let policy = json!({ "honorAliases": true, "entityPrivacy": true, "ownerOnly": "fn" });
     let kept = by_entity(&b, "subject", json!({ "excludePrivate": policy }));
     let mut kept = facts(&kept);
     kept.sort_unstable();
@@ -718,14 +766,14 @@ fn exclude_private_hides_rows_the_private_provenance_policy_hides() {
     let no_alias = by_entity(
         &b,
         "subject",
-        json!({ "excludePrivate": { "honorAliases": false, "entityPrivacy": true, "ownerOnly": "lineage" } }),
+        json!({ "excludePrivate": { "honorAliases": false, "entityPrivacy": true, "ownerOnly": "fn" } }),
     );
     assert!(facts(&no_alias).contains(&"notes/alias"));
     let entity = |entity_privacy: bool| {
         facts(&by_entity(
             &b,
             "people/private-entity",
-            json!({ "excludePrivate": { "honorAliases": true, "entityPrivacy": entity_privacy, "ownerOnly": "lineage" } }),
+            json!({ "excludePrivate": { "honorAliases": true, "entityPrivacy": entity_privacy, "ownerOnly": "fn" } }),
         ))
         .len()
     };
@@ -741,4 +789,485 @@ fn pages_rows(rows: &[(&str, &str)]) -> Vec<Value> {
                     "entity_slug": entity, "source": "fence", "visibility": "world" })
         })
         .collect()
+}
+
+#[test]
+fn brain_maturity_counts_unexpired_facts_in_every_source() {
+    let b = brain("facts-maturity");
+    let empty = b.read_brain_maturity().unwrap();
+    assert_eq!(
+        (empty["pages"].clone(), empty["facts"].clone()),
+        (json!(0), json!(0))
+    );
+    insert(
+        &b,
+        json!({ "fact": "Kept", "source": "chat", "valid_from": "2026-01-01T00:00:00.000Z" }),
+    );
+    let gone = insert(
+        &b,
+        json!({ "fact": "Gone", "source": "chat", "valid_from": "2026-01-01T00:00:00.000Z" }),
+    );
+    assert!(
+        b.expire_fact(&args::<ExpireFactArgs>(json!({ "id": gone })))
+            .unwrap()
+    );
+    let after = b.read_brain_maturity().unwrap();
+    assert_eq!(after["facts"], json!(1));
+    // The default source dates the brain before any page exists.
+    assert_eq!(after["since"], empty["since"]);
+    assert!(after["since"].is_string());
+}
+
+#[test]
+fn a_widening_record_admits_own_member_and_granted_open_private_facts_only() {
+    let b = brain("facts-visibility-widening");
+    let pages = [
+        ("notes/open", json!({})),
+        ("notes/private", json!({ "visibility": "private" })),
+        (
+            "notes/quarantined",
+            json!({ "quarantine": { "reason": "x" } }),
+        ),
+        (
+            "memory/members/alice-example",
+            json!({ "readable_by": ["member:alice-example"] }),
+        ),
+        (
+            "memory/members/bob-example",
+            json!({ "readable_by": ["member:bob-example"] }),
+        ),
+    ];
+    for (slug, frontmatter) in pages {
+        let page: gbrain_store::pages::PageInput = args(json!({
+            "type": "note", "title": slug, "compiled_truth": "x", "frontmatter": frontmatter }));
+        b.put_page(slug, &page, &args(json!({}))).unwrap();
+    }
+    let rows = [
+        ("world", Some("notes/open"), "fence", "world"),
+        (
+            "own member",
+            Some("memory/members/alice-example"),
+            "fence",
+            "private",
+        ),
+        (
+            "other member",
+            Some("memory/members/bob-example"),
+            "fence",
+            "private",
+        ),
+        ("granted", Some("notes/open"), "fence", "private"),
+        ("private holding", Some("notes/private"), "fence", "private"),
+        (
+            "quarantined holding",
+            Some("notes/quarantined"),
+            "fence",
+            "private",
+        ),
+        ("missing holding", Some("notes/gone"), "fence", "private"),
+        ("unpaged", None, "fence", "private"),
+        (
+            "transcript",
+            Some("notes/open"),
+            "transcript:chat",
+            "private",
+        ),
+    ];
+    let rows: Vec<Value> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (fact, slug, source, visibility))| {
+            json!({ "row_num": i + 1, "fact": fact, "entity_slug": "subject", "source_markdown_slug": slug,
+                    "source": source, "visibility": visibility })
+        })
+        .collect();
+    batch(&b, Value::Array(rows));
+    let policy = json!({ "honorAliases": true, "entityPrivacy": true, "identity": ["member:alice-example"] });
+    let read = |widen: Value| {
+        let mut kept = facts(&by_entity(
+            &b,
+            "subject",
+            json!({ "visibility": ["world"], "widen": widen }),
+        ))
+        .into_iter()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+        kept.sort_unstable();
+        kept
+    };
+    assert_eq!(read(Value::Null), ["world"]);
+    assert_eq!(
+        read(json!({ "member": "alice-example", "memberPagePolicy": policy })),
+        ["own member", "world"]
+    );
+    assert_eq!(
+        read(json!({ "privateFactSources": ["default"] })),
+        ["granted", "world"]
+    );
+    assert_eq!(read(json!({ "privateFactSources": ["other"] })), ["world"]);
+    // The member page policy still judges the page: an identity its readers do not name hides it.
+    let stranger = json!({ "honorAliases": true, "entityPrivacy": true, "identity": ["member:carol-example"] });
+    assert_eq!(
+        read(json!({ "member": "alice-example", "memberPagePolicy": stranger })),
+        ["world"]
+    );
+    // A list that names private is never narrowed by the record.
+    let both = by_entity(
+        &b,
+        "subject",
+        json!({ "visibility": ["world", "private"], "widen": { "privateFactSources": [] } }),
+    );
+    assert_eq!(both.len(), 9);
+    // findTrajectory's world-only read widens the same way.
+    let trajectory = |widen: Value| {
+        let points = b
+            .find_trajectory(&args::<TrajectoryQuery>(json!({ "sourceIds": ["default"],
+                "entitySlug": "subject", "worldOnly": true, "widen": widen, "limit": 50 })))
+            .unwrap();
+        let mut kept: Vec<String> = points
+            .iter()
+            .map(|p| p["text"].as_str().unwrap().to_string())
+            .collect();
+        kept.sort_unstable();
+        kept
+    };
+    assert_eq!(trajectory(Value::Null), ["world"]);
+    assert_eq!(
+        trajectory(json!({ "member": "alice-example", "memberPagePolicy": policy })),
+        ["own member", "world"]
+    );
+    assert_eq!(
+        trajectory(json!({ "privateFactSources": ["default"] })),
+        ["granted", "world"]
+    );
+    // The fact relevance pool's world-only rule widens the same way.
+    let pool = |widen: Value| {
+        let rows = b
+            .list_facts_for_relevance(&args::<gbrain_store::facts::trust::RelevanceQuery>(json!({
+                "arm": "entity", "limit": 50,
+                "entity": { "sourceId": "default", "slug": "subject" },
+                "pool": { "sourceIds": ["default"], "worldOnly": true, "widen": widen } })))
+            .unwrap();
+        let mut kept: Vec<String> = rows
+            .iter()
+            .map(|r| r["fact"].as_str().unwrap().to_string())
+            .collect();
+        kept.sort_unstable();
+        kept
+    };
+    assert_eq!(pool(Value::Null), trajectory(Value::Null));
+    assert_eq!(
+        pool(json!({ "member": "alice-example", "memberPagePolicy": policy })),
+        ["own member", "world"]
+    );
+    assert_eq!(
+        pool(json!({ "privateFactSources": ["default"] })),
+        ["granted", "world"]
+    );
+    // listSupersessions widens the same way.
+    batch(
+        &b,
+        json!([
+            { "row_num": 20, "fact": "granted old", "entity_slug": "subject", "source_markdown_slug": "notes/open",
+              "source": "fence", "visibility": "private", "superseded_by_row": 21 },
+            { "row_num": 21, "fact": "granted new", "entity_slug": "subject", "source_markdown_slug": "notes/open",
+              "source": "fence", "visibility": "private" },
+        ]),
+    );
+    let sup = |widen: Value| {
+        let rows = b
+            .list_supersessions(&args::<SupersessionQuery>(
+                json!({ "sourceId": "default", "limit": 50, "visibility": ["world"], "widen": widen }),
+            ))
+            .unwrap();
+        facts(&rows)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sup(json!({ "privateFactSources": ["default"] })),
+        ["granted old"]
+    );
+    assert!(sup(Value::Null).is_empty());
+}
+
+/// `labelledOnlyFactSql`: a labelled-only caller reads a fact only on its own member page, while that page names it.
+/// The entity and holding pages are judged without the conjunct, and with lineage on the own page is still read.
+#[test]
+fn a_labelled_only_caller_reads_a_fact_only_on_its_own_member_page() {
+    let b = brain("facts-labelled-own-page");
+    let pages = [
+        (
+            "memory/members/carol",
+            json!({ "readable_by": ["member:carol"] }),
+        ),
+        (
+            "memory/members/dana",
+            json!({ "readable_by": ["member:dana"] }),
+        ),
+        ("memory/members/erin", json!({})),
+        ("open/plain", json!({})),
+    ];
+    for (slug, frontmatter) in pages {
+        let page: gbrain_store::pages::PageInput = args(json!({
+            "type": "note", "title": slug, "compiled_truth": "x", "frontmatter": frontmatter }));
+        b.put_page(slug, &page, &args(json!({}))).unwrap();
+    }
+    batch(
+        &b,
+        Value::Array(pages_rows(&[
+            ("memory/members/carol", "subject"),
+            ("memory/members/dana", "subject"),
+            ("memory/members/erin", "subject"),
+            ("open/plain", "subject"),
+        ])),
+    );
+    let read = |member: Option<&str>, lineage: bool, member_page: &str| {
+        let mut policy = json!({
+            "honorAliases": true, "entityPrivacy": true, "ownerOnly": "fn",
+            "identity": ["member:carol"], "memberPage": member_page,
+            "labelledOnly": { "identity": ["member:carol"], "satisfiedRuleIds": [], "lineage": lineage },
+        });
+        if let Some(member) = member {
+            policy["labelledOnly"]["member"] = json!(member);
+        }
+        let q: FactQuery = args(
+            json!({ "sourceId": "default", "entitySlug": "subject", "activeOnly": true, "limit": 50, "excludePrivate": policy }),
+        );
+        b.list_facts_by_entity(&q)
+    };
+    // The caller reads the fact on its own member page, which names it, and on no other page.
+    assert_eq!(
+        facts(&read(Some("carol"), false, "memory/members/carol").unwrap()),
+        ["memory/members/carol"]
+    );
+    // Another member's page, a page that names nobody, and an open page are never the caller's own page.
+    assert!(
+        read(Some("dana"), false, "memory/members/dana")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        read(Some("erin"), false, "memory/members/erin")
+            .unwrap()
+            .is_empty()
+    );
+    // No member (or one that is not a member id) reads as FALSE: no fact passes.
+    assert!(
+        read(None, false, "memory/members/carol")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        read(Some("Not A Member"), false, "memory/members/carol")
+            .unwrap()
+            .is_empty()
+    );
+    // With lineage on the own page is read as before, and a page that names nobody is still not read.
+    assert_eq!(
+        facts(&read(Some("carol"), true, "memory/members/carol").unwrap()),
+        ["memory/members/carol"]
+    );
+}
+
+/// A member's fact read with `access.members_read_lineage` on (row 32e-b-4), as the TypeScript member sends it
+/// (`provenanceLineage`, `ownerRead`, `callerRecord`): the first form's provenance page is judged by the member's lineage,
+/// the second form's by the plain policy, and a labelled-only member also reads a fact on a page that names it or whose
+/// every origin does. Another member's page and a derived page with a null origin are never read.
+#[test]
+fn a_member_reads_a_fact_by_its_provenance_page_under_lineage() {
+    let b = brain("facts-lineage-provenance");
+    let pages: [(&str, &str, Value); 8] = [
+        (
+            "note",
+            "memory/members/carol",
+            json!({ "readable_by": ["member:carol"] }),
+        ),
+        (
+            "note",
+            "memory/members/bob",
+            json!({ "readable_by": ["member:bob"] }),
+        ),
+        ("note", "open/plain", json!({})),
+        (
+            "note",
+            "open/origin-carol",
+            json!({ "readable_by": ["member:carol"] }),
+        ),
+        (
+            "note",
+            "open/origin-dana",
+            json!({ "readable_by": ["member:dana"] }),
+        ),
+        (
+            "atom",
+            "walk/atom-carol",
+            json!({ "visibility": "world", "source_slug": "open/origin-carol" }),
+        ),
+        (
+            "atom",
+            "walk/atom-dana",
+            json!({ "visibility": "world", "source_slug": "open/origin-dana" }),
+        ),
+        (
+            "note",
+            "walk/null-mix",
+            json!({ "visibility": "world", "derived_from": ["open/origin-carol.md", null] }),
+        ),
+    ];
+    for (kind, slug, frontmatter) in &pages {
+        let page: gbrain_store::pages::PageInput = args(json!({
+            "type": kind, "title": slug, "compiled_truth": "x", "frontmatter": frontmatter }));
+        b.put_page(slug, &page, &args(json!({}))).unwrap();
+    }
+    let held: Vec<(&str, &str)> = pages
+        .iter()
+        .map(|(_, slug, _)| (*slug, "subject"))
+        .collect();
+    batch(&b, Value::Array(pages_rows(&held)));
+    let read = |who: &str, labelled: bool, first_form: bool, coverage: Value| {
+        let mut policy = json!({
+            "honorAliases": true, "entityPrivacy": true, "ownerOnly": "fn",
+            "identity": [format!("member:{who}")], "ownerRead": true, "callerRecord": true,
+            "provenanceLineage": first_form, "folderCoverage": coverage,
+        });
+        if first_form {
+            policy["memberPage"] = json!(format!("memory/members/{who}"));
+        }
+        if labelled {
+            policy["labelledOnly"] = json!({ "identity": [format!("member:{who}")], "satisfiedRuleIds": [], "lineage": true, "member": who });
+        }
+        let q: FactQuery = args(
+            json!({ "sourceId": "default", "entitySlug": "subject", "activeOnly": true, "limit": 50, "excludePrivate": policy }),
+        );
+        let mut seen: Vec<String> = facts(&b.list_facts_by_entity(&q).unwrap())
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        seen.sort();
+        seen
+    };
+    let none = json!([]);
+    // Carol, labelled-only: her own page, the page that names her, and the atom whose origin does.
+    assert_eq!(
+        read("carol", true, true, none.clone()),
+        [
+            "memory/members/carol",
+            "open/origin-carol",
+            "walk/atom-carol"
+        ]
+    );
+    // Dana, ordinary, first form: the open page and the atom whose origin names her; not another member's page, an origin that names
+    // someone else, or the derived page with a null origin.
+    assert_eq!(
+        read("dana", false, true, none.clone()),
+        ["open/origin-dana", "open/plain", "walk/atom-dana"]
+    );
+    // Dana, second form: the plain policy hides every page that names readers and every page derived from one.
+    assert_eq!(read("dana", false, false, none.clone()), ["open/plain"]);
+    // A pending prefix in the caller's record hides a page under it, whoever reads.
+    let pending = json!([{ "source_id": "default", "prefix": "walk/" }]);
+    assert_eq!(
+        read("carol", true, true, pending.clone()),
+        ["memory/members/carol", "open/origin-carol"]
+    );
+    assert_eq!(
+        read("dana", false, true, pending),
+        ["open/origin-dana", "open/plain"]
+    );
+}
+
+/// A labelled-only member under lineage whose `member` is absent or malformed: the own-page arm reads `FALSE`, but a provenance page that
+/// names the caller (or an atom whose origin does) is still read, because that arm tests the page and not the member id. A fact with no
+/// provenance page has none to name the caller, so a labelled-only lineage read denies it while an ordinary lineage read allows it.
+#[test]
+fn a_labelled_lineage_read_without_a_member_reads_by_page_labels_and_never_an_unpaged_fact() {
+    let b = brain("facts-lineage-no-member");
+    let pages: [(&str, &str, Value); 5] = [
+        (
+            "note",
+            "memory/members/carol",
+            json!({ "readable_by": ["member:carol"] }),
+        ),
+        ("note", "open/plain", json!({})),
+        (
+            "note",
+            "open/origin-carol",
+            json!({ "readable_by": ["member:carol"] }),
+        ),
+        (
+            "atom",
+            "walk/atom-carol",
+            json!({ "visibility": "world", "source_slug": "open/origin-carol" }),
+        ),
+        (
+            "note",
+            "walk/note-carol",
+            json!({ "visibility": "world", "derived_from": ["open/origin-carol.md"] }),
+        ),
+    ];
+    for (kind, slug, frontmatter) in &pages {
+        let page: gbrain_store::pages::PageInput = args(json!({
+            "type": kind, "title": slug, "compiled_truth": "x", "frontmatter": frontmatter }));
+        b.put_page(slug, &page, &args(json!({}))).unwrap();
+    }
+    let held: Vec<(&str, &str)> = pages
+        .iter()
+        .map(|(_, slug, _)| (*slug, "subject"))
+        .collect();
+    batch(&b, Value::Array(pages_rows(&held)));
+    // A fact with no provenance page at all.
+    insert(
+        &b,
+        json!({ "fact": "unpaged", "entity_slug": "subject", "source": "chat", "visibility": "world" }),
+    );
+    let read = |who: &str, labelled: Option<Value>| {
+        let mut policy = json!({
+            "honorAliases": true, "entityPrivacy": true, "ownerOnly": "fn",
+            "identity": [format!("member:{who}")], "ownerRead": true, "callerRecord": true,
+            "provenanceLineage": true, "memberPage": format!("memory/members/{who}"),
+        });
+        if let Some(terms) = labelled {
+            policy["labelledOnly"] = terms;
+        }
+        let q: FactQuery = args(
+            json!({ "sourceId": "default", "entitySlug": "subject", "activeOnly": true, "limit": 50, "excludePrivate": policy }),
+        );
+        let mut seen: Vec<String> = facts(&b.list_facts_by_entity(&q).unwrap())
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        seen.sort();
+        seen
+    };
+    let terms = |member: Option<&str>| {
+        let mut t =
+            json!({ "identity": ["member:carol"], "satisfiedRuleIds": [], "lineage": true });
+        if let Some(m) = member {
+            t["member"] = json!(m);
+        }
+        t
+    };
+    let by_labels = [
+        "memory/members/carol",
+        "open/origin-carol",
+        "walk/atom-carol",
+        "walk/note-carol",
+    ];
+    // With the member id, absent, or malformed, the labelled lineage read is the same: the pages that name carol and the derived pages
+    // whose origins do. It never reads the open page or the unpaged fact.
+    for member in [Some("carol"), None, Some("Not A Member")] {
+        assert_eq!(
+            read("carol", Some(terms(member))),
+            by_labels,
+            "member {member:?}"
+        );
+    }
+    // An ordinary lineage read of the same caller allows the unpaged fact (no provenance page, nothing to hide), and every page that
+    // names carol through her identity; the labelled one denies it.
+    let ordinary = read("carol", None);
+    assert!(ordinary.contains(&"unpaged".to_string()));
+    assert!(ordinary.contains(&"open/plain".to_string()));
+    assert!(!read("carol", Some(terms(Some("carol")))).contains(&"unpaged".to_string()));
 }

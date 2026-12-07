@@ -327,6 +327,7 @@ describe('#7619 split rules', () => {
       'src/commands/resolvers.ts': ['resolvers list'],
       'src/commands/routing-eval.ts': ['routing-eval'],
       'src/commands/schema.ts': ['schema active', 'schema detect', 'schema suggest', 'schema review-candidates', 'schema review-orphans', 'schema stats', 'schema cardinality-preview', 'schema sync', 'schema lint', 'schema reload', 'schema update-type', 'schema add-alias', 'schema add-prefix', 'schema add-link-type', 'schema set-extractable', 'schema set-expert-routing', 'schema scaffold-extractable'],
+      'src/commands/setup.ts': ['setup'],
       'src/commands/skillify.ts': ['skillify scaffold'],
       'src/commands/skillpack.ts': ['skillpack status', 'skillpack sync', 'skillpack migrate-fence', 'skillpack scrub-legacy-fence-rows', 'skillpack harvest', 'skillpack diff'],
       'src/commands/skillpack/harness.ts': ['skillpack scaffold', 'skillpack reference'], // also the OWN parser of skillpack remove
@@ -347,6 +348,7 @@ describe('#7619 split rules', () => {
       'src/cli/commands/append.ts': 'own parser: append (and the put op, not CLI_ONLY)',
       'src/commands/company-brain-connect.ts': 'own parser: sources connect',
       'src/commands/company-brain-inspect.ts': 'own parser: sources inspect',
+      'src/commands/creds.ts': 'own parser: creds set, creds status',
       'src/commands/eval-longmemeval.ts': 'own parser: eval longmemeval',
       'src/eval/longmemeval/call-plan.ts': 'own parser: eval longmemeval (argv rebuild skips --call-plan=)',
       'src/commands/git.ts': 'own parser: git',
@@ -380,7 +382,7 @@ describe('#7619 split rules', () => {
       'src/core/minions/spend-authorization.ts': 'resume argv rebuild strips --max-*=', // *
       'src/commands/connect.ts': 'consent argv strips --token= so a token is never echoed; parser reads exact tokens',
       'src/commands/dream.ts': 'message text only; collectFlagValues reads exact tokens',
-      'src/commands/extract-stale-options.ts': 'validation only; the extract --stale run reads --source-id exact (extract.ts:969), so keeping --source-id= would sweep every source',
+      'src/commands/extract-stale-options.ts': ['extract --stale'],
       'src/commands/extract-stale-delegate.ts': 'literal --source=db mode token; refuses other = forms',
       'src/commands/thin-client-routing.ts': 'thin-client beliefs changes refuses --source and --source= alike; flagValue reads exact tokens',
       'src/core/persistence/soak-counters.ts': 'telemetry presence check of sync flags',
@@ -711,7 +713,7 @@ describe('#7619 refusals that keep consent, scope and targets right', () => {
 
   test('OWN_EQUALS_PARSERS and the = option parsers match in both directions', () => {
     const OWNERS: Record<string, string | null> = {
-      'src/commands/company-brain-connect.ts': 'sources connect', 'src/commands/company-brain-inspect.ts': 'sources inspect',
+      'src/commands/company-brain-connect.ts': 'sources connect', 'src/commands/company-brain-inspect.ts': 'sources inspect', 'src/commands/creds.ts': 'creds set',
       'src/commands/eval-longmemeval.ts': 'eval longmemeval', 'src/commands/git.ts': 'git', 'src/commands/persistence-admin.ts': 'auth local-writer',
       'src/commands/repair.ts': 'repair', 'src/commands/schema-add-type.ts': 'schema add-type', 'src/commands/skillpack/harness.ts': 'skillpack remove',
       'src/commands/source-reconcile.ts': 'sources reconcile', 'src/commands/sources-reset-upstream.ts': 'sources reset-upstream',
@@ -722,7 +724,7 @@ describe('#7619 refusals that keep consent, scope and targets right', () => {
       'src/commands/sources-lifecycle-args.ts': null,
     };
     const PARSER_OF: Record<string, string> = {
-      append: 'src/cli/commands/append.ts', 'auth local-writer': 'src/commands/persistence-admin.ts', 'eval longmemeval': 'src/commands/eval-longmemeval.ts',
+      append: 'src/cli/commands/append.ts', 'auth local-writer': 'src/commands/persistence-admin.ts', 'creds set': 'src/commands/creds.ts', 'creds status': 'src/commands/creds.ts', 'eval longmemeval': 'src/commands/eval-longmemeval.ts',
       git: 'src/commands/git.ts', 'google attachments': 'src/commands/google-attachments.ts', 'migrate embeddings': 'src/core/embedding-migration-cli.ts', 'retrieval-upgrade': 'src/core/embedding-migration-cli.ts',
       repair: 'src/commands/repair.ts', 'schema add-type': 'src/commands/schema-add-type.ts', 'skillpack remove': 'src/commands/skillpack/harness.ts',
       'sources connect': 'src/commands/company-brain-connect.ts', 'sources inspect': 'src/commands/company-brain-inspect.ts',

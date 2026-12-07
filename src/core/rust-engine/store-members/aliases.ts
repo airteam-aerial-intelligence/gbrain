@@ -12,7 +12,7 @@
  */
 import type { PageReadPolicy, PageReadScope } from '../../types.ts';
 import { validateSlug, warnOncePerProcess } from '../../utils.ts';
-import { storeErrorCode } from '../store-errors.ts';
+import { isAbortedTransaction, storeErrorCode } from '../store-errors.ts';
 import type { StoreBrain } from '../store.ts';
 import { refuseMember, storeCall, takeOptions, type StoreMember } from './common.ts';
 import { storePagePolicy } from './private-provenance.ts';
@@ -46,10 +46,11 @@ export const updateSlug: StoreMember<[oldSlug: string, newSlug: string, opts?: {
   const o = takeOptions('updateSlug', opts, ['sourceId']);
   const sourceId = o.sourceId as string | undefined;
   // A segmented page is refused (the store answers `invalid_state` before it writes): the SQL engines version it as a
-  // reference to its live body generation before the move, which the Rust store does not keep (see createVersion).
+  // reference to its live body generation before the move, which the Rust store does not keep (see createVersion). A
+  // transaction left rollback-only rejects with its own `invalid_state`, which passes through.
   return storeCall({ member: 'updateSlug', slug: oldSlug, sourceId }, () => brain.updateSlug(oldSlug, slug, sourceId ?? null)
     .catch((error: unknown) => {
-      if (storeErrorCode(error) === 'invalid_state') refuseMember('updateSlug', 'a segmented page');
+      if (storeErrorCode(error) === 'invalid_state' && !isAbortedTransaction(error)) refuseMember('updateSlug', 'a segmented page');
       throw error;
     }));
 };
@@ -63,7 +64,7 @@ export const resolveSlugWithAlias: StoreMember<[slug: string, sourceOrSources: s
   async (brain, slug, sourceOrSources, opts) => (await detailed(brain, 'resolveSlugWithAlias', slug, sourceOrSources, opts))?.canonical_slug ?? slug;
 
 /** The keys of the alias hop's option bag (alias-hop.ts `IdentityTierOpts` and its hop switches) that are not page policy. */
-const ALIAS_HOP_KEYS = ['excludeSlugs', 'excludeSlugPrefixes', 'tokenHop', 'qualified'] as const;
+const ALIAS_HOP_KEYS = ['excludeSlugs', 'excludeSlugPrefixes', 'type', 'types', 'tokenHop', 'qualified'] as const;
 
 export const resolveAliases: StoreMember<[aliasNorms: string[], opts?: PageReadScope], Map<string, AliasRef[]>> = async (brain, aliasNorms, opts) => {
   // The alias hop hands over its whole identity-tier bag; PGLite's read looks only at the scope keys in it, so the

@@ -23,11 +23,15 @@
  *  - `link_source='mentions'` writes are filtered out of backlink-count for
  *    search ranking (see postgres-engine.ts/pglite-engine.ts).
  *  - Self-link guard.
- *  - Ignore-list applied at gazetteer-build time, not match time. Built-in
- *    ambiguous tokens (Apple, Amazon, Square, Stripe, Box) are dropped from
- *    the gazetteer only when no corresponding entity page exists: a page the
- *    user created is trusted. `mentions.ignore` names are dropped always;
- *    pages listed in `mentions.exclude_slugs` get no entry at all (#5829).
+ *  - Ignore-list and single-word common-word gate applied at gazetteer-build
+ *    time, not match time (GST-5451). Built-in ambiguous tokens
+ *    (DEFAULT_IGNORE_LIST) and curated single-word English stopwords / generic
+ *    nouns / pure-numeric tokens are suppressed even when a page with that
+ *    title exists, unless explicitly opted in via `mentions.allow`.
+ *    `mentions.ignore` names always drop (even over `mentions.allow`); pages
+ *    listed in `mentions.exclude_slugs` get no entry at all (#5829). Explicit
+ *    `[[wikilinks]]`, `[markdown](links)`, and manual `add_link` are never
+ *    affected.
  */
 
 import { createHash } from 'crypto';
@@ -41,8 +45,11 @@ import { isGenericEntityToken } from './entity-name-quality.ts';
 import { ALWAYS_LINKABLE_TYPES, canonicalTypeOf, linkableTypesFor, loadSourcePack, readMentionPolicy, type MentionPolicy, type PackTypes } from './mentions/policy.ts';
 import { siblingVerdict, type SiblingCandidate } from './mentions/siblings.ts';
 import { isShortCode } from './mentions/short-codes.ts';
+import { isNoisySingleWordName } from './mentions/common-words.ts';
+import { HANDLE_FRONTMATTER_KEYS } from './mentions/handle-keys.ts';
 import { bodyBlocks } from './page-body/segment-blocks.ts';
 import { OperationError } from './ops/contract.ts';
+import { retiredPageSql } from './entities/resolve.ts';
 
 /**
  * The four types that are always linkable, whatever the schema pack says. The
@@ -62,14 +69,11 @@ const MIN_CJK_NAME_LENGTH = 2;
 /**
  * Built-in ignore list — common ambiguous tokens whose body-text mentions
  * are usually NOT references to the named brand/entity. Suppressed at
- * gazetteer-build time when no corresponding entity page exists.
- *
- * Per CK12 (codex outside-voice): if the user has explicitly created
- * `companies/apple` as a page, they want auto-link → ignore-list does
- * not override gazetteer presence. The list only suppresses entries
- * that would NOT otherwise be in the gazetteer.
+ * gazetteer-build time even when a page with that title exists (GST-5451),
+ * unless explicitly opted in via `mentions.allow`. Explicit `[[wikilinks]]`
+ * and `[markdown](links)` remain unaffected.
  */
-const DEFAULT_IGNORE_LIST = ['Apple', 'Amazon', 'Square', 'Stripe', 'Box', 'Meta', 'Target', 'Oracle'];
+export const DEFAULT_IGNORE_LIST: readonly string[] = ['Apple', 'Amazon', 'Square', 'Stripe', 'Box', 'Meta', 'Target', 'Oracle'];
 
 /** Where a gazetteer name came from: the page title or a `page_aliases` row's origin. */
 export type GazetteerOrigin = 'title' | 'frontmatter' | 'declared' | 'subject';
@@ -93,6 +97,11 @@ export interface GazetteerEntry {
   /** Spelling being matched (the alias, not the display title, for aliases). */
   matchText?: string;
   /**
+   * Set only on the mention pass's scan entries for retired names, whose saved form lost the written
+   * spacing: a Hangul name matches however its words are spaced.
+   */
+  anySpacing?: true;
+  /**
    * Set on a name two or three identity siblings claim (mentions/siblings.ts):
    * a match links to every sibling with the same tokens instead of one.
    */
@@ -108,8 +117,7 @@ export interface GazetteerEntry {
   atOnly?: true;
 }
 
-/** Frontmatter keys that hold a person's X handle. */
-export const HANDLE_FRONTMATTER_KEYS = ['x_handle', 'twitter', 'twitter_handle', 'x'] as const;
+export { HANDLE_FRONTMATTER_KEYS };
 
 const HANDLE_RE = /^[A-Za-z0-9_]{1,15}$/;
 /** Values people write in a handle field when they do not know the handle. */
@@ -155,7 +163,7 @@ export function hashGazetteer(gazetteer: Gazetteer): string {
     for (const e of bucket) entries.push(`${e.source_id}\0${e.slug}\0${e.title}\0${e.tokens.join(' ')}\0${e.matchText ?? ''}${e.caseTokens ? `\0${e.caseTokens.join(' ')}` : ''}${e.atOnly ? '\0@' : ''}`);
   }
   // Matching semantics are part of the resume identity, not just DB contents.
-  return createHash('sha256').update('katakana-boundaries-v5\n').update(entries.sort().join('\n')).digest('hex').slice(0, 8);
+  return createHash('sha256').update('common-word-gate-v6\n').update(entries.sort().join('\n')).digest('hex').slice(0, 8);
 }
 
 /** One row of the saved entry set the mention pass diffs (mention_gazetteer_entries). */
@@ -188,6 +196,10 @@ export interface Mention {
   name: string;
   /** Character offset in the ORIGINAL (un-stripped) body where the mention starts. */
   offset: number;
+  /** Matched surface span length in the body (may differ from canonical title on aliases). */
+  matchLength?: number;
+  /** Matched surface text in the body (preserves alias wording). */
+  matchedText?: string;
 }
 
 /** A name the gazetteer dropped, with the reason (read by `extract mentions --explain`). */
@@ -196,7 +208,7 @@ export interface DroppedName {
   slug: string;
   name: string;
   origin: GazetteerOrigin;
-  reason: 'below_min_length' | 'generic_token' | 'alias_collision' | 'ambiguous_first_word' | 'ignored' | 'excluded_slug' | 'title_wins';
+  reason: 'below_min_length' | 'generic_token' | 'common_word' | 'alias_collision' | 'ambiguous_first_word' | 'ignored' | 'excluded_slug' | 'title_wins';
 }
 
 export interface BuildGazetteerOpts {
@@ -339,6 +351,24 @@ interface ScannedToken {
   length: number;     // original length (for span tracking)
 }
 
+/** CJK_SLUG_CHARS as code-point ranges (it is a list of `a-b` pairs, as CJK_BOUNDS relies on). */
+const CJK_RANGES = ((): Array<[number, number]> => {
+  const chars = [...CJK_SLUG_CHARS];
+  const ranges: Array<[number, number]> = [];
+  for (let k = 0; k < chars.length; k += 3) ranges.push([chars[k]!.codePointAt(0)!, chars[k + 2]!.codePointAt(0)!]);
+  return ranges;
+})();
+function isCJKCodePoint(cp: number): boolean {
+  if (cp < CJK_BOUNDS.min || cp > CJK_BOUNDS.max) return false;
+  for (const [lo, hi] of CJK_RANGES) if (cp >= lo && cp <= hi) return true;
+  return false;
+}
+/** TOKEN_RE anchored at lastIndex (sticky): one regex call per non-ASCII word. */
+const WORD_AT_RE = new RegExp(TOKEN_RE.source, 'uy');
+/** The rest of a word run after its ASCII prefix: TOKEN_RE's continuation, sticky. */
+const WORD_TAIL_RE = new RegExp(`(?:(?![${CJK_SLUG_CHARS}])[\\p{L}\\p{M}0-9])*`, 'uy');
+const isAsciiAlnum = (c: number) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+
 /**
  * Body-text tokenizer. Returns `[token, offset]` pairs.
  *
@@ -360,47 +390,41 @@ interface ScannedToken {
  * resolved mention (see tokenizeTitle).
  */
 export function tokenizeForScan(text: string): ScannedToken[] {
+  // One forward pass that emits exactly what TOKEN_RE's word runs plus the
+  // per-character CJK walk would. ASCII words are read by char code; a word
+  // with any non-ASCII character is read by one sticky TOKEN_RE match (so
+  // Thai, Cyrillic or Arabic text costs one regex call per word); a CJK
+  // character is its own token; anything else advances one code unit.
   const out: ScannedToken[] = [];
-  TOKEN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-
-  // Collect word-run token spans first.
-  const wordSpans: Array<{ start: number; end: number }> = [];
-  while ((m = TOKEN_RE.exec(text)) !== null) {
-    wordSpans.push({ start: m.index, end: m.index + m[0].length });
-  }
-
-  // Walk character-by-character: emit word-run tokens at their start
-  // positions, then emit individual CJK characters for positions that fall
-  // outside every word-run span.
-  let spanIdx = 0;
-  for (let i = 0; i < text.length;) {
-    // Advance spanIdx past any spans that end before or at i.
-    while (spanIdx < wordSpans.length && wordSpans[spanIdx]!.end <= i) {
-      spanIdx++;
-    }
-
-    // If position i is inside a word-run span, emit the full token and jump
-    // past it.
-    if (spanIdx < wordSpans.length && i >= wordSpans[spanIdx]!.start && i < wordSpans[spanIdx]!.end) {
-      const span = wordSpans[spanIdx]!;
-      const token = text.slice(span.start, span.end);
-      out.push({ text: normalizeToken(token), offset: span.start, length: token.length });
-      i = span.end;
-      spanIdx++;
-      continue;
-    }
-
-    // CJK: emit as individual character token.
-    const cp = text.codePointAt(i) ?? 0;
-    const charLen = cp > 0xffff ? 2 : 1; // surrogate pair
-    const charStr = text.slice(i, i + charLen);
-    if (isCJKChar(charStr)) {
-      out.push({ text: normalizeToken(charStr), offset: i, length: charLen });
-      i += charLen;
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const c = text.charCodeAt(i);
+    let start = i;
+    if (c < 128) {
+      if (!isAsciiAlnum(c)) { i++; continue; }
+      while (i < n && isAsciiAlnum(text.charCodeAt(i))) i++;
+      if (i >= n || text.charCodeAt(i) < 128) {
+        out.push({ text: text.slice(start, i).toLowerCase(), offset: start, length: i - start });
+        continue;
+      }
+      WORD_TAIL_RE.lastIndex = i;
+      i += WORD_TAIL_RE.exec(text)![0].length;
     } else {
-      i++;
+      const cp = text.codePointAt(i)!;
+      if (isCJKCodePoint(cp)) {
+        out.push({ text: normalizeToken(text[i]!), offset: i, length: 1 });
+        i++;
+        continue;
+      }
+      WORD_AT_RE.lastIndex = i;
+      const m = WORD_AT_RE.exec(text);
+      if (!m) { i++; continue; }
+      start = i;
+      i += m[0].length;
     }
+    const token = text.slice(start, i);
+    out.push({ text: normalizeToken(token), offset: start, length: i - start });
   }
   return out;
 }
@@ -530,7 +554,8 @@ export async function buildGazetteer(
             frontmatter ->> $2 AS h1, frontmatter ->> $3 AS h2, frontmatter ->> $4 AS h3, frontmatter ->> $5 AS h4
      FROM pages
      WHERE type = ANY($1::text[])
-       AND deleted_at IS NULL`,
+       AND deleted_at IS NULL
+       AND NOT ${retiredPageSql('pages')}`,
     [allTypes, ...HANDLE_FRONTMATTER_KEYS],
   )).filter(r => linkable(r.source_id, r.type));
   const stubPages = new Set(rows.filter(r => r.connector_stub).map(r => `${r.source_id ?? 'default'}\0${r.slug}`));
@@ -538,8 +563,9 @@ export async function buildGazetteer(
   const kindOf = new Map(rows.map(r => [`${r.source_id ?? 'default'}\0${r.slug}`, canonicalTypeOf(r.type, packBySource.get(r.source_id ?? 'default') ?? null)]));
   const isPerson = (src: string, slug: string) => kindOf.get(`${src}\0${slug}`) === 'person';
 
-  const ignoreSet = new Set<string>(DEFAULT_IGNORE_LIST);
+  const defaultIgnore = new Set(DEFAULT_IGNORE_LIST.map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
   const userIgnore = new Set(policy.ignore.map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
+  const userAllow = new Set((policy.allow ?? []).map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
   const excludedSlugs = new Set(policy.excludeSlugs);
 
   // page_aliases rows joined to LIVE linkable entity pages (read before the
@@ -552,7 +578,8 @@ export async function buildGazetteer(
        FROM page_aliases pa
        JOIN pages p ON p.slug = pa.slug AND p.source_id = pa.source_id
        WHERE p.type = ANY($1::text[])
-         AND p.deleted_at IS NULL`,
+         AND p.deleted_at IS NULL
+         AND NOT ${retiredPageSql('p')}`,
       [allTypes],
     )).filter(r => linkable(r.source_id, r.type));
   } catch (err) {
@@ -631,28 +658,19 @@ export async function buildGazetteer(
     const src = row.source_id ?? 'default';
     const base = { source_id: src, slug: row.slug, name: row.title, origin: 'title' as const };
     if (excludedSlugs.has(row.slug)) { drop({ ...base, reason: 'excluded_slug' }); continue; }
+    const tokens = tokenizeTitle(row.title);
+    const tokenKey = tokens.join(' ');
+    if (tokenKey && userIgnore.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+    if (tokens.length === 0) { drop({ ...base, reason: 'common_word' }); continue; }
     if (!hasCJK(row.title) && row.title.length < MIN_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
     if (hasCJK(row.title) && cjkCharCount(row.title) < MIN_CJK_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    // CK12 policy: an ignore-listed name the user explicitly created a page
-    // for is always allowed, so DEFAULT_IGNORE_LIST never drops a TITLE
-    // (every row here is a real page); it bites on the ALIAS entries below,
-    // which are not user-created pages. `mentions.ignore` and
-    // `mentions.exclude_slugs` are the operator's levers for titles.
-
-    const tokens = tokenizeTitle(row.title);
-    if (tokens.length === 0) continue;
-    if (tokens[0]!.length < MIN_NAME_LENGTH && tokens.length === 1) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    if (userIgnore.has(tokens.join(' '))) { drop({ ...base, reason: 'ignored' }); continue; }
-    // #4222: a single-generic-token title ("Will", "Chief", "Info") is a
-    // junk-hub magnet — every prose occurrence of the word would accrete
-    // another mention edge onto a near-empty page. Dropped from the gazetteer
-    // even though the page exists (unlike the CK12 ignore-list rule above,
-    // which trusts user-created pages: these titles are overwhelmingly
-    // extractor-minted, and the page itself stays intact — only the
-    // auto-link accretion stops). #6958: every page type, not only person
-    // (a company titled "Info" magnetized the same way). Multi-token titles
-    // ("Will Smith") are unaffected; aliases of every type are checked below.
-    if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+    if (tokens.length === 1 && !hasCJK(tokens[0]!) && tokens[0]!.length < MIN_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
+    const allowed = userAllow.has(tokenKey);
+    if (!allowed) {
+      if (defaultIgnore.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+      if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      if (isNoisySingleWordName(row.title, tokens)) { drop({ ...base, reason: 'common_word' }); continue; }
+    }
     noteFirstWord(src, tokens);
     if (tokens.length === 1 && isPerson(src, row.slug) && [...personFirstWords.get(src)?.get(tokens[0]!) ?? []].some(s => s !== row.slug)) { drop({ ...base, reason: 'ambiguous_first_word' }); continue; }
     const entry: GazetteerEntry = { slug: row.slug, source_id: src, title: row.title, tokens, origin: 'title', matchText: row.title, ...stubFlag(src, row.slug) };
@@ -680,7 +698,7 @@ export async function buildGazetteer(
   //     name in the same source is dropped
   //   - a case-sensitive row (a single-token declared alias) matches only
   //     the original-case text
-  const ignoreLc = new Set(Array.from(ignoreSet, (n) => n.toLowerCase()));
+  const ignoreLc = defaultIgnore;
   // Per-source title index for alias-vs-title collision checks.
   const titleBySource = new Set<string>();
   for (const r of rows) {
@@ -722,15 +740,20 @@ export async function buildGazetteer(
     if (claim.slugs.size > 1 && !claim.shared) { drop({ ...base, reason: 'alias_collision' }); continue; }
     // A declared 2-3 character code passed the own-page cue gate at derivation; it links only as written.
     const shortCode = a.origin === 'declared' && !!a.case_sensitive && !!a.alias_text && isShortCode(a.alias_text);
+    const tokens = tokenizeTitle(alias);
+    const tokenKey = tokens.join(' ');
+    if (tokenKey && userIgnore.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+    if (tokens.length === 0) { drop({ ...base, reason: 'common_word' }); continue; }
     if (alias.length < MIN_NAME_LENGTH && !hasCJK(alias) && !shortCode) { drop({ ...base, reason: 'below_min_length' }); continue; }
     if (hasCJK(alias) && cjkCharCount(alias) < MIN_CJK_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    if (ignoreLc.has(alias.toLowerCase())) { drop({ ...base, reason: 'ignored' }); continue; }
-    const tokens = tokenizeTitle(alias);
-    if (tokens.length === 0) continue;
-    if (titleBySource.has(`${src} ${alias.toLowerCase()}`) && !yielded.has(`${src}\0${tokens.join(' ')}\0${a.slug}`)) { drop({ ...base, reason: 'title_wins' }); continue; }
-    if (tokens[0]!.length < MIN_NAME_LENGTH && tokens.length === 1 && !shortCode) { drop({ ...base, reason: 'below_min_length' }); continue; }
-    if (userIgnore.has(tokens.join(' '))) { drop({ ...base, reason: 'ignored' }); continue; }
-    if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+    if (tokens.length === 1 && !hasCJK(tokens[0]!) && tokens[0]!.length < MIN_NAME_LENGTH && !shortCode) { drop({ ...base, reason: 'below_min_length' }); continue; }
+    const allowed = userAllow.has(tokenKey);
+    if (!allowed) {
+      if (ignoreLc.has(tokenKey)) { drop({ ...base, reason: 'ignored' }); continue; }
+      if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      if (!shortCode && isNoisySingleWordName(alias, tokens)) { drop({ ...base, reason: 'common_word' }); continue; }
+    }
+    if (titleBySource.has(`${src} ${alias.toLowerCase()}`) && !yielded.has(`${src}\0${tokenKey}\0${a.slug}`)) { drop({ ...base, reason: 'title_wins' }); continue; }
     const caseTokens = a.case_sensitive && a.alias_text ? caseTokensOf(a.alias_text) : undefined;
     const entry: GazetteerEntry = { slug: a.slug, source_id: src, title: a.title, tokens, origin, matchText: alias,
       ...(caseTokens && caseTokens.length === tokens.length ? { caseTokens } : {}), ...(claim.shared ? { shared: true as const } : {}),
@@ -756,8 +779,11 @@ export async function buildGazetteer(
       if (excludedSlugs.has(row.slug)) { drop({ ...base, reason: 'excluded_slug' }); continue; }
       if ((explicit.get(`${src}\0${key}`)?.size ?? 0) > 1) { drop({ ...base, reason: 'alias_collision' }); continue; }
       if (handle.length < MIN_NAME_LENGTH) { drop({ ...base, reason: 'below_min_length' }); continue; }
-      if (ignoreLc.has(handle) || userIgnore.has(key)) { drop({ ...base, reason: 'ignored' }); continue; }
-      if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      if (userIgnore.has(key)) { drop({ ...base, reason: 'ignored' }); continue; }
+      if (!userAllow.has(key)) {
+        if (ignoreLc.has(key)) { drop({ ...base, reason: 'ignored' }); continue; }
+        if (tokens.length === 1 && isGenericEntityToken(tokens[0]!)) { drop({ ...base, reason: 'generic_token' }); continue; }
+      }
       const entry: GazetteerEntry = { slug: row.slug, source_id: src, title: row.title, tokens, origin: 'frontmatter', matchText: handle, ...stubFlag(src, row.slug) };
       add({ ...entry, matchText: `@${handle}`, atOnly: true });
       const k = `${src}\0${key}\0${row.slug}`;
@@ -822,15 +848,16 @@ const HANGUL_NAME_SUFFIX_RE = new RegExp(
  * end at a non-Hangul character or an attached name suffix (above).
  */
 function hasHangulMatchBoundary(
-  text: string, tokens: ScannedToken[], start: number, entry: GazetteerEntry,
+  text: string, tokens: ScannedToken[], start: number, entry: GazetteerEntry, scripts: EntryScripts,
 ): boolean {
-  if (!entry.tokens.every(t => /^[가-힣]+$/u.test(t))) return true;
+  if (!(scripts(entry) & ALL_HANGUL)) return true;
   const first = tokens[start]!;
   if (first.offset > 0 && /[가-힣]/u.test(text[first.offset - 1]!)) return false;
   const last = tokens[start + entry.tokens.length - 1]!;
   const end = last.offset + last.length;
-  const actual = text.slice(first.offset, end).replace(/\s+/gu, ' ');
-  const expected = (entry.matchText ?? entry.tokens.join('')).trim().replace(/\s+/gu, ' ');
+  const space = entry.anySpacing ? '' : ' ';
+  const actual = text.slice(first.offset, end).replace(/\s+/gu, space);
+  const expected = (entry.matchText ?? entry.tokens.join('')).trim().replace(/\s+/gu, space);
   return actual === expected && HANGUL_NAME_SUFFIX_RE.test(text.slice(end, end + 12));
 }
 
@@ -846,10 +873,31 @@ const KATAKANA_RUN_CHARS = '\\p{Script=Katakana}ー\\u3099-\\u309c\\uff70\\uff9e
 const KATAKANA_RUN_BEFORE_RE = new RegExp(`[${KATAKANA_RUN_CHARS}]$`, 'u');
 const KATAKANA_RUN_AFTER_RE = new RegExp(`^[${KATAKANA_RUN_CHARS}]`, 'u');
 
+const HANGUL_NAME_TOKEN_RE = /^[가-힣]+$/u;
+const ALL_HANGUL = 1;
+const ALL_KATAKANA = 2;
+/** Whether a name is written only in Hangul (ALL_HANGUL) or only in Katakana (ALL_KATAKANA). */
+type EntryScripts = (entry: GazetteerEntry) => number;
+/** The answer depends on the name alone, so one scan works it out once per
+ * name, not at every place in the text where the name could match.
+ */
+function entryScriptCache(): EntryScripts {
+  const seen = new Map<readonly string[], number>();
+  return entry => {
+    let flags = seen.get(entry.tokens);
+    if (flags === undefined) {
+      flags = (entry.tokens.every(t => HANGUL_NAME_TOKEN_RE.test(t)) ? ALL_HANGUL : 0)
+        | (entry.tokens.every(t => KATAKANA_NAME_TOKEN_RE.test(t)) ? ALL_KATAKANA : 0);
+      seen.set(entry.tokens, flags);
+    }
+    return flags;
+  };
+}
+
 function hasKatakanaMatchBoundary(
-  text: string, tokens: ScannedToken[], start: number, entry: GazetteerEntry,
+  text: string, tokens: ScannedToken[], start: number, entry: GazetteerEntry, scripts: EntryScripts,
 ): boolean {
-  if (!entry.tokens.every(t => KATAKANA_NAME_TOKEN_RE.test(t))) return true;
+  if (!(scripts(entry) & ALL_KATAKANA)) return true;
   const first = tokens[start]!;
   const last = tokens[start + entry.tokens.length - 1]!;
   const end = last.offset + last.length;
@@ -894,6 +942,7 @@ export function findMentionedEntities(
   const stripped = stripCodeBlocks(text, { onHtmlComment: () => {} });
   const tokens = tokenizeForScan(stripped);
   if (tokens.length === 0) return [];
+  const scripts = entryScriptCache();
   const ignored = new Set((opts.ignoreNames ?? []).map(n => tokenizeTitle(n).join(' ')).filter(Boolean));
   // A case-sensitive entry matches only the original-case body text.
   const caseMatches = (entry: GazetteerEntry, at: number) => !entry.caseTokens || entry.caseTokens.every((t, k) => {
@@ -921,17 +970,10 @@ export function findMentionedEntities(
     let matchedTokens = 0;
     for (const entry of bucket) {
       if (i + entry.tokens.length > tokens.length) continue;
-      if (!hasHangulMatchBoundary(stripped, tokens, i, entry)) continue;
-      if (!hasKatakanaMatchBoundary(stripped, tokens, i, entry)) continue;
-      if (!caseMatches(entry, i)) continue;
-      if (!atMatches(entry, i)) continue;
-      if (entry.tokens.length === 1) {
-        matched = entry;
-        matchedTokens = 1;
-        break;
-      }
-      // Multi-word: validate subsequent tokens.
-      if (i + entry.tokens.length > tokens.length) continue;
+      // Cheapest test first: the name's later tokens must follow. Every check
+      // in this loop is pure, so their order does not change which entry wins,
+      // and a big bucket of names sharing a first word no longer pays the
+      // boundary checks for every name that does not match here.
       let allMatch = true;
       for (let k = 1; k < entry.tokens.length; k++) {
         if (tokens[i + k]!.text !== entry.tokens[k]) {
@@ -939,11 +981,14 @@ export function findMentionedEntities(
           break;
         }
       }
-      if (allMatch) {
-        matched = entry;
-        matchedTokens = entry.tokens.length;
-        break;
-      }
+      if (!allMatch) continue;
+      if (!hasHangulMatchBoundary(stripped, tokens, i, entry, scripts)) continue;
+      if (!hasKatakanaMatchBoundary(stripped, tokens, i, entry, scripts)) continue;
+      if (!caseMatches(entry, i)) continue;
+      if (!atMatches(entry, i)) continue;
+      matched = entry;
+      matchedTokens = entry.tokens.length;
+      break;
     }
 
     if (!matched) {
@@ -959,8 +1004,8 @@ export function findMentionedEntities(
         && e.tokens.every((t, k) => t === want.tokens[k])
         && caseMatches(e, i)
         && atMatches(e, i)
-        && hasHangulMatchBoundary(stripped, tokens, i, e)
-        && hasKatakanaMatchBoundary(stripped, tokens, i, e);
+        && hasHangulMatchBoundary(stripped, tokens, i, e, scripts)
+        && hasKatakanaMatchBoundary(stripped, tokens, i, e, scripts);
     if (matched.source_id !== opts.fromSourceId) {
       const want = matched;
       const own = bucket.find(e => e.source_id === opts.fromSourceId && sameName(e, want));
@@ -1006,10 +1051,13 @@ export function findMentionedEntities(
       i += matchedTokens;
       continue;
     }
+    const tail = tokens[i + matchedTokens - 1]!;
+    const matchLength = tail.offset + tail.length - head.offset;
+    const matchedText = stripped.slice(head.offset, head.offset + matchLength);
     for (const e of group) {
       const key = `${e.source_id}\0${e.slug}`;
       if (seenTargets.has(key)) continue;
-      out.push({ slug: e.slug, source_id: e.source_id, name: e.title, offset: head.offset });
+      out.push({ slug: e.slug, source_id: e.source_id, name: e.title, offset: head.offset, matchLength, matchedText });
       seenTargets.add(key);
     }
     i += matchedTokens;

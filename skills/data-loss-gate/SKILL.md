@@ -22,7 +22,6 @@ mutating: true
 writes_pages: true
 writes_to:
   - daily/
-upstream: data-loss-gate@fc834ee
 # Brain-first applies in its inspection form: before deleting brain pages,
 # check backlinks / graph dependencies (get_backlinks, graph) so the card's
 # "what we'd lose" section is grounded in the actual target, not guesses.
@@ -90,7 +89,9 @@ Brain / database level (gbrain-specific):
   from every source of the brain. This is the point of no return for the
   soft-delete safety net. Show the user `gbrain pages purge-deleted --dry-run --json`
   first; the command itself asks (exit 3 without a terminal) and runs with
-  `--yes` only after the user agrees. It keeps a file committed at the source's
+  `--yes` only after the user agrees. Deleting over 50% of a non-trivial store
+  aborts with `bulk_purge_aborted` (exit 3) unless `--allow-bulk-purge` is
+  explicitly passed after reviewing the preview. It keeps a file committed at the source's
   last synced commit or at HEAD (the page waits or goes database-only), unless a
   person's delete of the page never removed the file (e.g. another page shared it).
 - **Source removal** — `gbrain sources remove <id>` deletes the source AND
@@ -244,11 +245,9 @@ This skill guarantees:
   `## Data Deletions` with timestamp, scope, and recovery path.
 - Routing matches the canonical triggers in the frontmatter.
 - Output written under the directories listed in `writes_to:`.
-- Privacy contract preserved: no real names, no fork-specific filesystem path
-  literals, no upstream-fork references.
+- Examples use placeholder names and paths.
 
-The full behavior contract is documented in the body sections above; this
-section exists for the conformance test.
+The full behavior contract is documented in the body sections above.
 
 ## Output Format
 

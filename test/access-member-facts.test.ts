@@ -36,6 +36,7 @@ import { prepareMemoryMutation } from '../src/core/persistence/memory-prepare.ts
 import { runFactsRelink } from '../src/core/facts/relink.ts';
 import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 import { serializePageToMarkdown } from '../src/core/markdown.ts';
+import { lintContent } from '../src/commands/lint.ts';
 import type { AuthInfo } from '../src/core/ops/contract.ts';
 import { testBackends } from './helpers/test-backends.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
@@ -83,11 +84,33 @@ for (const kind of testBackends()) {
         ...(as.actor !== undefined ? { actor: { header: as.actor } } : {}),
         ...(extra.sessionId ? { sessionId: extra.sessionId } : {}),
         metaHook: (name, ctx) => getBrainHotMemoryMeta(name, ctx),
+        includeMeta: true,
       });
       const text = out.content.map(c => c.text).join('\n');
       let json: Record<string, any> = {};
       try { json = JSON.parse(out.content[0]?.text ?? ''); } catch { /* prose */ }
-      return { isError: out.isError === true, text, json, meta: out._meta, all: text + JSON.stringify(out._meta ?? {}) + JSON.stringify(out.structuredContent ?? {}) };
+      const stripTermEvidence = (res: ToolResult): Record<string, unknown> => {
+        const copy: Record<string, unknown> = { ...(res as unknown as Record<string, unknown>) };
+        if (copy._meta && typeof copy._meta === 'object') {
+          const metaCopy = { ...(copy._meta as Record<string, unknown>) };
+          if (metaCopy.retrieval && typeof metaCopy.retrieval === 'object') {
+            const retCopy = { ...(metaCopy.retrieval as Record<string, unknown>) };
+            delete retCopy.term_evidence;
+            metaCopy.retrieval = retCopy;
+          }
+          copy._meta = metaCopy;
+        }
+        return copy;
+      };
+      return {
+        isError: out.isError === true,
+        text,
+        json,
+        meta: out._meta,
+        raw: JSON.stringify(out),
+        all: text + JSON.stringify(out._meta ?? {}) + JSON.stringify(out.structuredContent ?? {}),
+        allWithoutTermEvidence: JSON.stringify(stripTermEvidence(out)),
+      };
     }
     const remember = (as: Who, fact: string, extra: Record<string, unknown> = {}) => call(as, 'remember', { fact, provenance: 'qm test', ...extra });
 
@@ -127,6 +150,10 @@ for (const kind of testBackends()) {
       const [pageRow] = await engine.executeRaw<{ page_readers: string[]; compiled_truth: string }>('SELECT page_readers, compiled_truth FROM pages WHERE source_id = $1 AND slug = $2', [SRC, 'memory/members/alice-example']);
       expect(pageRow!.page_readers).toEqual(['member:alice-example']);
       expect(pageRow!.compiled_truth).toContain(CANARY.alice);
+      // #9945: the page the first fact creates carries its capture time, so a content lint finds temporal provenance.
+      const created = await engine.readPageSnapshot('memory/members/alice-example', { sourceId: SRC });
+      expect(lintContent(serializePageToMarkdown(created!.page, created!.tags), 'memory/members/alice-example.md').map(i => i.rule)).not.toContain('missing-created');
+      expect(Date.now() - Date.parse(String(created!.page.frontmatter.captured_at))).toBeLessThan(600_000);
       const acme = await engine.executeRaw<{ compiled_truth: string }>('SELECT compiled_truth FROM pages WHERE source_id = $1 AND slug = $2', [SRC, ACME]);
       expect(acme[0]!.compiled_truth).not.toContain(CANARY.alice);
     }, 60_000);
@@ -192,7 +219,24 @@ for (const kind of testBackends()) {
         for (const [op, params] of [['get_page', { slug: 'memory/members/alice-example' }], ['get_page', { slug: ACME }], ['search', { query: CANARY.alice }],
           ['search', { query: 'oolong harbor' }], ['context_pack', { query: 'harbor oolong', entities: [ACME] }], ['whoami', {}]] as const) {
           const out = await call(as, op, params as Record<string, unknown>);
-          expect(out.all).not.toContain(CANARY.alice);
+          if (op === 'search' && params.query === CANARY.alice) {
+            expect(out.allWithoutTermEvidence).not.toContain(CANARY.alice);
+            expect(out.allWithoutTermEvidence.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+            const absent = await call(as, 'search', { query: 'canaryfactabsent' });
+            expect(absent.raw).not.toContain(CANARY.alice);
+            expect(absent.raw.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+            const te = (out.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+            const absentTe = (absent.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+            if (Array.isArray(out.json) && out.json.length === 0) expect(te).toBeUndefined();
+            if (Array.isArray(absent.json) && absent.json.length === 0) expect(absentTe).toBeUndefined();
+            const expectedTe = absentTe === undefined
+              ? undefined
+              : JSON.parse(JSON.stringify(absentTe).replaceAll('canaryfactabsent', CANARY.alice.toLowerCase()));
+            expect(te).toEqual(expectedTe);
+          } else {
+            expect(out.all).not.toContain(CANARY.alice);
+            expect(out.all.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+          }
         }
       }
       expect((await call(who.alice(), 'get_page', { slug: 'memory/members/alice-example' })).all).toContain(CANARY.alice);
@@ -257,7 +301,25 @@ for (const kind of testBackends()) {
         __resetHotMemoryCacheForTests();
         for (const as of [who.bob(), who.bobToken(), who.bare(), who.unbound()]) {
           for (const [op, params] of [['recall', { query: 'harbor' }], ['recall', { entity: ACME }], ['get_page', { slug: 'memory/members/alice-example' }], ['search', { query: CANARY.alice }]] as const) {
-            expect((await call(as, op, params as Record<string, unknown>)).all).not.toContain(CANARY.alice);
+            const out = await call(as, op, params as Record<string, unknown>);
+            if (op === 'search' && params.query === CANARY.alice) {
+              expect(out.allWithoutTermEvidence).not.toContain(CANARY.alice);
+              expect(out.allWithoutTermEvidence.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+              const absent = await call(as, 'search', { query: 'canaryfactabsent' });
+              expect(absent.raw).not.toContain(CANARY.alice);
+              expect(absent.raw.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+              const te = (out.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+              const absentTe = (absent.meta?.retrieval as Record<string, unknown> | undefined)?.term_evidence;
+              if (Array.isArray(out.json) && out.json.length === 0) expect(te).toBeUndefined();
+              if (Array.isArray(absent.json) && absent.json.length === 0) expect(absentTe).toBeUndefined();
+              const expectedTe = absentTe === undefined
+                ? undefined
+                : JSON.parse(JSON.stringify(absentTe).replaceAll('canaryfactabsent', CANARY.alice.toLowerCase()));
+              expect(te).toEqual(expectedTe);
+            } else {
+              expect(out.all).not.toContain(CANARY.alice);
+              expect(out.all.toLowerCase()).not.toContain(CANARY.alice.toLowerCase());
+            }
           }
         }
       });

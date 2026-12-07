@@ -89,8 +89,8 @@ async function runConnectors(ctx: DoctorContext): Promise<Check[]> {
     try {
       const { connectorsHealthCheck } = await import('./connectors.ts');
       checks.push(await connectorsHealthCheck(engine));
-    } catch {
-      // best-effort; a connectors check failure must never break doctor
+    } catch (e) {
+      checks.push(checkError('connectors', 'check chat connectors', e, { details: { health: 'unknown' } }));
     }
   }
 
@@ -280,5 +280,7 @@ async function runMinionsMigration(ctx: DoctorContext): Promise<Check[]> {
 export const minionsMigrationEntry: DoctorEntry = {
   name: 'minions_migration',
   emits: ['minions_migration', 'upgrade_errors', 'self_upgrade_health', 'bun_runtime'],
+  // #10640: the declined migrations and the v0.53.0 host-work report are read from the brain, so `--only` connects it too.
+  engineChecks: ['minions_migration'],
   run: runMinionsMigration,
 };

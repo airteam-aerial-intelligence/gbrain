@@ -11,6 +11,8 @@
  * mirror never resurrected one. A file that differs from the database refuses the forget (the uncoordinated-edit
  * refusal every coordinated page write gives) instead of leaving it unstruck.
  */
+import { ruleOwnerOnly } from '../rules/admission.ts';
+import { isRuleSlug } from '../rules/record.ts';
 import { existsSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
@@ -27,6 +29,7 @@ import { remoteForgetRaced, supersessionGuarded } from '../trust/supersede-handl
 import { materializedPage } from './segmented-apply.ts';
 import { prepareFileTarget, snapshotLedger, unreadPageFile } from './page-prepare.ts';
 import { pageIdentityError } from './page-identity.ts';
+import { withTrustKeep } from './context.ts';
 import { MEMBER_PAGE_PREFIX, onOwnedMemoryPageSql } from '../access/member-facts.ts';
 import { unbackedEntitySql } from '../facts/withdrawal-schema.ts';
 import { storedOwnerSpeaksForItself } from './page-visibility.ts';
@@ -120,6 +123,7 @@ export async function prepareForgetMutation(engine: BrainEngine, row: WriteReque
   const rawId = String(p.id ?? '').trim();
   const sourceId = row.source_id;
   const remote = row.authority.remote !== false;
+  if (remote && isRuleSlug(row.slug)) throw ruleOwnerOnly(row.slug);
   const reason = typeof p.reason === 'string' && p.reason.trim() ? p.reason.trim() : null;
   // GST-359 D: a member's withdrawal of a fact on its own member page (submitForgetMutation records the page).
   const ownPage = remote && typeof p.member_page === 'string' && p.member_page === row.slug && row.slug.startsWith(MEMBER_PAGE_PREFIX) ? row.slug : null;
@@ -199,14 +203,29 @@ export async function prepareForgetMutation(engine: BrainEngine, row: WriteReque
       if (held) await held.apply(tx, preimage ?? null);
       // Even an expired legacy fact acquires a ledger row (forget_fact then finishes failed), so a stale import cannot reactivate it.
       const publication = { withdrawnAt, expectedSlugs: plan.slugs };
-      pages = (await recordFactWithdrawal(tx, id, sourceId, worldOnly, ownPage
-        ? { requestId: row.id, semanticReview: false, memberPage: ownPage, publication }
-        : { requestId: row.id, semanticReview: p.semantic_review !== false, excludePrivate, publication })).pages.map(page => page.slug);
-      if (reason) await tx.executeRaw(`UPDATE facts SET context=concat_ws(' | ',NULLIF(context,''),$3::text)
-        WHERE id=$1 AND source_id=$2`, [id, sourceId, `forgotten: ${reason}`]);
+      const commitMeta: { subject?: string; visibility?: string } = {};
+      const commit = await recordFactWithdrawal(tx, id, sourceId, worldOnly, ownPage
+        ? { requestId: row.id, semanticReview: false, memberPage: ownPage, publication, commitMeta }
+        : { requestId: row.id, semanticReview: p.semantic_review !== false, excludePrivate, publication, commitMeta });
+      pages = commit.pages.map(page => page.slug);
+      // #9739: the reason annotates the withdrawal and authors no claim, so the fact keeps its stored trust tier.
+      if (reason) await withTrustKeep(tx, ['facts'], () => tx.executeRaw(`UPDATE facts SET context=concat_ws(' | ',NULLIF(context,''),$3::text)
+        WHERE id=$1 AND source_id=$2`, [id, sourceId, `forgotten: ${reason}`]));
+      // Internal post-commit signal for local-only compiled-summary staleness warnings;
+      // receiptFor() strips _affected_withdrawal unconditionally so remote/public receipts never see it.
+      // Pages are capped at 32 slugs (~2 KiB max) to stay strictly inside the 16 KiB journal outcome reservation.
+      const MAX_AFFECTED_PAGES = 32;
+      const affectedWithdrawal = commit.withdrawn && !remote && commitMeta.visibility === 'world'
+        ? {
+            subject: commitMeta.subject ?? '*',
+            visibility: 'world' as const,
+            pages: pages.slice(0, MAX_AFFECTED_PAGES),
+            ...(pages.length > MAX_AFFECTED_PAGES ? { pages_truncated: true as const } : {}),
+          }
+        : undefined;
       return row.operation === 'forget'
-        ? { id: rawId, expired: fact.expired_at === null, reason, protocol_version: 1 }
-        : { id, expired: true, path: 'legacy_db', reason: reason ?? 'forgotten' };
+        ? { id: rawId, expired: fact.expired_at === null, reason, protocol_version: 1, ...(affectedWithdrawal ? { _affected_withdrawal: affectedWithdrawal } : {}) }
+        : { id, expired: true, path: 'legacy_db', reason: reason ?? 'forgotten', ...(affectedWithdrawal ? { _affected_withdrawal: affectedWithdrawal } : {}) };
     },
     // The publication removed the withdrawn pages' chunks; rebuild them now, as a CLI process exits without a
     // resident projection worker. A failed rebuild stays queued as durable projection work.

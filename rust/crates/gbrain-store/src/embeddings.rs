@@ -1,7 +1,7 @@
 //! Embedding state of chunks, pages and takes (core).
 //!
 //! Members: getEmbeddingsByChunkIds, countStaleChunks, sumStaleChunkChars,
-//! setPageEmbeddingSignature, invalidateStaleSignatureEmbeddings, invalidateContentDriftEmbeddings,
+//! setPageEmbeddingSignature, readPageProvenanceComplete, invalidateStaleSignatureEmbeddings, invalidateContentDriftEmbeddings,
 //! listStaleChunks, readEmbeddingStateCounts, listEmbeddingStateRows, getChunksWithEmbeddings,
 //! updateTakeEmbeddings, getTakeEmbeddings, countStaleTakes, listStaleTakes.
 //!
@@ -13,6 +13,7 @@
 //!   vector write or delete, so a reader can tell that its cached vectors are out of date.
 //! - `B 's' <page id>` -> the page's embedding signature (PGLite's `pages.embedding_signature`),
 //!   UTF-8.
+//! - `B 'b' <page id>` -> the page's embedding ledger row (`page_embedding_budget`).
 //! - `B 'k' <take id>` -> the take's `claim_rev` when its vector was written, u64 BE. A take
 //!   vector counts only while this equals the take's current `claim_rev` (PGLite compares
 //!   `embedded_text_hash` with `md5(claim)`); a claim edit makes the vector stale at once.
@@ -28,6 +29,7 @@ use crate::chunks::{
     ChunkRecord, EmbedState, SegmentView, chunk_rows, read_chunks, read_segment_view,
 };
 use crate::error::{STORE_CORRUPT, StoreError};
+use crate::generations::needs_rederive::page_marked;
 use crate::kv::{KvRead, KvWrite, scan_prefix};
 use crate::pages::{PageRecord, all_pages, read_page};
 use crate::sources::{DEFAULT_SOURCE, read_source};
@@ -38,6 +40,8 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+pub mod stale_work;
 
 const CHUNK_VECTOR: u8 = b'c';
 const TAKE_VECTOR: u8 = b't';
@@ -76,10 +80,25 @@ fn generation_key() -> [u8; 2] {
     [keys::EMBEDDING_STATE, GENERATION]
 }
 
-fn signature_key(page_id: u64) -> Vec<u8> {
+pub(crate) fn signature_key(page_id: u64) -> Vec<u8> {
     let mut key = vec![keys::EMBEDDING_STATE, PAGE_SIGNATURE];
     key.extend_from_slice(&page_id.to_be_bytes());
     key
+}
+
+/// The shadow seed (`seed.rs`): stores a page's `embedding_signature` as another engine holds it.
+pub(crate) fn seed_page_signature(
+    tx: &mut dyn KvWrite,
+    page_id: u64,
+    signature: &str,
+) -> Result<()> {
+    tx.put(&signature_key(page_id), signature.as_bytes())
+}
+
+/// The shadow follow (`seed/follow.rs`): removes a page's `embedding_signature` and nothing else:
+/// the vectors of its chunks are the chunks' own.
+pub(crate) fn clear_page_signature(tx: &mut dyn KvWrite, page_id: u64) -> Result<()> {
+    tx.delete(&signature_key(page_id))
 }
 
 fn take_state_key(take_id: u64) -> Vec<u8> {
@@ -228,6 +247,36 @@ pub fn scan_take_vectors(
     failure.map_or(Ok(()), Err)
 }
 
+/// Whether a take holds a vector written for its current claim: PGLite's `takes.embedding IS NOT
+/// NULL`. `addTakesBatch` sets the column to NULL when it changes a claim; the store keeps the old
+/// vector record, so only a vector at the take's claim revision counts (embedding_catalog.rs).
+pub(crate) fn any_take_vector(read: &dyn KvRead) -> Result<bool> {
+    let (mut found, mut failure) = (false, None);
+    scan_prefix(
+        read,
+        &[keys::EMBEDDING_STATE, TAKE_VECTOR],
+        false,
+        &mut |k, _| {
+            let exists = k
+                .get(2..10)
+                .and_then(keys::be8)
+                .ok_or_else(|| corrupt("take vector key"))
+                .and_then(|id| take_vector_is_current(read, id));
+            match exists {
+                Ok(current) => {
+                    found = current;
+                    !found
+                }
+                Err(e) => {
+                    failure = Some(e);
+                    false
+                }
+            }
+        },
+    )?;
+    failure.map_or(Ok(found), Err)
+}
+
 /// Whether the take's stored vector was written for its current claim.
 fn take_vector_is_current(read: &dyn KvRead, take_id: u64) -> Result<bool> {
     let Some(take) = read_take(read, take_id)? else {
@@ -243,7 +292,10 @@ fn take_vector_rev(read: &dyn KvRead, take_id: u64) -> Result<Option<u64>> {
 }
 
 /// The take's vector when it was written for the take's current claim.
-fn current_take_vector(read: &dyn KvRead, take: &TakeRecord) -> Result<Option<StoredVector>> {
+pub(crate) fn current_take_vector(
+    read: &dyn KvRead,
+    take: &TakeRecord,
+) -> Result<Option<StoredVector>> {
     if take_vector_rev(read, take.id)? != Some(take.claim_rev) {
         return Ok(None);
     }
@@ -264,7 +316,8 @@ pub fn read_chunk_vector(
 }
 
 /// The vector generation: 0 on a store that never held a vector, then one more for every vector
-/// write or delete.
+/// write or delete, and for a statement that changes the chunk id under a kept vector
+/// (`keyed_index::KeyedWriter::flush`).
 pub fn vector_generation(read: &dyn KvRead) -> Result<u64> {
     match read.get(&generation_key())? {
         None => Ok(0),
@@ -272,8 +325,18 @@ pub fn vector_generation(read: &dyn KvRead) -> Result<u64> {
     }
 }
 
+/// Whether `key` is the vector generation's key.
+pub(crate) fn is_generation_key(key: &[u8]) -> bool {
+    key == generation_key()
+}
+
+/// Whether the chunk at `page_id`, `chunk_index` has a stored vector.
+pub(crate) fn has_chunk_vector(read: &dyn KvRead, page_id: u64, chunk_index: u32) -> Result<bool> {
+    Ok(read.get(&chunk_vector_key(page_id, chunk_index))?.is_some())
+}
+
 /// Raises the vector generation by one, in `tx`.
-fn bump_generation(tx: &mut dyn KvWrite) -> Result<()> {
+pub(crate) fn bump_generation(tx: &mut dyn KvWrite) -> Result<()> {
     let next = vector_generation(&*tx)? + 1;
     tx.put(&generation_key(), &next.to_be_bytes())
 }
@@ -353,9 +416,16 @@ pub(crate) fn reset_page_vectors(tx: &mut dyn KvWrite, page_id: u64, now_us: i64
     Ok(())
 }
 
+/// Clears a page's embedding signature (PGLite's `embedding_signature=NULL`), as a fact
+/// withdrawal does for each page it invalidates (`facts::withdrawal_pages`).
+pub(crate) fn clear_signature(tx: &mut dyn KvWrite, page_id: u64) -> Result<()> {
+    tx.delete(&signature_key(page_id))
+}
+
 /// Deletes this family's records of a page that is deleted for good (`cascade::remove_page_rows`).
 pub(crate) fn remove_page_rows(tx: &mut dyn KvWrite, page: &PageRecord) -> Result<()> {
     tx.delete(&signature_key(page.id))?;
+    crate::page_embedding_budget::remove_page_budget(tx, page.id)?;
     let mut prefix = vec![keys::EMBEDDING_STATE, CHUNK_VECTOR];
     prefix.extend_from_slice(&page.id.to_be_bytes());
     let mut doomed = Vec::new();
@@ -509,25 +579,77 @@ impl PageCtx {
 }
 
 /// Every page (soft-deleted included) in page id order, with its chunks and signature.
-fn page_contexts(read: &dyn KvRead) -> Result<Vec<PageCtx>> {
-    let mut pages = all_pages(read)?;
-    pages.sort_by_key(|p| p.id);
-    let mut out = Vec::with_capacity(pages.len());
-    for page in pages {
-        let chunks = read_chunks(read, page.id)?;
-        let view = read_segment_view(read, page.id)?;
-        let signature = read_signature(read, page.id)?;
-        out.push(PageCtx {
-            page,
-            signature,
-            chunks,
-            view,
-        });
+/// One applying hold: the page context, the ledger state, its reason and its update time in microseconds.
+type ApplyingHold = (PageCtx, String, Option<String>, i64);
+
+/// The budget holds the large-page budget reads apply to: a ledger row not `open` on a live page without
+/// `embed_skip`, whose body is over the inline limit (`body_bytes` of a segmented page, else the inline text's bytes) or
+/// whose reason is an archive or call import hold. Each with its page context, state, reason and update time.
+fn applying_holds(read: &dyn KvRead) -> Result<Vec<ApplyingHold>> {
+    const ALWAYS_APPLIES: [&str; 3] = ["archive_backfill", "archive_open_day", "call_import"];
+    let mut out = Vec::new();
+    for ctx in page_contexts(read)? {
+        if !ctx.live() || ctx.embed_skip() {
+            continue;
+        }
+        let Some((state, reason, updated_at)) =
+            crate::page_embedding_budget::read_state_reason_updated(read, ctx.page.id)?
+        else {
+            continue;
+        };
+        if state == "open" {
+            continue;
+        }
+        let bytes = match crate::page_body::segmented_reference(read, ctx.page.id)? {
+            Some((_, body_bytes)) => body_bytes,
+            None => i64::try_from(ctx.page.compiled_truth.len() + ctx.page.timeline.len()).ok(),
+        };
+        if bytes.is_some_and(|b| b > 1_048_576)
+            || reason
+                .as_deref()
+                .is_some_and(|r| ALWAYS_APPLIES.contains(&r))
+        {
+            out.push((ctx, state, reason, updated_at));
+        }
     }
     Ok(out)
 }
 
-fn read_signature(read: &dyn KvRead, page_id: u64) -> Result<Option<String>> {
+fn page_contexts(read: &dyn KvRead) -> Result<Vec<PageCtx>> {
+    let mut pages = all_pages(read)?;
+    pages.sort_by_key(|p| p.id);
+    pages
+        .into_iter()
+        .map(|page| page_context(read, page))
+        .collect()
+}
+
+/// [`page_contexts`] for only the pages that hold a chunk record with one of `chunk_ids`, found
+/// by their keyed entries (`keyed_index.rs`): the same contexts, in the same order, that a
+/// chunk-id read keeps from the full list.
+fn page_contexts_holding(read: &dyn KvRead, chunk_ids: &HashSet<u64>) -> Result<Vec<PageCtx>> {
+    let mut out = Vec::new();
+    for id in crate::keyed_index::pages_holding_chunks(read, chunk_ids)? {
+        if let Some(page) = crate::pages::read_page_by_id(read, id)? {
+            out.push(page_context(read, page)?);
+        }
+    }
+    Ok(out)
+}
+
+fn page_context(read: &dyn KvRead, page: PageRecord) -> Result<PageCtx> {
+    let chunks = read_chunks(read, page.id)?;
+    let view = read_segment_view(read, page.id)?;
+    let signature = read_signature(read, page.id)?;
+    Ok(PageCtx {
+        page,
+        signature,
+        chunks,
+        view,
+    })
+}
+
+pub(crate) fn read_signature(read: &dyn KvRead, page_id: u64) -> Result<Option<String>> {
     read.get(&signature_key(page_id))?
         .map(|bytes| String::from_utf8(bytes).map_err(|_| corrupt("page signature")))
         .transpose()
@@ -720,6 +842,10 @@ impl Store {
         let read = self.read()?;
         let mut out = Vec::new();
         for ctx in page_contexts(&*read)? {
+            // `staleChunkWhere`'s `NOT budgetLimited`: a held or capped large page leaves the queue.
+            if !ctx.live() || ctx.embed_skip() || stale_work::budget_limited(&*read, &ctx.page)? {
+                continue;
+            }
             for chunk in ctx.live_body() {
                 if options.stale(&ctx, chunk) {
                     out.push(each(chunk));
@@ -727,6 +853,73 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// `listBudgetLimitedRows({ column, sourceId?, signature })`: the held and capped pages over the inline size
+    /// limit (or held for an archive or call import) that still have chunks waiting, grouped by source, state and
+    /// reason (`awaiting_approval` for none), each group's page, chunk and character counts, by byte order of source,
+    /// state and reason as the SQL's `COLLATE "C"` keys sort. A chunk waits when it has no vector, when an inline page's
+    /// chunk was never embedded, or when `signature` is given and the page is stamped with another one; only the live
+    /// body's chunks count (`chunkGenerationFilter`). Live pages without `embed_skip` only.
+    pub fn list_budget_limited_rows(
+        &self,
+        source_id: Option<&str>,
+        signature: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let read = self.read()?;
+        let mut groups: BTreeMap<(String, String, String), (i64, i64, i64)> = BTreeMap::new();
+        for (ctx, state, reason, _) in applying_holds(&*read)? {
+            if source_id.is_some_and(|id| id != ctx.page.source_id) {
+                continue;
+            }
+            let segmented = crate::chunks::segmented(&ctx.page);
+            let resigned = signature
+                .is_some_and(|target| ctx.signature.as_deref().is_some_and(|sig| sig != target));
+            let (mut chunks, mut chars) = (0i64, 0i64);
+            for chunk in ctx.live_body() {
+                if !chunk.embed.has_vector()
+                    || (!segmented && chunk.embed.embedded_at_us.is_none())
+                    || resigned
+                {
+                    chunks += 1;
+                    chars += chunk.chunk_text.chars().count() as i64;
+                }
+            }
+            if chunks == 0 {
+                continue;
+            }
+            let entry = groups
+                .entry((
+                    ctx.page.source_id.clone(),
+                    state,
+                    reason.unwrap_or_else(|| "awaiting_approval".into()),
+                ))
+                .or_default();
+            entry.0 += 1;
+            entry.1 += chunks;
+            entry.2 += chars;
+        }
+        Ok(groups
+            .into_iter()
+            .map(|((source_id, state, reason), (pages, chunks, chars))| {
+                json!({ "source_id": source_id, "state": state, "reason": reason, "pages": pages, "chunks": chunks, "chars": chars })
+            })
+            .collect())
+    }
+
+    /// `readBudgetHoldAge()`: of the holds `listBudgetLimitedRows` reads (chunks or not), how many were last updated
+    /// more than a day ago, and the oldest update time (null when there is none).
+    pub fn read_budget_hold_age(&self) -> Result<Value> {
+        let read = self.read()?;
+        let cutoff = self.env.now_micros() - 86_400_000_000;
+        let (mut stale, mut oldest) = (0i64, None::<i64>);
+        for (_, _, _, updated_at) in applying_holds(&*read)? {
+            if updated_at < cutoff {
+                stale += 1;
+            }
+            oldest = Some(oldest.map_or(updated_at, |o| o.min(updated_at)));
+        }
+        Ok(json!({ "stale": stale, "oldest": oldest.map(crate::env::iso) }))
     }
 
     /// `countStaleChunks(opts?)`: chunks the embed job would select (no vector; with a signature,
@@ -743,7 +936,7 @@ impl Store {
             .sum())
     }
 
-    /// `listStaleChunks(opts?)`: vector-less chunks of live, non-embed_skip pages, keyset-paged in
+    /// `listStaleChunks(opts?)`: vector-less chunks of live, non-embed_skip, not budget-limited pages, keyset-paged in
     /// `(page_id, chunk_index)` order, or newest page first with `orderBy: 'updated_desc'`.
     pub fn list_stale_chunks(&self, options: &ListStaleChunksOptions) -> Result<Vec<Value>> {
         let read = self.read()?;
@@ -767,6 +960,7 @@ impl Store {
                     .source_id
                     .as_deref()
                     .is_some_and(|id| id != ctx.page.source_id)
+                || stale_work::budget_limited(&*read, &ctx.page)?
             {
                 continue;
             }
@@ -817,6 +1011,26 @@ impl Store {
             .collect())
     }
 
+    /// `readUnembeddedPageSummary(sourceId, column)`: `{ pages, oldest, held }` over the live,
+    /// non-embed_skip pages of the source with a visible chunk that has no vector. This store keeps
+    /// no embedding budget rows, so `held` is 0.
+    pub fn read_unembedded_page_summary(&self, source_id: &str) -> Result<Value> {
+        let read = self.read()?;
+        let mut pages = 0u64;
+        let mut oldest: Option<i64> = None;
+        for ctx in page_contexts(&*read)? {
+            if !ctx.live() || ctx.embed_skip() || ctx.page.source_id != source_id {
+                continue;
+            }
+            if ctx.visible().any(|c| !c.embed.has_vector()) {
+                pages += 1;
+                let at = ctx.page.updated_at_us;
+                oldest = Some(oldest.map_or(at, |o| o.min(at)));
+            }
+        }
+        Ok(json!({ "pages": pages, "oldest": oldest.map(crate::env::iso), "held": 0 }))
+    }
+
     /// `setPageEmbeddingSignature(slug, { signature, sourceId? })`: stamps the page (slug as
     /// written, in `sourceId` or `default`). A missing page is a no-op.
     pub fn set_page_embedding_signature(
@@ -831,6 +1045,40 @@ impl Store {
             }
             Ok(())
         })
+    }
+
+    /// `readPageProvenanceComplete(slug, sourceId, model, dims, column)`: whether the page (in an
+    /// unarchived source) has at least one visible chunk of its current text projection and every
+    /// one holds a vector in the target space (`in_current_space`). A missing page, an archived or
+    /// missing source and an unsealed page answer false. The store keeps one vector column, so the
+    /// shell refuses any other `column` before this call.
+    pub fn read_page_provenance_complete(
+        &self,
+        slug: &str,
+        source_id: &str,
+        model: &str,
+        dims: Option<u32>,
+    ) -> Result<bool> {
+        let read = self.read()?;
+        let Some(page) = read_page(&*read, source_id, slug)? else {
+            return Ok(false);
+        };
+        if !read_source(&*read, source_id)?.is_some_and(|s| !s.archived) {
+            return Ok(false);
+        }
+        let chunks = read_chunks(&*read, page.id)?;
+        let view = read_segment_view(&*read, page.id)?;
+        let ctx = PageCtx {
+            signature: None,
+            page,
+            chunks,
+            view,
+        };
+        if !ctx.sealed() {
+            return Ok(false);
+        }
+        let mut visible = ctx.visible().peekable();
+        Ok(visible.peek().is_some() && visible.all(|c| in_current_space(c, model, dims)))
     }
 
     /// `invalidateStaleSignatureEmbeddings({ signature, sourceId?, includeNullSignature? })`: drops
@@ -898,6 +1146,7 @@ impl Store {
                         .as_deref()
                         .is_some_and(|id| id != ctx.page.source_id)
                     || !source_live(&*tx, &mut sources, &ctx.page.source_id)?
+                    || stale_work::budget_limited(&*tx, &ctx.page)?
                 {
                     continue;
                 }
@@ -935,12 +1184,15 @@ impl Store {
         let wanted: HashSet<u64> = ids.iter().copied().collect();
         let read = self.read()?;
         let mut out = Vec::new();
-        for ctx in page_contexts(&*read)? {
+        for ctx in page_contexts_holding(&*read, &wanted)? {
             if !ctx.sealed() {
                 continue;
             }
             for chunk in ctx.visible() {
-                if !wanted.contains(&chunk.id) || !chunk.embed.has_vector() {
+                if !wanted.contains(&chunk.id)
+                    || !chunk.embed.has_vector()
+                    || page_marked(&*read, chunk.page_id)?
+                {
                     continue;
                 }
                 if let Some(stored) = read_chunk_vector(&*read, chunk.page_id, chunk.chunk_index)? {
@@ -965,12 +1217,15 @@ impl Store {
         let wanted: HashSet<u64> = ids.iter().copied().collect();
         let read = self.read()?;
         let mut out = Vec::new();
-        for ctx in page_contexts(&*read)? {
+        for ctx in page_contexts_holding(&*read, &wanted)? {
             if !ctx.sealed() {
                 continue;
             }
             for chunk in ctx.visible() {
-                if !wanted.contains(&chunk.id) || !chunk.embed.has_vector() {
+                if !wanted.contains(&chunk.id)
+                    || !chunk.embed.has_vector()
+                    || page_marked(&*read, chunk.page_id)?
+                {
                     continue;
                 }
                 if let Some(stored) = read_chunk_vector(&*read, chunk.page_id, chunk.chunk_index)? {
@@ -1005,7 +1260,7 @@ impl Store {
             };
             let sealed =
                 page.text_projection_revision.as_deref() == Some(page.knowledge_revision.as_str());
-            if !options.include_unsealed && !sealed {
+            if !options.include_unsealed && (!sealed || page_marked(&*read, page.id)?) {
                 continue;
             }
             for row in chunk_rows(&*read, &page, true, options.include_unsealed)? {

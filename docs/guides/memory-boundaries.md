@@ -198,12 +198,16 @@ The agent runs `gbrain get <slug> --grep pricing --context 1` (MCP:
 matter), down to the next heading of the same or a higher level, with the
 headings above it. If no heading matches, the error lists the page's headings
 (up to 20). `--grep` returns each paragraph with a line containing the text
-(plain text, not a pattern) plus `--context` paragraphs either side (default
-1, at most 5), with line numbers and `total_matches`. It returns at most 50
+(plain text, not a pattern; `--grep 'uptime|SLA'` also matches either word,
+while a spaced pipe such as `'| seats |'` stays literal) plus `--context`
+paragraphs either side (default 1, at most 5), with line numbers and
+`total_matches`. It returns at most 50
 matching paragraphs and 100,000 characters, and says `truncated` when it
 stops early. The line numbers are the ones a `--body window` read takes:
 `gbrain get <slug> --body window --lines 100-140` reads lines 100 to 140
-(`--lines 100` reads one line, `--bytes 0-999` the first 1,000 bytes).
+(`--lines 100` reads one line, `--bytes 0-999` the first 1,000 bytes). You can
+also append `#line=100` (centered 20 lines each side) or `#line=100-140`
+directly to the slug in `get_page` or `gbrain get '<slug>#line=100-140'`.
 Both read the same text a window does, so they show a remote caller nothing a
 window would not, and they work on segmented pages one segment at a time.
 Every `get_page` response carries `chars`, the characters of page text it
@@ -332,6 +336,8 @@ wrong with the page.
 | Company-brain inspection | 5 MB per file | unchanged |
 | Transcript ingest input (Claude Code `.jsonl`) | 10 MiB by default, 50 MiB hard cap | unchanged |
 | Code files | 5 MB | unchanged |
+| Document conversion (`gbrain capture --file`, `gbrain import <file>`, `gbrain import <dir> --convert-documents`, inbox drops for `.docx`/`.xlsx`/`.pptx`/`.csv`/`.tsv`/`.svg`) | 32 MiB input (5 MiB `.svg`; ZIP 16 MiB/member, 64 MiB decompressed, 5,000 entries, default 200× ratio after 1 MiB grace via `ingestion.zip_max_ratio`; 50 sheets / 10,000 rows × 100 cols; output capped at 24 MiB minus 64 KiB headroom) | split or shrink the file, or raise `ingestion.zip_max_ratio` (1–10,000) for a known-safe archive |
+| HEIC / HEIF / AVIF image decoding (`gbrain import`, multimodal image sync) | 268,402,689 px default (`ingestion.max_image_pixels`), 32,768 max dimension, 15 s decode timeout | resize the image, or raise `ingestion.max_image_pixels` (1,024–2,000,000,000) for a known-safe photo |
 
 **Reading a large page.** Large reads come back in windows, not as one
 response, because agent transports and harness result caps can't carry tens of

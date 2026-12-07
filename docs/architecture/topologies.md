@@ -495,6 +495,12 @@ content receipt of every moved gbrain-owned content source (nested sources by re
 their own transaction and report them as `content_receipts`; a receipt an older release left
 behind is rebound by `gbrain repair content-receipt-root` ([repair guide](../guides/repair.md#content-receipt-root)).
 
+**Git durability follows the owner.** A cross-host accept records the previous owner's
+[`git_durability`](#git-durability) on the successor's binding: `disabled` as is, `enabled` only when
+the read-only push probe `git-durability --enable` runs passes on the accepted checkout; otherwise
+nothing is recorded and the accept result carries the `git_durability_not_enabled` warning, with the
+probe failure and the enable command, as `writer activate` does.
+
 <a id="transfer-manifest-scope"></a>**What the manifest covers.** In a Git checkout, the transfer, `sources
 set-path` (rebind), clone and reclone manifest covers the files Git tracks
 (`git ls-files --cached`), hashed from their bytes in the working tree; a
@@ -514,6 +520,16 @@ on the owner host instead of copying ignored files. Upgrading removes the
 per-file path and hash maps releases before v0.60.69 stored with prepared
 transfers and clone recovery records (migration v218); only digests and counts
 remain.
+
+If the successor is a different Git repository, keep each repository's
+[commit ledger](../guides/shared-checkout-git.md#commit-ledger) in its own
+Git common directory. The transfer manifest verifies tracked working-tree
+files, and two repositories can match that manifest while having different
+commit histories. Create any commits in the successor through
+`gbrain git commit-push` rather than copying the predecessor's ledger: a
+copied ledger gives `foreign_writers` the predecessor's covered-window start
+(`ledger_start`) when it checks the successor, so pre-existing local commits
+in the successor can read as foreign instead of uncovered.
 
 Live, young or foreign legacy locks block activation regardless of expiry. For
 exact dead same-host holders only, preview with
@@ -558,6 +574,19 @@ neither relaxes anything else:
   between prepare and accept refuses with detail `stale_record`, so prepare
   again from a fresh status. The flag without `--self-transfer` is a usage
   error.
+- <a id="lost-reservation"></a>*Same path and directory, reservation gone (#10260):* when
+  the reservation beside the root was deleted (a file-sync client or a cleanup
+  of the parent folder) and the stamp still names this owner, the recorded root
+  and the directory's exact device, inode and birth time, every verb refuses
+  `recovery_required` with detail `ownership_reservation_missing` and a `fix`.
+  Run the self-transfer **without** `--confirm-relocated-root`: prepare checks
+  the stamp against this brain and the worktree this host owns under the
+  worktree lock, accept re-creates the reservation with the stamp's token
+  (exclusive create, so a racing claimant wins and accept refuses). An active
+  source sync imported from Git whose repository (found from its folder, as sync
+  finds it) no longer holds its last imported commit refuses
+  `checkout_git_missing`, at prepare and again at accept, until the repository
+  is restored.
 - *Recorded path now a symlink to the moved checkout:* run
   `gbrain sources set-path <source> <recorded-or-real-path>` on the owner host.
   When the recorded path resolves to the target and the reservation under the
@@ -611,6 +640,10 @@ home (see [where the coordination lock lives](#coordination-lock)): set
 `GBRAIN_COORDINATION_HOME` to a mounted directory outside the checkout so the lock
 survives recreation, because the default `~/.gbrain/persistence` usually sits on the
 container's ephemeral filesystem.
+A prebuilt brain copied into each container (its checkout and the reservation beside
+it) is a new directory at its recorded path, usually on a new filesystem device: its
+first write refuses with `physical_root_directory_changed`, and the relocated-root
+self-transfer that refusal names re-stamps it once per container.
 
 <a id="coordination-lock"></a>**Where the coordination lock lives.** Every
 canonical checkout has one native lock file that all of its writers share, and
