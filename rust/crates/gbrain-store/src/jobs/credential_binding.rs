@@ -4,8 +4,9 @@
 //!
 //! Members: readCredentialBindingForUpdate, writeCredentialBinding and writeCredentialReadsUnscoped (the binding
 //! `gbrain access member bind` and `gbrain auth` write); the token and client reads of readLiveMember and readMayActFor
-//! (read_live_credential); readAccessCredentials; and the write re-check reads readOAuthClientWriteGrant and
-//! readAccessTokenWriteGrant.
+//! (read_live_credential); readAccessCredentials; the write re-check reads readOAuthClientWriteGrant and
+//! readAccessTokenWriteGrant; and hasNonOwnerAccessHolder, whoami's `shared` read (`engine-sql/write-misc.ts`), which
+//! also reads the member records of `access_members.rs`.
 //!
 //! No keys of its own: it reads and writes the token records of `access_tokens.rs` (`m 0x2B id`) and the client records
 //! of `oauth_clients.rs` (`m 0x2A client_id`); a client write goes through `put_client`, which holds the row to the
@@ -13,10 +14,12 @@
 //! which compares a UUID (`id = $1`, so any case). The `FOR UPDATE` and `FOR SHARE` locks have nothing to wait for
 //! here: the store runs one write transaction at a time.
 
-use super::access_tokens::{TokenRecord, all_tokens, token_key};
-use super::oauth_clients::{all_clients, load_client, put_client};
+use super::access_tokens::{TokenRecord, all_tokens, any_token, token_key};
+use super::oauth_clients::{all_clients, any_client, load_client, put_client};
 use super::*;
+use crate::access_members::any_member;
 use crate::env::transaction_clock;
+use crate::error::INVALID_STATE;
 
 /// Which credential a binding names: an access token (by id text) or an OAuth client (by client_id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -188,6 +191,53 @@ impl Store {
         }
     }
 
+    /// `listCredentialMemberBindings(names)` (the brain-audience heuristic): `[{ name, member_id }]` for every token not
+    /// revoked whose name is one of `names`, then every client not deleted whose client id is one of them. Tokens come
+    /// in key order, then clients in key order (the SQL `UNION ALL` has no set order). An empty list reads nothing.
+    pub fn list_credential_member_bindings(&self, names: &[String]) -> Result<Value> {
+        if names.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let wanted: std::collections::BTreeSet<&str> = names.iter().map(String::as_str).collect();
+        let read = self.read()?;
+        let mut out = Vec::new();
+        for t in all_tokens(&*read)? {
+            if t.revoked_at.is_none() && wanted.contains(t.name.as_str()) {
+                out.push(json!({ "name": t.name, "member_id": t.member_id }));
+            }
+        }
+        for c in all_clients(&*read)? {
+            if c.deleted_at.is_none() && wanted.contains(c.client_id.as_str()) {
+                out.push(json!({ "name": c.client_id, "member_id": c.member_id }));
+            }
+        }
+        Ok(Value::Array(out))
+    }
+
+    /// `readAccessTokenAttest(id)` and `readOauthClientAttest(clientId)`: `{ attest_actor, attest_ops, attest_sources,
+    /// attest_read, member_id }` of the token whose id text is exactly `id` with its `revoked_at`, or of the client with
+    /// this client id with `client_id`, `deleted_at`, `grant_types` and `confidential` (a secret hash is stored); a
+    /// revoked token and a deleted client are read too. None when no row has the id.
+    pub fn read_credential_attest(&self, kind: CredentialKind, id: &str) -> Result<Option<Value>> {
+        let read = self.read()?;
+        Ok(match kind {
+            CredentialKind::Token => load_token(&*read, id)?.map(|t| {
+                json!({
+                    "revoked_at": t.revoked_at.map(iso), "attest_actor": t.attest_actor, "attest_ops": t.attest_ops,
+                    "attest_sources": t.attest_sources, "attest_read": t.attest_read, "member_id": t.member_id,
+                })
+            }),
+            CredentialKind::Client => load_client(&*read, id)?.map(|c| {
+                json!({
+                    "client_id": c.client_id, "deleted_at": c.deleted_at.map(iso), "attest_actor": c.attest_actor,
+                    "attest_ops": c.attest_ops, "attest_sources": c.attest_sources, "attest_read": c.attest_read,
+                    "member_id": c.member_id, "grant_types": c.grant_types,
+                    "confidential": c.client_secret_hash.is_some(),
+                })
+            }),
+        })
+    }
+
     /// `readAccessCredentials(by)`: `[{ kind, id, name }]`. By token name: the tokens not revoked with exactly that
     /// name, oldest first (a tie by id). By member: the tokens not revoked bound to exactly that member, by name in
     /// byte order (a tie by id), then the clients not deleted bound to it, by client id in byte order.
@@ -245,6 +295,51 @@ impl Store {
         ))
     }
 
+    /// `listOwnerCredentialRows(memberId)`: `[{ kind, id, name, row }]`, the live credentials bound to `memberId` as
+    /// guests/owner-credentials.ts read them: each token that is not revoked (its row the grant columns and `min_trust`,
+    /// as `jsonb_build_object` builds them) and each client that is not deleted (its row as `to_jsonb(c) -
+    /// 'client_secret_hash'`, its name the client name). Ordered by kind, name and id, each by byte, as `COLLATE "C"`.
+    pub fn list_owner_credential_rows(&self, member_id: &str) -> Result<Value> {
+        let read = self.read()?;
+        let mut rows: Vec<(String, String, String, Value)> = Vec::new();
+        for t in all_tokens(&*read)? {
+            if t.revoked_at.is_some() || t.member_id.as_deref() != Some(member_id) {
+                continue;
+            }
+            let row = json!({
+                "id": t.id, "scopes": t.scopes, "permissions": t.permissions, "private_pages": t.private_pages,
+                "private_facts": t.private_facts, "grant_revision": t.grant_revision,
+                "read_shared_revision": t.read_shared_revision, "source_grant": t.source_grant,
+                "source_id": t.source_id, "federated_read": t.federated_read,
+                "allowed_operations": t.allowed_operations, "takes_holders": t.takes_holders,
+                "min_trust": t.min_trust,
+            });
+            rows.push(("token".into(), t.name.clone(), t.id.clone(), row));
+        }
+        for c in all_clients(&*read)? {
+            if c.deleted_at.is_some() || c.member_id.as_deref() != Some(member_id) {
+                continue;
+            }
+            rows.push((
+                "client".into(),
+                c.client_name.clone(),
+                c.client_id.clone(),
+                c.to_grant_json(),
+            ));
+        }
+        rows.sort_by(|a, b| {
+            a.0.as_bytes()
+                .cmp(b.0.as_bytes())
+                .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+                .then_with(|| a.2.as_bytes().cmp(b.2.as_bytes()))
+        });
+        Ok(Value::Array(
+            rows.into_iter()
+                .map(|(kind, name, id, row)| json!({ "kind": kind, "id": id, "name": name, "row": row }))
+                .collect(),
+        ))
+    }
+
     /// `readOAuthClientWriteGrant(clientId)`: the columns the write re-check reads, of the client with this client id,
     /// deleted or not (the caller reads `deleted_at`, ISO text or NULL), or None.
     pub fn read_oauth_client_write_grant(&self, client_id: &str) -> Result<Option<Value>> {
@@ -274,5 +369,32 @@ impl Store {
                 })
             }),
         )
+    }
+
+    /// `hasNonOwnerAccessHolder(ownerMemberId)`: whether anyone besides the owner holds access, that is a member
+    /// neither disabled nor removed whose id is not `owner`, an unrevoked token bound to a member other than `owner`,
+    /// or an undeleted OAuth client bound to a member other than `owner`. An empty `owner` counts every enabled member.
+    /// Token expiry plays no part, as in the statement. One read snapshot answers all three, and each scan stops at
+    /// its first match (the statement's `LIMIT 1`).
+    ///
+    /// A holder the store does hold answers `true` on any store. A seeded store (it holds the seed manifest) that finds
+    /// none refuses with `invalid_state`, and whoami then reports `shared` as unknown (null): the seed does not copy
+    /// `access_members` (a gap), and a store seeded by an older build lost each app's `member_id`, so finding no holder
+    /// there does not show the brain is unshared.
+    pub fn has_non_owner_access_holder(&self, owner: &str) -> Result<bool> {
+        let read = self.read()?;
+        let other = |m: &Option<String>| m.as_deref().is_some_and(|m| m != owner);
+        let found = any_member(&*read, |m| {
+            m.disabled_at_us.is_none() && m.tombstoned_at_us.is_none() && m.id != owner
+        })? || any_token(&*read, |t| t.revoked_at.is_none() && other(&t.member_id))?
+            || any_client(&*read, |c| c.deleted_at.is_none() && other(&c.member_id))?;
+        if !found && read.get(&keys::meta(crate::seed::MANIFEST))?.is_some() {
+            return Err(StoreError::new(
+                INVALID_STATE,
+                "this store was seeded from another engine and the seed does not copy access members, so it cannot \
+                 say whether anyone besides the owner holds access",
+            ));
+        }
+        Ok(found)
     }
 }

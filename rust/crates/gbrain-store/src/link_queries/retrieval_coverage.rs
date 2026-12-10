@@ -24,6 +24,7 @@ use crate::Store;
 use crate::cli_reads::pg_text::pg_lower;
 use crate::error::Result;
 use crate::facts::{PrivacyPolicy, page_hidden};
+use crate::generations::needs_rederive::page_marked;
 use crate::keyword::parser::is_alnum_char;
 use crate::kv::KvRead;
 use crate::pages::{PageRecord, all_pages, read_page_by_id};
@@ -194,7 +195,8 @@ pub(super) fn in_scope(
         return Ok(false);
     }
     if live
-        && (page.deleted_at_us.is_some()
+        && (page_marked(read, page.id)?
+            || page.deleted_at_us.is_some()
             || page.frontmatter.contains_key(QUARANTINE_KEY)
             || sources.archived(&page.source_id)? != Some(false))
     {
@@ -213,7 +215,7 @@ pub(super) fn in_scope(
     if scope
         .exclude_slug_prefixes
         .iter()
-        .any(|prefix| page.slug.starts_with(prefix.as_str()))
+        .any(|prefix| crate::search::slug_matches_hard_exclude(&page.slug, prefix.as_str()))
     {
         return Ok(false);
     }
@@ -233,7 +235,7 @@ pub(super) fn in_scope(
 
 /// `haystack ~ '(^|[^[:alnum:]])<term>([^[:alnum:]]|$)'`: `term` occurs with no alphanumeric character
 /// right before or after it. Every occurrence is tried, overlapping ones included.
-fn token_match(haystack: &str, term: &str) -> bool {
+pub(crate) fn token_match(haystack: &str, term: &str) -> bool {
     if term.is_empty() {
         return false;
     }
@@ -255,10 +257,19 @@ fn token_match(haystack: &str, term: &str) -> bool {
 fn walk_scope(
     read: &dyn KvRead,
     scope: &CoverageScope,
+    visit: impl FnMut(&PageRecord, ProjectionClass) -> bool,
+) -> Result<()> {
+    walk_pages_in_scope(read, all_pages(read)?, scope, visit)
+}
+
+/// [`walk_scope`] over `pages` only.
+fn walk_pages_in_scope(
+    read: &dyn KvRead,
+    mut pages: Vec<PageRecord>,
+    scope: &CoverageScope,
     mut visit: impl FnMut(&PageRecord, ProjectionClass) -> bool,
 ) -> Result<()> {
     let mut sources = Sources::new(read);
-    let mut pages = all_pages(read)?;
     pages.sort_unstable_by_key(|page| page.id);
     for page in pages {
         if !in_scope(read, &mut sources, &page, scope, true)? {
@@ -396,18 +407,24 @@ impl Store {
         let read = self.read()?;
         let read = &*read;
         let (mut pending, mut by_design) = (false, false);
-        walk_scope(read, scope, |page, cls| {
-            if served(page) {
-                return true;
-            }
-            if cls == ProjectionClass::Protected {
-                by_design = true;
-                true
-            } else {
-                pending = true;
-                false
-            }
-        })?;
+        // A served page returns at once below, so only the unserved ones are walked (`keyed_index.rs`).
+        walk_pages_in_scope(
+            read,
+            crate::keyed_index::unserved_pages(read)?,
+            scope,
+            |page, cls| {
+                if served(page) {
+                    return true;
+                }
+                if cls == ProjectionClass::Protected {
+                    by_design = true;
+                    true
+                } else {
+                    pending = true;
+                    false
+                }
+            },
+        )?;
         Ok(ReadinessRow {
             pending,
             by_design: !pending && by_design,
@@ -421,7 +438,7 @@ fn top_counted(read: &dyn KvRead, id: u64) -> Result<bool> {
     let Some(page) = read_page_by_id(read, id)? else {
         return Ok(false);
     };
-    if page.deleted_at_us.is_some() || served(&page) {
+    if page.deleted_at_us.is_some() || served(&page) || page_marked(read, page.id)? {
         return Ok(false);
     }
     let Some(archived) = read_source(read, &page.source_id)?.map(|s| s.archived) else {

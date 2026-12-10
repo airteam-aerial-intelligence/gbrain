@@ -353,7 +353,8 @@ the request log. Removing a member stays a brain-host command
 (`gbrain access member rm`).
 
 New `memory-reader`, `memory-writer` and `coding-agent` grants are callable on
-the full surface and list the seven memory verbs plus `request_tools`, which
+the full surface and list the seven memory verbs, `correct` (when the grant
+can write) and `request_tools`, which
 returns any other tool's schema (`gbrain auth clients` shows the surface as
 `full (set by install)`); `gbrain agent register` daily-driver and coding-agent
 clients without `--surface` do the same. Their operation snapshot is still the
@@ -531,8 +532,12 @@ Fix it by binding first:
   `gbrain auth rescope --token <name> --may-act-for <members>`, and have its
   harness name each request's audience. For a local stdio agent, label each
   person and bind its server with
-  `gbrain setup <harness> --serves several --members <id,...>`
-  (`--stdio-member <member>` when one person alone uses it).
+  `gbrain setup claude-code --members <id,...>` or `gbrain setup codex --members <id,...>`
+  (`--stdio-member <member>` when one person alone uses it); for another harness, preview
+  `gbrain access serves several --members <id,...>`, then apply it with `--yes`. For a
+  bot harness (OpenClaw, Hermes, Grok Bot, Muse), which setup cannot bind, set
+  `gbrain config set mcp.stdio_may_act_for <members>`; once it holds a valid list (not
+  `none`), doctor stops flagging those harnesses. A Claude Code channel plugin keeps its finding.
 - Narrowing only, which leaves the credential unbound: when the channels sit
   in different sources, grant one audience's source with
   `gbrain auth rescope --token <name> --sources <source>` (or for a new harness
@@ -904,15 +909,14 @@ spending reservations, and settlement.
 ## Request log retention
 
 `gbrain serve --http` writes one `mcp_request_log` row per call, `tools/list`
-included, so the log grows without limit. Retention is off by default. Turn it
-on with a window of 30 to 3650 days:
+included. Retention defaults to 90 days (configurable from 30 to 3650 days):
 
 ```bash
 gbrain config set cycle.purge.mcp_request_log_retention_days 90
 ```
 
-Values from 1 to 29 are refused, because the built-in usage readers look back
-30 days. `0`, `off` or `gbrain config unset` turns it off again.
+Values from 1 to 29 are refused because built-in usage readers look back 30 days.
+Set `0` or `off` to disable retention; `gbrain config unset` restores 90 days.
 
 With retention on, the cycle `purge` phase (autopilot or `gbrain dream`)
 deletes rows older than the window. On a PGLite brain held by a live
@@ -938,8 +942,8 @@ it does not shrink a PGLite file that already grew.
 
 `gbrain doctor --only mcp_request_log_retention` reports the log's size and,
 with retention on, when the last prune ran and what it removed. It warns when
-the log passes about 1M rows or 1 GiB with retention off, and when no prune
-has run for 48 hours. Its fix that turns retention on asks the user first and
+the log passes about 1M rows or 1 GiB with retention off, and when overdue rows
+wait without a prune for 48 hours. Its fix that turns retention on asks the user first and
 is never part of `gbrain doctor --remediate`.
 
 ## Recover a failed step

@@ -24,8 +24,9 @@
 use crate::aliases::DerivedAliasValue;
 use crate::error::{Result, STORE_CORRUPT, StoreError};
 use crate::facts::{PrivacyPolicy, page_hidden};
+use crate::generations::needs_rederive::page_marked;
 use crate::kv::{KvRead, scan_prefix};
-use crate::pages::{all_pages, read_page};
+use crate::pages::read_page;
 use crate::{Store, keys};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -53,6 +54,25 @@ fn alias_prefix(sub: u8, parts: &[&str]) -> Vec<u8> {
         key.push(0);
     }
     key
+}
+
+/// Whether the source holds a page alias row of `alias_norm`, of any page and origin.
+pub(crate) fn alias_row_exists(
+    read: &dyn KvRead,
+    source_id: &str,
+    alias_norm: &str,
+) -> Result<bool> {
+    let mut found = false;
+    scan_prefix(
+        read,
+        &alias_prefix(PAGE_ALIAS, &[source_id, alias_norm]),
+        false,
+        &mut |_, _| {
+            found = true;
+            false
+        },
+    )?;
+    Ok(found)
 }
 
 /// Refuses text holding a NUL byte, as Postgres does for a text parameter.
@@ -128,7 +148,8 @@ impl Store {
         let types = key_texts(MEMBER, &q.types)?;
         let read = self.read()?;
         let mut hits = Vec::new();
-        for page in all_pages(&*read)? {
+        // Only pages whose lower-cased title is listed can match (`keyed_index.rs`).
+        for page in crate::keyed_index::pages_titled(&*read, titles.iter().copied())? {
             if page.deleted_at_us.is_some()
                 || !sources.contains(page.source_id.as_str())
                 || !types.contains(page.page_type.as_str())
@@ -137,6 +158,9 @@ impl Store {
             }
             let lower = page.title.to_lowercase();
             if !titles.contains(lower.as_str()) {
+                continue;
+            }
+            if page_marked(&*read, page.id)? {
                 continue;
             }
             if let Some(policy) = &q.exclude_private

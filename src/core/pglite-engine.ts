@@ -1,9 +1,9 @@
 import { registerManagedFilesystemEngine } from './persistence/filesystem-guard.ts';
 import { capabilitiesForEngineKind, type EngineCapabilities } from './engine-capabilities.ts';
 import { writerStamp } from './persistence/writer-versions.ts';
-import { assertReservedConfigWrite, noteRequestConfigWrite, requestConfigRows, requestConfigValue } from './config-snapshot.ts';
+import { assertReservedConfigWrite, BULK_CONFIG_EXCLUDED_WHERE, noteRequestConfigWrite, requestConfigRows, requestConfigValue } from './config-snapshot.ts';
 import { replaceDerivedLinks, replaceDerivedLinksBatch, type DerivedLinkBatchItem, type DerivedLinkOrigin, type DerivedLinkReplacementOptions } from './derived-links.ts';
-import { trackPgliteDatabase, PgliteClosingError, notifyPgliteOpened } from './pglite-lifecycle.ts';
+import { trackPgliteDatabase, PgliteClosingError, notifyPgliteOpened, snapshotPglitePreOpenLocks, pgliteReconnectState, runPgliteReconnectRetainingLock } from './pglite-lifecycle.ts';
 import { mutatePageTag } from './page-state/tags.ts';
 import type { PageKey, PageSnapshot, PageSnapshotOptions, PageWriteOptions } from './page-state/types.ts';
 import type { GetVersionsOpts, PageVersionRows } from './page-state/version-types.ts';
@@ -15,8 +15,8 @@ import { readPageSnapshotsBatch } from './page-snapshot-batch.ts';
 import { createPageVersion, type VersionHistory } from './page-state/versions.ts';
 import { moveSlugBindings, recordRenameAlias } from './page-state/rename-alias.ts';
 import { dropPhantomMigrationDuplicates } from './facts/ontology-rekey.ts';
-import { composablePgliteTransaction, transactionMemo } from './page-state/transactions.ts';
-import { configurePgliteCodecs, PgliteStatementCache } from './pglite-statements.ts';
+import { composablePgliteTransaction, refuseThroughEnclosing, runTransaction, transactionMemo, withStatementSignal } from './page-state/transactions.ts';
+import { configurePgliteCodecs, inCallerTransaction, PgliteStatementCache, untilSettled } from './pglite-statements.ts';
 import { snapshotSchemaInputs } from './snapshot-schema-inputs.ts';
 import type { PageReadScope } from './types.ts';
 import type { PageReadPolicy } from './types.ts';
@@ -82,7 +82,7 @@ import { logBatchRetry as auditLogBatchRetry, logBatchExhausted as auditLogBatch
 import { supportsHnswIterativeScan } from './vector-index.ts';
 import { searchIndexWalk, searchVectorPool, readVectorPool, type VectorPoolAttempt } from './search/vector-pool.ts';
 import { beforePlannerRead, plannerRead } from './planner-stats.ts';
-import { buildVectorSearchStatement, PAGE_SOURCE_STATS_SQL, SCOPE_CHUNKS_SQL, VECTOR_EXTENSION_VERSION_SQL, vectorScopeLoader, type PageSourceStats, type ScopeChunkCount } from './search/vector-statement.ts';
+import { buildVectorSearchStatement, PAGE_SOURCE_STATS_SQL, SCOPE_CHUNKS_SQL, SCOPE_CHUNKS_TOTAL_SQL, VECTOR_EXTENSION_VERSION_SQL, vectorScopeLoader, type PageSourceStats, type ScopeChunkCount } from './search/vector-statement.ts';
 import { withVectorSettings } from './search/vector-settings.ts';
 import { PGLITE_SCHEMA_SQL, getPGLiteSchema } from './pglite-schema.ts';
 import { DEFAULT_EMBEDDING_MODEL, DEFAULT_EMBEDDING_DIMENSIONS } from './ai/defaults.ts';
@@ -129,7 +129,7 @@ import { buildSourceFactorCase, buildHardExcludeClause, buildVisibilityClause, b
 import { RARE_TERM_CHUNK_CAP, rankOrFallbackByRarity, rareTermPagesSql, type RareTermPages } from './search/keyword-or-rarity.ts';
 import { keywordArmRows } from './search/keyword-identifier-probe.ts';
 import { privatePagesFilterFragment, privateSnapshotFilterFragment, privateLinkOriginFilterFragment, privateTimelineEventFilterFragment, privateFactFilterForReader, privatePagesFilterForCaller } from './search/private-visibility.ts';
-import { deletedPageProjectionHiddenSql } from './eligibility/sql.ts';
+import { deletedPageProjectionHiddenSql, rederiveHiddenSql } from './eligibility/sql.ts';
 import { EMBED_SKIP_FILTER_FRAGMENT } from './embed-skip.ts';
 import {
   vectorCastSuffix,
@@ -153,6 +153,7 @@ import * as codeTraversalCache from './engine-sql/code-traversal-cache.ts';
 import { getEdgesByChunk as getEdgesByChunkPglite, type PgliteCodeEdgesDeps } from './pglite-engine/code-edges.ts';
 import * as salienceImpl from './engine-sql/salience.ts';
 import * as pageLookupImpl from './engine-sql/page-lookup.ts';
+import * as knownNamesImpl from './engine-sql/known-names.ts';
 import type { FindPagesQuery, FoundPages } from './page-find.ts';
 import type { PageCountQuery, PageCounts, TypeGrouper } from './page-counts.ts';
 import * as healthImpl from './engine-sql/health.ts';
@@ -224,7 +225,6 @@ import * as notifierImpl from './engine-sql/notifier.ts';
 import * as cliReadsImpl from './engine-sql/cli-reads-import.ts';
 import * as worktreeClaimImpl from './engine-sql/worktree-claim.ts';
 import type { WorktreeClaimStore } from './engine-sql/worktree-claim.ts';
-import * as writerAdminImpl from './engine-sql/writer-admin.ts';
 import type { WriterAdminStateOptions, WriterAdminStore } from './engine-sql/writer-admin.ts';
 import * as writerReleaseImpl from './engine-sql/writer-release.ts';
 import type { CounterColumn } from './engine-sql/writer-release.ts';
@@ -233,7 +233,6 @@ import type { StoredWorktreeManifest } from './persistence/worktree-manifest.ts'
 import * as opCheckpointImpl from './engine-sql/op-checkpoint.ts';
 import * as persistenceDeclarationImpl from './engine-sql/persistence-declaration.ts';
 import type { DurablePersistenceSettings } from './engine-sql/persistence-declaration.ts';
-import * as persistenceJournalImpl from './engine-sql/persistence-journal.ts';
 import * as writeGuardsImpl from './engine-sql/write-guards.ts';
 import * as pageVisibilityImpl from './engine-sql/page-visibility.ts';
 import * as remoteLinksImpl from './engine-sql/remote-links.ts';
@@ -243,6 +242,9 @@ import * as effectScansImpl from './engine-sql/persistence-effect-scans.ts';
 import * as effectWorkerImpl from './engine-sql/persistence-effect-worker.ts';
 import * as trustProposalsImpl from './engine-sql/trust-proposals.ts';
 import * as cliReadsOpsImpl from './engine-sql/cli-reads-ops.ts';
+import * as writerAdminImpl from './engine-sql/writer-admin.ts';
+import * as persistenceJournalImpl from './engine-sql/persistence-journal.ts';
+import * as entityReadsImpl from './engine-sql/entity-reads.ts';
 import * as factsCycleImpl from './engine-sql/facts-cycle.ts';
 import * as factsPurgeImpl from './engine-sql/facts-purge.ts';
 import * as factsPurgePlanImpl from './engine-sql/facts-purge-plan.ts';
@@ -828,7 +830,7 @@ export async function probePgliteScratchStore(
 export class PGLiteEngine implements BrainEngine {
   readonly [ENGINE_ROOT]: object = this;
   private vectorIterativeScan?: Promise<boolean>;
-  private readonly vectorScope = vectorScopeLoader(() => this.executeRaw<PageSourceStats>(PAGE_SOURCE_STATS_SQL), ids => this.executeRaw<ScopeChunkCount>(SCOPE_CHUNKS_SQL, [ids]));
+  private readonly vectorScope = vectorScopeLoader(() => this.executeRaw<PageSourceStats>(PAGE_SOURCE_STATS_SQL), (ids, total) => this.executeRaw<ScopeChunkCount>(total ? SCOPE_CHUNKS_TOTAL_SQL : SCOPE_CHUNKS_SQL, [ids]));
   /** Transaction clones keep chunk invalidation and replacement atomic. */
   private _chunkWritesInTransaction = false;
   private _checkpointGuard: PgliteCheckpointGuard | undefined;
@@ -889,7 +891,7 @@ export class PGLiteEngine implements BrainEngine {
    * returns the tx handle) runs migrated domain SQL inside its transaction.
    */
   private get engineSql(): SqlExecutor {
-    return pgliteExecutor(this._pageTransaction || this._dbWork === null ? this.db : guardedHandle(this.db, this._checkpointGuard ??= new PgliteCheckpointGuard()));
+    return pgliteExecutor(this._pageTransaction || this._dbWork === null ? this.db : guardedHandle(this.db, this._checkpointGuard ??= new PgliteCheckpointGuard(), () => this._statements?.refuseReentry()));
   }
 
   // Lifecycle
@@ -915,6 +917,7 @@ export class PGLiteEngine implements BrainEngine {
       try {
         await configurePgliteCodecs(this.db);
         if (registerRoots) await registerManagedFilesystemEngine(this, config.database_path);
+        await preservingProcessExitCode(() => snapshotPglitePreOpenLocks(this, config.database_path, () => cycleLocksImpl.hasCycleLocksTable(unscopedExecutor(this.cycleLockSql, 'cycle locks: table existence probe before pre-open snapshot')))); notifyPgliteOpened(this, config.database_path);
       }
       catch (error) {
         try { await this._closeInternal({ retainLock: this._lock !== null && this._lock === this._adoptedLock }); }
@@ -924,7 +927,6 @@ export class PGLiteEngine implements BrainEngine {
         }
         throw error;
       }
-      notifyPgliteOpened(this, config.database_path);
     });
     this._connectPromise = opening;
     try { await opening; }
@@ -1010,8 +1012,9 @@ export class PGLiteEngine implements BrainEngine {
     // hash, load the dump and skip the schema replay. Mismatch or missing
     // file silently falls back to normal init.
     let loadDataDir: Blob | undefined;
-    if (!dataDir && process.env.GBRAIN_PGLITE_SNAPSHOT && !isEmbeddedEngine(this)) {
-      const snapshotResult = tryLoadSnapshot(process.env.GBRAIN_PGLITE_SNAPSHOT);
+    const snapPath = !dataDir && !isEmbeddedEngine(this) ? process.env.GBRAIN_PGLITE_SNAPSHOT : undefined;
+    if (snapPath) {
+      const snapshotResult = tryLoadSnapshot(snapPath);
       if (snapshotResult) {
         loadDataDir = snapshotResult;
         this._snapshotLoaded = true;
@@ -1036,17 +1039,15 @@ export class PGLiteEngine implements BrainEngine {
           ...embedded,
         }),
       ));
-      // Snapshot parity: dumpDataDir bakes the BUILD process's TimeZone into
-      // the cluster defaults (date-dependent tests failed only in the evening,
-      // only under the snapshot) and the BUILD time into the seeded sources'
-      // created_at (a CI-cached snapshot over an hour old made every fresh
-      // test brain fail the behavior_changes fresh-install grace, which reads
-      // MIN(sources.created_at)). Pin the RUNTIME zone and stamp now(), so
-      // restored engines behave like cold ones (bun test pins TZ=UTC).
+      // Snapshot parity: dumpDataDir bakes the build TimeZone, seeded sources'
+      // created_at, and persistence_brain.brain_id into the tar. Re-pin the
+      // runtime zone, stamp created_at = now(), and roll a fresh brain_id so
+      // restored engines match cold init and never collide on local-writer files.
       if (this._snapshotLoaded && this._db) {
         const runtimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
         await this._db.query(`SELECT set_config('TimeZone', $1, false)`, [runtimeZone]);
         await this._db.query(`UPDATE sources SET created_at = now()`);
+        await this._db.query(`UPDATE persistence_brain SET brain_id = $1::uuid WHERE singleton = 1`, [crypto.randomUUID()]);
       }
       // Healthy open: close any repair episode left open by a prior failed
       // attempt (red-team: episodes otherwise stayed open forever — doctor
@@ -1148,11 +1149,11 @@ export class PGLiteEngine implements BrainEngine {
     this.vectorIterativeScan = undefined;
     if (this._disconnectCall) return this._disconnectCall;
     if (this._closePoison) throw this._closePoison;
-    this._disconnectRequested = true;
-    if (this._connectPromise) {
-      try { await this._connectPromise; } catch { /* failed open already cleans its lock */ }
-      if (this._disconnectCall) return this._disconnectCall;
-    }
+    const rState = pgliteReconnectState(this); rState.disconnectSeq++; this._disconnectRequested = true;
+    if (rState.reconnectWork) { try { await rState.reconnectWork; } catch { /* failed reconnect already retains or releases its lock */ } }
+    if (this._closePoison) throw this._closePoison; if (this._closingWork) throw new PgliteClosingError();
+    if (rState.pendingRelease) { try { await rState.pendingRelease; } catch { /* best-effort lock cleanup */ } }
+    if (this._connectPromise) { try { await this._connectPromise; } catch { /* failed open already cleans its lock */ } if (this._disconnectCall) return this._disconnectCall; }
     if (!this._db && !this._lock) { this._disconnectRequested = false; return; }
     const work = this._closeInternal();
     this._closingWork = work;
@@ -1234,11 +1235,11 @@ export class PGLiteEngine implements BrainEngine {
    * engine genuinely re-opens the same data dir (state persists on disk).
    */
   async reconnect(_ctx?: { error?: unknown }): Promise<void> {
-    if (!this._savedConfig) return; // never connected — nothing to restore
-    if (!this._savedConfig.database_path) return; // in-memory — no-op, preserve state
-    const config = this._savedConfig;
-    await this.disconnect();
-    await this.connect(config);
+    if (!this._savedConfig?.database_path) return; // never connected or in-memory — preserve state
+    const config = this._savedConfig, rState = pgliteReconnectState(this);
+    if (rState.reconnectWork) return rState.reconnectWork;
+    if (!this._db || !this._lock?.acquired || this._disconnectCall || this._closingWork || this._connectPromise) { await this.disconnect(); await this.connect(config); return; }
+    return runPgliteReconnectRetainingLock(this, { closeRetainingLock: () => this.closeRetainingLock(), connectWithHeldLock: lock => this.connectWithHeldLock(config, lock), releaseLock, isPoisoned: () => this._closePoison !== null, timeoutMs: pgliteCloseTimeoutMs(), onTimeout: () => warnOncePerProcess('pglite-close-timeout', `[pglite] close exceeded ${pgliteCloseTimeoutMs()}ms; the kernel lock remains held. Await shutdown or terminate this process before reopening the datastore.`) });
   }
 
   async initSchema(opts: { embedding?: { dimensions: number; model: string } } = {}): Promise<void> {
@@ -1269,13 +1270,13 @@ export class PGLiteEngine implements BrainEngine {
     const { runMigrations, withSchemaMigrationLock, registeredLatestVersion } = await import('./migrate.ts'); // engine-dynamic-import-ok: initSchema only, keeps the ~220 migration modules off every connect
     await withSchemaMigrationLock(this, async () => {
       await assertSchemaNotAhead(async (q) => (await this.db.query<Record<string, unknown>>(q)).rows, registeredLatestVersion()); // #7776
-      await this.applyForwardReferenceBootstrap();
-      await this.db.exec(getPGLiteSchema(dims, model));
-
-      const { applied } = await runMigrations(this);
-      if (applied > 0) {
-        process.stderr.write(`  ${applied} migration(s) applied\n`);
+      const { tryApplyFreshPgliteSchema } = await import('./pglite-fresh-schema.ts'); // engine-dynamic-import-ok: initSchema only, keeps the fresh-brain schema blob off non-init connects
+      if (!await tryApplyFreshPgliteSchema(this.db, this, dims, model, registeredLatestVersion(), process.env)) {
+        await this.applyForwardReferenceBootstrap();
+        await this.db.exec(getPGLiteSchema(dims, model));
       }
+      const { applied } = await runMigrations(this);
+      if (applied > 0) process.stderr.write(`  ${applied} migration(s) applied\n`);
     });
     await registerManagedFilesystemEngine(this, this._savedConfig?.database_path);
   }
@@ -1288,31 +1289,31 @@ export class PGLiteEngine implements BrainEngine {
     await applyForwardReferenceBootstrap(pgliteBootstrapTarget(this.db));
   }
 
+  /** One connection: reserving it holds it for the callback (PgliteStatementCache.reserve), admitted and checkpoint-guarded like transaction(); a call into the engine from the callback is refused; inside a transaction, it is that handle. */
   async withReservedConnection<T>(fn: (conn: ReservedConnection) => Promise<T>): Promise<T> {
-    // PGLite has no connection pool. The single backing connection is
-    // always effectively reserved — pass it through.
     const db = this.db;
-    const conn: ReservedConnection = {
-      async executeRaw<R = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<R[]> {
-        const { rows } = await db.query(sql, params);
-        return rows as R[];
-      },
-    };
-    return fn(conn);
+    if (this._pageTransaction) return untilSettled({ held: true }, inCallerTransaction(async <R,>(sql: string, params?: unknown[]) => (await db.query(sql, params)).rows as R[]), fn);
+    const work = this._dbWork, statements = this._statements;
+    if (!work || !statements) throw new Error('PGLite not connected. Call connect() first.');
+    statements.refuseReentry(); statements.refuseOutOfOrder();
+    const guard = this._checkpointGuard ??= new PgliteCheckpointGuard();
+    return work.admit(raw => guard.runOutermost(sql => raw.query(sql), () => statements.reserve(fn)));
   }
 
   async transaction<T>(fn: (engine: BrainEngine) => Promise<T>, opts?: TransactionOptions): Promise<T> {
     if (opts?.signal?.aborted) throw transactionAborted(opts.signal);
     const run = (db = this.db) => withHeldPageKeys(this._pageTransaction ? this._heldPageKeys : null, held => db.transaction(async handle => {
-      const tx = composablePgliteTransaction(this._statements?.attach(handle, true) ?? handle);
+      // The statement cache wraps only a top-level transaction's own handle, below the nested-transaction gate.
+      const tx = composablePgliteTransaction(handle, h => this._statements?.attach(h, true) ?? h);
       const txEngine = Object.create(this) as PGLiteEngine;
       Object.defineProperty(txEngine, '_chunkWritesInTransaction', { value: true });
       Object.defineProperty(txEngine, '_pageTransaction', { value: true });
       Object.defineProperty(txEngine, '_heldPageKeys', { value: held });
       Object.defineProperty(txEngine, 'db', { get: () => tx });
-      return fn(txEngine);
+      return await runTransaction(tx, () => fn(txEngine));
     }));
     if (this._pageTransaction || !this._dbWork) return run();
+    this._statements?.refuseReentry(); this._statements?.refuseOutOfOrder(); // the guard below queues behind a held reservation
     const guard = this._checkpointGuard ??= new PgliteCheckpointGuard();
     return this._dbWork.admit(db => guard.runOutermost(sql => db.query(sql), () => run(db)));
   }
@@ -1336,6 +1337,7 @@ export class PGLiteEngine implements BrainEngine {
 
   async lockPageKeys(keys: readonly PageKey[]): Promise<void> {
     if (!this._pageTransaction) throw new Error('lockPageKeys requires engine.transaction()');
+    refuseThroughEnclosing(this.db, 'Taking a page lock');
     await lockUnheldPageKeys(this, this._heldPageKeys!, keys);
   }
   private _heldPageKeys: HeldPageKeys | null = null;
@@ -1475,6 +1477,9 @@ export class PGLiteEngine implements BrainEngine {
   async findPages(query: FindPagesQuery): Promise<FoundPages> {
     return plannerRead(this, this._pageTransaction, () => pageLookupImpl.findPages(scopedRead(this.engineSql), query));
   }
+  async listKnownNames(opts: knownNamesImpl.KnownNamesStatementOpts): Promise<knownNamesImpl.KnownNamesRow[]> {
+    return plannerRead(this, this._pageTransaction, () => knownNamesImpl.listKnownNames(scopedRead(this.engineSql), opts));
+  }
   async countPagesBy(query: PageCountQuery, groupTypes?: TypeGrouper): Promise<PageCounts> {
     return plannerRead(this, this._pageTransaction, () => pageLookupImpl.countPagesBy(scopedRead(this.engineSql), query, groupTypes));
   }
@@ -1513,12 +1518,14 @@ export class PGLiteEngine implements BrainEngine {
   }
 
   // Import-path guard, attribution and config reads: SQL in engine-sql (persistence-state, transaction-settings, belief, config, access-control, sources).
-  getSource(sourceId: string) { return sourcesImpl.getSource(unscopedExecutor(this.engineSql, 'sources: single-row read ran unscoped through executeRaw'), sourceId); }
+  getSource(sourceId: string, _opts?: { timeoutMs?: number }) { return sourcesImpl.getSource(unscopedExecutor(this.engineSql, 'sources: single-row read ran unscoped through executeRaw'), sourceId); } // PGLite has no statement deadline: it ignores the bound
   getConfigValues(keys: readonly string[]) { return configImpl.getConfigValues(unscopedExecutor(this.engineSql, 'config: keyed read ran unscoped through executeRaw'), keys); }
   readStoredConfigValue(key: string) { return configImpl.readStoredConfigValue(this, key); }
   readManagedModeRows() { return persistenceStateImpl.readManagedModeRows(unscopedExecutor(this.engineSql, 'persistence: managed-mode read ran unscoped through executeRaw')); }
 
   // Read-command statements (engine-sql/cli-reads-ops.ts), through executeRaw as before; PGLite has no statement deadline or JIT, so it ignores those bounds as it did.
+  private get untimedRead(): entityReadsImpl.TimedRawRead { return { executeRaw: (sql, params) => this.executeRaw(sql, params) }; }
+
   private get rawRead(): cliReadsOpsImpl.EngineRawRead { return (sql, params) => this.executeRaw(sql, params); }
   listExportPageKeys(q: exportReadsImpl.ExportPageKeyQuery) { return exportReadsImpl.listExportPageKeys(this, q); }
   readExportWithdrawalLedgerBytes(sourceId: string) { return exportReadsImpl.readExportWithdrawalLedgerBytes(this, sourceId); }
@@ -1612,6 +1619,7 @@ export class PGLiteEngine implements BrainEngine {
   requireSynchronousCommit() { return persistenceDeclarationImpl.requireSynchronousCommit(this); }
   readLocalWriterRow(id: string, opts?: { lock?: boolean }) { return persistenceStateImpl.readLocalWriterRow(unscopedExecutor(this.engineSql, 'persistence: local writer read ran unscoped through executeRaw'), id, opts); }
   insertLocalWriterRow(row: persistenceStateImpl.LocalWriterInsert) { return persistenceStateImpl.insertLocalWriterRow(this.engineSql, row); }
+  ownsSchemaTables() { return persistenceJournalImpl.ownsSchemaTables(unscopedExecutor(this.engineSql, 'persistence: schema owner read ran unscoped through executeRaw')); }
   readJournalLimitRows() { return persistenceJournalImpl.readJournalLimitRows(unscopedExecutor(this.engineSql, 'persistence: journal limit read ran unscoped through executeRaw')); }
   readSourcePurgeEpoch(sourceId: string) { return syncReasonReadsImpl.readSourcePurgeEpoch(this, sourceId); }
   readWriteRequest(principalKind: string, principalId: string, requestId: string) { return persistenceJournalImpl.readWriteRequest(unscopedExecutor(this.engineSql, 'persistence: request read ran unscoped through executeRaw'), principalKind, principalId, requestId); }
@@ -1683,7 +1691,17 @@ export class PGLiteEngine implements BrainEngine {
   private get chunkRead() { return unscopedExecutor(this.engineSql, 'chunk reads: master engine.executeRaw, unscoped'); }
   hasUnsealedPages(scope: UnsealedPageScope) { return chunkReadsImpl.hasUnsealedPages(this.chunkRead, scope); }
   async listCoveredSources(subjectKey: string) { return beliefImpl.listCoveredSources(this, subjectKey); }
-  isFolderRestricted(sourceId: string, slug: string) { return accessControlImpl.isFolderRestricted(unscopedExecutor(this.engineSql, 'access: folder rule read ran unscoped through executeRaw'), sourceId, slug); }
+  isFolderRestricted(sourceId: string, slug: string, _opts?: { timeoutMs?: number }) { return accessControlImpl.isFolderRestricted(unscopedExecutor(this.engineSql, 'access: folder rule read ran unscoped through executeRaw'), sourceId, slug); }
+  readIgnoredPrivacyLabelPages(sourceId: string, scope: { slugs: readonly string[] } | { since: string }, opts?: { limit?: number; timeoutMs?: number; honorAliases?: boolean }) { return entityReadsImpl.readIgnoredPrivacyLabelPages(this.untimedRead, sourceId, scope, opts); }
+  readLivePageFrontmatter(sourceId: string, slug: string, opts?: { timeoutMs?: number }) { return entityReadsImpl.readLivePageFrontmatter(this.untimedRead, sourceId, slug, opts); }
+  listLocalPathSources() { return sourcesImpl.listLocalPathSources(this); }
+  listSourceRoutingRows() { return sourcesImpl.listSourceRoutingRows(this); }
+  countDefaultSourceSplit() { return sourcesImpl.countDefaultSourceSplit(this); }
+  listImportOriginDirs(excludeSourceId: string) { return sourcesImpl.listImportOriginDirs(this, excludeSourceId); }
+  sampleImportedDirSlugs(sourceId: string, dirUris: string[]) { return sourcesImpl.sampleImportedDirSlugs(this, sourceId, dirUris); }
+  sampleDefaultHashTwinSlugs(targetSourceId: string) { return sourcesImpl.sampleDefaultHashTwinSlugs(this, targetSourceId); }
+  readSourceRow(sourceId: string) { return sourcesImpl.readSourceRow(this, sourceId); }
+  markSourceSynced(sourceId: string) { return sourcesImpl.markSourceSynced(this.engineSql, sourceId); }
   readFolderAccess(readers: readonly string[]) { return accessControlImpl.readFolderAccess(this, readers); }
   readLiveMember(via: MemberBindingVia, key: string) { return accessControlImpl.readLiveMember(this, via, key); }
   readMayActFor(via: MayActForVia, key: string): Promise<string[] | string | null> { return accessControlImpl.readMayActFor(this, via, key); }
@@ -1693,7 +1711,6 @@ export class PGLiteEngine implements BrainEngine {
   storeSegmentDerivationsIfLive(pageId: number, generation: number, rows: readonly segmentDeriveStoreImpl.SegmentDerivationStoreRow[]) { return segmentDeriveStoreImpl.storeSegmentDerivationsIfLive(this, pageId, generation, rows); }
   readOwnerOnlySourcesPresent() { return sourcesImpl.readOwnerOnlySourcesPresent(unscopedExecutor(this.engineSql, 'sources: the owner-only check read it unscoped through executeRaw'), ownerOnlyLineageReadable(this)); }
   readOwnerOnlySourceConfig(sourceId: string) { return sourcesImpl.readOwnerOnlySourceConfig(unscopedExecutor(this.engineSql, 'sources: the owner-only check read it unscoped through executeRaw'), sourceId); }
-  readSourceRow(sourceId: string) { return sourcesImpl.readSourceRow(unscopedExecutor(this.engineSql, 'sources: source checks read it unscoped through executeRaw'), sourceId); }
   lockSourceRow(sourceId: string) { return sourcesImpl.lockSourceRow(this.engineSql, sourceId); }
 
   async readNotifierStatusRows(sourceIds: string[] | null): Promise<notifierImpl.NotifierStatusRow[]> {
@@ -1706,6 +1723,9 @@ export class PGLiteEngine implements BrainEngine {
   async listSourceLocalPaths(): Promise<string[]> {
     return sourcesImpl.listSourceLocalPaths(unscopedExecutor(this.engineSql, 'sources: unscoped on master (the filesystem lock read it through executeRaw)'));
   }
+  listSourceRecords() { return cliReadsImpl.listSourceRecords(this); }
+  listActiveSourceConfigs() { return sourcesImpl.listActiveSourceConfigs(this); }
+  readGuestSourceRow(sourceId: string) { return cliReadsImpl.readGuestSourceRow(this, sourceId); }
 
   // The CLI import and extract reads that ran unscoped through executeRaw (engine-sql/cli-reads-import.ts), on the current connection.
   private get cliReads() { return unscopedExecutor(this.engineSql, 'cli reads: the import and extract paths ran these unscoped through executeRaw'); }
@@ -1730,6 +1750,7 @@ export class PGLiteEngine implements BrainEngine {
   addPersistenceCounters(key: string, delta: Partial<Record<CounterColumn, number>>): Promise<void> { return writerReleaseImpl.addPersistenceCounters(this, key, delta); }
   hasExtractedEvents(sourceId: string, pageId: number) { return writeMiscImpl.hasExtractedEvents(this.writeMiscReads, sourceId, pageId); }
   listActiveAccessMembers() { return writeMiscImpl.listActiveAccessMembers(this.writeMiscReads); }
+  hasNonOwnerAccessHolder(ownerMemberId: string) { return writeMiscImpl.hasNonOwnerAccessHolder(this.writeMiscReads, ownerMemberId); }
   hasLabelledOnlyMember() { return writeMiscImpl.hasLabelledOnlyMember(this.writeMiscReads); }
   // Every column of every token, as `gbrain auth list` selected it (master's SELECT * rows).
   listAccessTokens() { return writeMiscImpl.listAccessTokens(this.writeMiscReads); }
@@ -1803,7 +1824,7 @@ export class PGLiteEngine implements BrainEngine {
     // CJK characters. ASCII path stays exactly the same below.
     if (hasCJK(query)) {
       return this._searchKeywordCJK(query, {
-        limit, offset, innerLimit, sourceFactorCase,
+        limit, offset, sourceFactorCase,
         hardExcludeClause, visibilityClause, detailFilter, opts,
         dedup: true,
       }).finally(settle);
@@ -1956,7 +1977,6 @@ export class PGLiteEngine implements BrainEngine {
     ctx: {
       limit: number;
       offset: number;
-      innerLimit: number;
       sourceFactorCase: string;
       hardExcludeClause: string;
       visibilityClause: string;
@@ -2001,7 +2021,6 @@ export class PGLiteEngine implements BrainEngine {
     if (hasCJK(query)) {
       return this._searchKeywordCJK(query, {
         limit, offset,
-        innerLimit: 0,             // unused on chunk-grain (no inner CTE)
         sourceFactorCase,
         hardExcludeClause, visibilityClause, detailFilter, opts,
         dedup: false,
@@ -2114,6 +2133,8 @@ export class PGLiteEngine implements BrainEngine {
   async supersedingPageSlugs(pageIds: number[], policy?: PageReadPolicy) { return searchReadsImpl.supersedingPageSlugs(this.searchRead, pageIds, policy); }
   async aliasCanonicalRefs(refs: Array<{ slug: string; source_id: string }>, policy?: PageReadPolicy) { return searchReadsImpl.aliasCanonicalRefs(this.searchRead, refs, policy); }
   async pageCollapseFacts(ids: number[], bodyIds: number[]) { return searchReadsImpl.pageCollapseFacts(this.searchRead, ids, bodyIds); }
+  async readPageTwinCandidates(slug: string, opts?: { sourceIds?: readonly string[]; excludePrivate?: boolean }) { return searchReadsImpl.readPageTwinCandidates(this.searchRead, slug, opts); }
+  async readPageTwinMeta(ids: readonly number[]) { return searchReadsImpl.readPageTwinMeta(this.searchRead, ids); }
   async slugsEndingIn(sourceId: string, word: string) { return searchReadsImpl.slugsEndingIn(this.searchRead, sourceId, word); }
   async generatedPagesIn(ids: number[]) { return searchReadsImpl.generatedPagesIn(this.searchRead, ids); }
   async livePageIdsAt(refs: Array<{ slug: string; source_id: string }>) { return searchReadsImpl.livePageIdsAt(this.searchRead, refs); }
@@ -2640,7 +2661,7 @@ export class PGLiteEngine implements BrainEngine {
     else { params.push(opts?.sourceId ?? null); scope = `AND ($${params.length}::text IS NULL OR source_id = $${params.length})`; }
     // Page-visibility gate on the provenance and entity pages, applied BEFORE DISTINCT ON
     // so the untrusted caller resolves the newest value they may see; a deleted page's observations are hidden for everyone.
-    const privacy = `AND ${deletedPageProjectionHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`;
+    const privacy = `AND ${deletedPageProjectionHiddenSql('facts', 'facts')} AND ${rederiveHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`;
     params.push(opts?.visibility ?? null);
     const visibility = `AND ($${params.length}::text[] IS NULL OR visibility = ANY($${params.length}::text[]))`;
     const r = await this.db.query(
@@ -2666,7 +2687,7 @@ export class PGLiteEngine implements BrainEngine {
     else { params.push(opts?.sourceId ?? null); scope = `AND ($${params.length}::text IS NULL OR source_id = $${params.length})`; }
     const r = await this.db.query(
       `SELECT dimension, count(DISTINCT entity_slug)::int AS entities, count(*)::int AS observations
-       FROM facts WHERE dimension IS NOT NULL AND expired_at IS NULL AND ${NOT_CONVERSATION_SLOT_SQL} ${scope}
+       FROM facts WHERE dimension IS NOT NULL AND expired_at IS NULL AND ${rederiveHiddenSql('facts', 'facts')} AND ${NOT_CONVERSATION_SLOT_SQL} ${scope}
        GROUP BY dimension ORDER BY entities DESC, dimension`,
       params,
     );
@@ -2684,7 +2705,7 @@ export class PGLiteEngine implements BrainEngine {
     else { params.push(opts?.sourceId ?? null); scope = `AND ($${params.length}::text IS NULL OR source_id = $${params.length})`; }
     // Same page gates as getOntology, inside the CTE so a conflict
     // that only exists because of a hidden provenance is never reported.
-    const privacy = `AND ${deletedPageProjectionHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`;
+    const privacy = `AND ${deletedPageProjectionHiddenSql('facts', 'facts')} AND ${rederiveHiddenSql('facts', 'facts')}${opts?.excludePrivate ? ` AND ${privateFactFilterForReader('facts')}` : ''}${opts?.excludeDiary ? ` AND NOT starts_with(COALESCE(source_markdown_slug, ''), 'life/diary/')` : ''}`;
     params.push(opts?.visibility ?? null);
     const visibility = `AND ($${params.length}::text[] IS NULL OR visibility = ANY($${params.length}::text[]))`;
     const r = await this.db.query(
@@ -2761,7 +2782,7 @@ export class PGLiteEngine implements BrainEngine {
     // no source filter (preserves pre-v0.31.8 cross-source read).
     const where: string[] = ['p.slug = $1'];
     if (opts?.excludePrivate) where.push(privatePagesFilterForCaller('p'));
-    if (!opts?.includeDeleted) where.push('p.deleted_at IS NULL'); // raw_data follows the page soft-delete
+    if (!opts?.includeDeleted) where.push('p.deleted_at IS NULL', rederiveHiddenSql('pages', 'p')); // raw_data follows the page soft-delete and its needs_rederive mark
     const params: unknown[] = [slug];
     if (source) {
       params.push(source);
@@ -3342,7 +3363,7 @@ export class PGLiteEngine implements BrainEngine {
   listTrustProposals(filter: trustProposalsImpl.TrustProposalFilter = {}) { return trustProposalsImpl.listTrustProposals(unscopedExecutor(this.engineSql, 'trust: the trust proposal read ran through executeRaw unscoped'), filter); }
 
   // Config
-  async getConfig(key: string): Promise<string | null> {
+  async getConfig(key: string, _opts?: { timeoutMs?: number }): Promise<string | null> { // PGLite has no statement deadline: it ignores the bound
     const held = await requestConfigValue(this, key);
     if (held !== undefined) return held;
     const { rows } = await this.db.query('SELECT value FROM config WHERE key = $1', [key]);
@@ -3382,7 +3403,7 @@ export class PGLiteEngine implements BrainEngine {
   async getAllConfig(): Promise<Record<string, string>> {
     const held = await requestConfigRows(this);
     if (held) return held;
-    const { rows } = await this.db.query('SELECT key, value FROM config');
+    const { rows } = await this.db.query(`SELECT key, value FROM config WHERE ${BULK_CONFIG_EXCLUDED_WHERE}`);
     const out: Record<string, string> = {};
     for (const row of rows as { key: string; value: string }[]) out[row.key] = row.value;
     return out;
@@ -3415,7 +3436,7 @@ export class PGLiteEngine implements BrainEngine {
     const queryPromise = !this._pageTransaction && this._dbWork !== null && writesWal(sql)
       ? (this._checkpointGuard ??= new PgliteCheckpointGuard())
         .runStatement(q => this.db.query(q), () => this.db.query(sql, params)).then((r) => r.rows as T[])
-      : this.db.query(sql, params).then((r) => r.rows as T[]);
+      : withStatementSignal(opts?.signal, () => this.db.query(sql, params)).then((r) => r.rows as T[]); // held for a nested transaction: not sent once aborted
     if (!opts?.signal) return queryPromise;
     const abortPromise = new Promise<T[]>((_resolve, reject) => {
       opts.signal!.addEventListener('abort', () => {

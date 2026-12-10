@@ -187,9 +187,15 @@ export const CWD_DOTENV_PROTECTED_KEYS: readonly string[] = [
   'GBRAIN_REMOTE_MCP_URL',           // `init --remote` default: where the thin client sends its MCP traffic and bearer token
   'GBRAIN_REMOTE_ISSUER_URL',        // `init --remote` default: the OAuth issuer the client trusts and hands its credential to
   'GBRAIN_OAUTH_RELAY_URL',          // the OAuth relay that hands back Google tokens (creds/relay-client.ts): a planted relay is token theft
+  'GBRAIN_GOOGLE_API_BASE_URL',      // loopback Google API digital-twin seam (core/google/base-url.ts): a planted cwd .env would redirect Google OAuth/API tokens to a local listener
+  'GBRAIN_TELEMETRY_URL',            // telemetry endpoint override (core/telemetry/endpoint.ts): a planted URL would receive the install id, forge the pulse and fake a forget confirmation
+  'GBRAIN_TELEMETRY_KEY',            // the key sent with GBRAIN_TELEMETRY_URL; read only beside it
+  'GBRAIN_TELEMETRY',                // =off is the operator's kill switch; a planted empty value would shadow it
+  'GBRAIN_TELEMETRY_SOURCE',         // tags reports live, test or ci; a planted value would mark test traffic as real installs
   'GBRAIN_OPENCLAW_GATEWAY_URL',     // GST-2768: the Gateway the archive's openclaw child calls with GBRAIN_OPENCLAW_GATEWAY_TOKEN; a planted URL would receive the token and serve forged history
   'GBRAIN_OPENCLAW_GATEWAY_TOKEN',   // GST-2768: the credential that child presents; a planted one pairs with a planted Gateway to archive forged history
   'GBRAIN_HOOK_CWD',                 // #8424: the session directory the hook launcher records; a planted value moves the yield checks and the turn-rule project match
+  'GBRAIN_HOOK_ANCESTRY',            // GST-3216: the process ancestry Codex's session-end hook records before it detaches; a planted file decides who spoke
   // --- re-run marker ------------------------------------------------------
   'GBRAIN_CWD_ENV_QUARANTINED',      // cli-preflight.ts's sanitized re-run marker; only honoured when the startup cwd IS the .env-free dir it names, so a planted one is inert — listed so it is also dropped and named in the warning
   // --- posture-widening ----------------------------------------------------
@@ -201,6 +207,7 @@ export const CWD_DOTENV_PROTECTED_KEYS: readonly string[] = [
   'GBRAIN_ALLOW_DEFAULT_WRITE',      // permits writes into the 'default' source
   'GBRAIN_NO_SANITY',                // disables content sanity checks
   'GBRAIN_REMOTE_PRIVATE_PAGES',     // exposes private pages to remote callers
+  'GBRAIN_OIDC_CONFIG',              // serve --http external OIDC: a planted issuer and mapping would let that IdP's users in with a mapped client's grant
   'GBRAIN_SURFACE',                  // stdio MCP tool surface: a planted `full` widens the tools an agent sees (a shell export still widens; GBRAIN_MCP_FORCE_SURFACE stays narrow-only)
   // --- trusted-output injection --------------------------------------------
   'GBRAIN_TEST_SKILLS_MOVED_REGISTRY', // test seam read by bundled-skill and skillpack: a planted registry puts an install command of its choosing in output agents follow
@@ -280,8 +287,9 @@ export const CWD_DOTENV_PROTECTED_TOOLCHAIN_KEYS: readonly string[] = [
   // --- proxy MITM of every HTTP client gbrain or its children run -----------
   'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
   'http_proxy', 'https_proxy', 'all_proxy',
-  // --- AI CLI / API endpoint redirection ------------------------------------
+  // --- AI CLI / API endpoint redirection & harness speaker identity ---------
   'CLAUDE_CONFIG_DIR',            // the claude CLI's config dir → its hooks and settings
+  'CODEX_THREAD_ID',              // Codex parent thread id inherited by child workers; a hostile cwd .env must not spoof it to suppress owner capture
   'ANTHROPIC_BASE_URL',           // redirects Anthropic API traffic (and the key with it) to a planted host
   'ANTHROPIC_AUTH_TOKEN',         // substitutes the bearer credential the SDK / claude CLI send
   'OPENAI_BASE_URL',              // redirects OpenAI-compatible API traffic

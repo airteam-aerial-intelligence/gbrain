@@ -7,7 +7,7 @@ This family answers `pingStore`, `getStats`, `getHealth`, `countOnboardSignal`, 
 `findAnomalies` from the
 records the other families keep (pages, chunks, links, tags, timeline entries, sources, config),
 and keeps one table of its own: PGLite's `ingest_log`. The key tag is the reserved `n`. It took no format
-number; the store is at format 7 now ([format.md](format.md)).
+number; the store is at format 25 now ([format.md](format.md)).
 
 | Key | Value | Mirrors |
 | --- | --- | --- |
@@ -34,7 +34,7 @@ without the mark, as an older binary's row reads on Postgres. `getIngestLog` doe
 | `brain.countBrainLivePages()` | live pages in every source (no source scope), for backup coverage | `countBrainLivePages` |
 | `brain.liveCountsBySource()` | `{ source_id, pages, chunks, embedded }` per source with a live page, in source id byte order: its live pages, their chunks and the chunks with a stored vector (no source scope), for `gbrain sources status`. `countLivePagesBySource` reads `pages`; `countChunksBySource` reads `chunks` and `embedded` and skips a source with no chunk, as the SQL join does. The store holds one vector column, so `column` must name the text column | `countLivePagesBySource`, `countChunksBySource` |
 | `brain.readBrainMaturity()` | `{ pages, facts, since }`: live pages and unexpired facts in every source, and the earliest `created_at` of any source or page (soft-deleted pages count), null when there is neither; for backup coverage | `readBrainMaturity` |
-| `brain.listEnrichCandidates({ types, thinThreshold, order, limit, enrichedAfter, scope })` | `{ slug, source_id, title, type, body_len, inbound_count }` rows. Live pages of the types in the scope, shorter than `thinThreshold` characters (`compiled_truth` plus `timeline`), not `dream_generated`, not enriched after `enrichedAfter`. Inbound links skip `link_source = 'mentions'` and `link_type = 'amends'` | `listEnrichCandidates` |
+| `brain.listEnrichCandidates({ types, thinThreshold, order, limit, enrichedAfter, scope })` | `{ slug, source_id, title, type, body_len, inbound_count }` rows. Live pages of the types in the scope, shorter than `thinThreshold` characters (`compiled_truth` alone; a growing attribution `timeline` does not count, #9895), not `dream_generated`, not enriched after `enrichedAfter`. Inbound links skip `link_source = 'mentions'` and `link_type = 'amends'` | `listEnrichCandidates` |
 | `brain.findAnomalies({ scope, baselineStartUs, sinceUs, sinceEndUs })` | `{ baseline: { tag, type }, today }`: per cohort, the distinct pages updated on each UTC day of the baseline window, and the cohorts of the pages updated in the `since` day with their slugs. Only live, not quarantined pages of a source that exists and is not archived | the two bucket queries of `findAnomalies` |
 
 ## What the TypeScript members do
@@ -94,13 +94,14 @@ two engines share that code instead of copying it:
 
 Two members for statements `src/core/ops/admin.ts` ran as raw SQL: `listVisiblePageSlugs` (the slugs `visibleMostConnected`
 may show, under the read or access policy and an optional source scope) and `readPagesForVersionHistory` (the page rows
-by id that `get_versions` resolves). Neither is served on Rust today: each is absent from `store-members/*`, so it refuses with
-`engine_capability_missing` naming the member (the capability in `members.ts` is `pages`). The caller sees the refusal;
-no member changes behaviour. What the store would need to serve them:
+by id that `get_versions` resolves). Their capability in `members.ts` is `pages`.
 
-| Members | Reads | The store would need |
-| --- | --- | --- |
-| `listVisiblePageSlugs` | the slugs of live pages the caller's policy admits, within the sources given | the page scan with the caller's page policy (read or access form) applied per page |
-| `readPagesForVersionHistory` | `id`, `slug`, `source_id` and `frontmatter` for each page id; the statement does not filter soft-deleted pages | the page record by id |
+`readPagesForVersionHistory` is served: `Store::read_pages_for_version_history` (`gbrain-store/src/tail_reads.rs`, see
+`tail_reads.md`) reads the page record of each id: `id`, `slug`, `source_id` and `frontmatter`, in id order, each id once,
+soft-deleted pages included (the statement does not filter them). An unknown or negative id names no row.
+
+`listVisiblePageSlugs` is served: `Store::list_visible_page_slugs` (`gbrain-store/src/cli_reads/admin_reads.rs`, see
+`admin-reads.md`) keeps the slugs of the live pages in the given sources that the caller's page policy (read or access
+form, as the typed store policy) does not hide, in byte order.
 
 The policy text is Postgres text only; the store reads the typed arguments, never the statement.

@@ -65,22 +65,54 @@ use crate::{Store, get_json, keys, put_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+mod binding_reads;
 mod checkpoint_rows;
+mod checkpoint_validation;
+mod connector_attempts;
 mod connector_orphans;
+mod diagnostic_checkpoints;
 mod dream_reads;
+mod effect_retry_reads;
 mod effect_scans;
 mod effect_worker;
-mod effects;
+pub(crate) mod effects;
 mod embedding_candidates;
+mod freshness;
+mod git_durability;
+mod git_effects;
 mod git_holds;
+mod graduation_blockers;
+mod group_publish_store;
+mod head_blocker;
 mod housekeeping;
+mod identity_downgrade;
 mod idle_probe;
 mod image_seal;
+mod journal_redaction;
+mod lane_head;
+#[cfg(test)]
+mod lane_head_tests;
 #[cfg(test)]
 mod lease_order_tests;
+mod managed_connector_store;
+#[cfg(test)]
+mod managed_connector_store_tests;
+mod managed_sync_run_store;
+mod managed_sync_status;
+mod managed_sync_store;
 mod noop_settle;
 mod notifier;
 mod op_checkpoint;
+mod pass_blockers;
+
+/// Whether an `op_checkpoints` parent row (`op`, `fingerprint`) exists. A part holding NUL names no row.
+pub(crate) fn op_checkpoint_exists(read: &dyn KvRead, op: &str, fingerprint: &str) -> Result<bool> {
+    match op_checkpoint::parent_key(op, fingerprint) {
+        Ok(key) => Ok(read.get(&key)?.is_some()),
+        Err(_) => Ok(false),
+    }
+}
+mod origin_holds;
 mod owner_scans;
 pub(crate) mod projection_queue;
 mod projection_rebuild;
@@ -88,37 +120,64 @@ mod publication;
 mod purge_effects;
 mod receipt_compaction;
 mod receipt_list;
+mod refresh_store;
+mod retained_sources;
+mod retention_purge;
+mod sync_conversions;
 mod sync_orphan_reads;
 mod sync_pass_pages;
 mod sync_run_reads;
 pub(crate) mod topology;
+mod topology_store;
 pub(crate) use topology::purge_probe_rows as purge_probe_topology_rows;
 mod worktree_admission;
 #[cfg(test)]
 mod worktree_claim_tests;
 mod worktree_rows;
 mod worktrees;
+pub(crate) use worktrees::worktree_owner_host;
+pub(crate) use worktrees::{brain_managed_in, is_brain_mode_key};
+
+/// Whether the source holds a worktree binding at its current incarnation (the doctor's `bound`).
+pub(crate) fn is_source_claimed(read: &dyn KvRead, source_id: &str) -> Result<bool> {
+    worktrees::is_source_claimed_in(read, source_id)
+}
 mod write_claim_terms;
 mod writer_status;
+mod writer_status_queue;
 mod writer_versions;
+pub use checkpoint_validation::{IncompleteSyncReceiptSpec, OpenPassWorkSpec};
 pub use connector_orphans::OrphanBounds;
-pub use effect_worker::{EffectClaim, EffectSettle, LinksRearm, Settle};
-pub(crate) use effects::all_effects;
+pub use diagnostic_checkpoints::HeldHitQuery;
+pub use effect_worker::{CoalescedGitClaim, EffectClaim, EffectSettle, LinksRearm, Settle};
 pub use effects::{PublicationEffectsSpec, QueuedEffect, WithdrawalEffectsSpec};
+pub(crate) use effects::{all_effects, request_effects};
+pub use git_durability::{GitDurabilityRead, GitDurabilityWrite};
+pub use git_effects::{GitClaimRef, GitEffectRead, GitEffectWrite};
+pub use head_blocker::HeadBlockerSpec;
 pub use housekeeping::{HousekeepingClaim, HousekeepingTurn, TrueUpReservation};
 pub(crate) use housekeeping::{HousekeepingRow, turn_key};
+pub use identity_downgrade::IdentityDowngradeSpec;
 pub use idle_probe::IdleProbeSpec;
 pub use image_seal::{ImageSealChunkRef, ImageSealPageRef, ImageSealRow};
+pub use journal_redaction::{RedactRequestArgs, SweepChunkArgs};
+pub use lane_head::{LaneHeadSpec, TransientCharge};
 pub use noop_settle::NoopSettleCandidateSpec;
 pub(crate) use notifier::remove_source_rows as remove_notifier_source_rows;
 pub use notifier::{
     NotifierCoverage, NotifierLeaseClaim, NotifierStateError, NotifierStatePatch, WantedMarkerInput,
 };
+pub use op_checkpoint::AtomGenerationBump;
+pub use pass_blockers::{OpenPassBlockersSpec, WorktreeBlockersSpec};
+pub use topology_store::{TopologyRead, TopologyWrite};
 mod trust_scan_cursor;
+mod upkeep;
 
+pub use group_publish_store::{GroupRead, GroupWrite};
 pub(crate) use op_checkpoint::{
     delete_op_checkpoint_in, list_op_checkpoint_records_in, op_checkpoint_completed_keys,
 };
+pub use origin_holds::PurgeOrigin;
 #[cfg(test)]
 pub(crate) use projection_queue::{JobRecord, read_page_job};
 pub use projection_queue::{
@@ -136,6 +195,11 @@ pub use purge_effects::{
     GitEffectsCarryingArgs, PageGitEffectsArgs, PurgeEffectDataArgs, PurgeGitEffectRow,
 };
 pub use receipt_list::{IncarnationRequestFilter, WriteRequestListFilter};
+pub use refresh_store::{RefreshRead, RefreshWrite};
+pub use retention_purge::{
+    ExpiredPage, ExpiringOrigin, ManagedPurgeCandidate, PurgeFailureRow, ReleasedPurgeOrigin,
+};
+pub(crate) use retention_purge::{identity_downgrade_open, origin_parked};
 pub use sync_pass_pages::{SyncImportPageQuery, SyncImportPageWindow};
 pub use sync_run_reads::SyncAdmissionEffectsQuery;
 pub use topology::TopologyChangeInsert;
@@ -665,13 +729,17 @@ pub(crate) fn read_counter(read: &dyn KvRead, key: &str) -> Result<Option<Counte
     get_json(read, &counter_key(key)?)
 }
 
-fn write_counter(tx: &mut dyn KvWrite, key: &str, counter: &CounterRecord) -> Result<()> {
+pub(crate) fn write_counter(
+    tx: &mut dyn KvWrite,
+    key: &str,
+    counter: &CounterRecord,
+) -> Result<()> {
     counter.check(key)?;
     put_json(tx, &counter_key(key)?, counter)
 }
 
 /// The distinct keys of a `key=ANY($n::text[])` match, in byte order (`COLLATE "C"`).
-fn distinct_keys(keys: &[String]) -> Vec<String> {
+pub(crate) fn distinct_keys(keys: &[String]) -> Vec<String> {
     let mut out = keys.to_vec();
     out.sort();
     out.dedup();
@@ -920,8 +988,10 @@ pub struct ClaimStamp {
     pub phase_json: Option<String>,
 }
 
-fn lease_end(now: i64, lease_ms: f64) -> i64 {
-    now + (lease_ms * 1000.0).round() as i64
+/// `now() + $N::double precision * interval '1 millisecond'`: a lease no 64-bit microsecond timestamp can hold
+/// refuses, and never saturates or wraps into a deadline in the past.
+pub(crate) fn lease_end(now: i64, lease_ms: f64) -> Result<i64> {
+    effect_worker::after(now, effect_worker::delay_us(lease_ms)?)
 }
 
 /// `gbrain_guard_deferred_request`'s refusal of a claim of a deferred row whose holds are not released.
@@ -948,8 +1018,8 @@ pub(crate) fn guard_deferred_transition(old: &str, new: &str) -> Result<()> {
     Err(violation(DEFERRED_CLAIM_REFUSED))
 }
 
-/// `CLAIM_STAMP_SQL`: running, the token, the lease and the first phase. `passed_sync` is false:
-/// it asks for an earlier queued sync row on the same worktree, and every worktree here is null.
+/// `CLAIM_STAMP_SQL`: running, the token, the lease and the first phase. `passed_sync` asks for an
+/// earlier queued sync row on the same worktree (a request on no worktree has none).
 /// `seen_sequence` is the newest sequence for a sync row: requests are never deleted on this
 /// engine, so `max(sequence)` is the last sequence handed out.
 pub(crate) fn stamp_write_claim_in(
@@ -968,20 +1038,31 @@ pub(crate) fn stamp_write_claim_in(
         return Err(violation(DEFERRED_CLAIM_REFUSED));
     }
     let now = env.now_micros();
+    // `EXISTS (SELECT 1 FROM persistence_requests earlier WHERE earlier.worktree_id=r.worktree_id AND earlier.sequence<r.sequence
+    //   AND earlier.state='queued' AND COALESCE(earlier.intent->>'kind','') LIKE 'managed_sync_%')`.
+    let passed_sync = match write_claim_terms::worktree_of(&record) {
+        Some(worktree) => all_requests(&*tx)?.iter().any(|earlier| {
+            write_claim_terms::worktree_of(earlier).as_deref() == Some(worktree.as_str())
+                && earlier.sequence < record.sequence
+                && earlier.state == "queued"
+                && sync_kind(&earlier.intent)
+        }),
+        None => false,
+    };
     record.state = "running".into();
     record.updated_at_us = now;
     record.blocked_reason = None;
     record.extra.insert("execution_token".into(), json!(token));
     record.extra.insert(
         "claim_expires_at".into(),
-        json!(iso(lease_end(now, stamp.lease_ms))),
+        json!(iso(lease_end(now, stamp.lease_ms)?)),
     );
     record
         .extra
         .insert("claim_phase".into(), phase.unwrap_or(Value::Null));
     write_request(tx, &record)?;
     let mut row = record.to_row();
-    row["passed_sync"] = json!(false);
+    row["passed_sync"] = json!(passed_sync);
     row["seen_sequence"] = if sync_kind(&record.intent) {
         json!(max_sequence(&*tx)?.to_string())
     } else {
@@ -1248,7 +1329,7 @@ pub(crate) fn renew_write_claim_in(
     record.updated_at_us = now;
     record.extra.insert(
         "claim_expires_at".into(),
-        json!(iso(lease_end(now, stamp.lease_ms))),
+        json!(iso(lease_end(now, stamp.lease_ms)?)),
     );
     if let Some(phase) = phase {
         record.extra.insert("claim_phase".into(), phase);
@@ -1652,12 +1733,23 @@ impl Store {
     /// `readWriteRequestsByRequestId(requestId)`: at most two request rows with this request id,
     /// from any principal, in key order. The trusted local CLI answers a receipt by request id
     /// alone only when exactly one row has it, so two rows is enough to know it is ambiguous.
-    pub fn list_write_requests_by_request_id(&self, request_id: &str) -> Result<Vec<Value>> {
+    pub fn read_write_requests_by_request_id(&self, request_id: &str) -> Result<Vec<Value>> {
         let request_id = uuid_param(request_id, "requestId")?;
         Ok(all_requests(&*self.read()?)?
             .into_iter()
             .filter(|r| r.request_id == request_id)
             .take(2)
+            .map(|r| r.to_row())
+            .collect())
+    }
+
+    /// `listWriteRequestsByRequestId(requestId)`: every request admitted under `requestId`, whichever
+    /// principal admitted it, in key order (the SQL names no order).
+    pub fn list_write_requests_by_request_id(&self, request_id: &str) -> Result<Vec<Value>> {
+        let request_id = uuid_param(request_id, "requestId")?;
+        Ok(all_requests(&*self.read()?)?
+            .into_iter()
+            .filter(|r| r.request_id == request_id)
             .map(|r| r.to_row())
             .collect())
     }

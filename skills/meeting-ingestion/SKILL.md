@@ -114,15 +114,13 @@ source_url: "..."              # link back to the source platform, if any
   summarization). Both layers confabulate. Verify before writing anything
   from it into the brain.
 
-Retain the raw transcript when the source provides one: file it as a sidecar
-page with `type: source` at `sources/meetings/YYYY-MM-DD-{slug}-transcript`
-(the default pack files raw evidence as `source` under `sources/`; never
-invent `meeting-transcript`, and don't write the `transcript` alias) or keep
-the source file reachable, and link it from the meeting page. The transcript is the canonical
-evidence for every quote and claim check downstream. Put
-`facts_backstop: false` in the sidecar's frontmatter: automatic fact
-extraction would otherwise mine the raw transcript, garbles and banter
-included, beside the verified meeting page (Phase 5).
+Retain the raw transcript as a sidecar `type: source` page at
+`sources/meetings/YYYY-MM-DD-{slug}-transcript` (never invent
+`meeting-transcript` or the `transcript` alias) linked from the meeting page;
+it is canonical evidence for downstream quotes and claim checks. Put
+`facts_backstop: false` in the sidecar's frontmatter (plus `subtype: transcript`)
+so fact extraction skips raw banter while deterministic `attended` links still
+resolve (backfill: `gbrain repair backfill-attended`).
 
 **Redact before you retain.** A raw transcript routinely captures pasted
 secrets and PII (a read-aloud API key, a screen-shared token, a private phone
@@ -481,11 +479,11 @@ Phase 4. An unflagged anonymous label means speaker resolution was skipped.
 
 **V5 — Fabricated-attendee sanity checks.**
 Recorders confidently invent names and emails for unlabeled speakers.
-- An attendee name that appears NOWHERE in the transcript or roster evidence
-  did not survive the evidence — treat it as a guess. Keep a name only on an
-  exact `gbrain whois <email or name>` match
-  ([identity rule](../conventions/brain-first.md#identity-exact-match));
-  otherwise ask the user or remove the name.
+- An attendee name found NOWHERE in the transcript or calendar/invite
+  metadata is a guess (the recorder's list is not support): ask the user or
+  remove it, even on an exact `gbrain whois` match, which proves the name, not
+  attendance. Resolve a supported attendee only by an exact `gbrain whois`
+  match ([identity rule](../conventions/brain-first.md#identity-exact-match)).
 - An attendee email whose domain doesn't match the person's claimed org is a
   fabrication suspect (recorders commonly grab the host's domain). Verify the
   real address or clear the field.

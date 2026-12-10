@@ -4,14 +4,16 @@
 <!-- Regenerate: bun run scripts/generate-tool-catalog.ts -->
 <!-- Freshness-guarded by scripts/check-tool-catalog-fresh.sh (bun run verify). -->
 
-Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **Starter** marks membership in the ~43-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
+Every non-localOnly operation on the MCP surface: 218 tools across 34 areas. **Starter** marks membership in the ~35-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
 
 ## action-ledger
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `ledger` | Totals of the outside actions you can read for a window: spent and saved per currency, split by evidenced, user_confirmed and estimated, by verb and by counterparty, plus live budget holds. | read |  |  |
-| `log_action` | After you act on the user's behalf outside this brain (send, spend, cancel, sign up...), record it. | write |  |  |
+| `get_action` | Read one logged action by action_id or by the request_id you sent. | read |  |  |
+| `ledger` | Totals of the outside actions you can read for a window: minutes saved (confirmed by the user vs estimated), spent and saved per currency split by evidenced, user_confirmed and estimated, by verb and by counterparty, plus live budget holds. | read |  |  |
+| `ledger_entries` | List the outside actions you can read in a window, newest first: verb, status, amounts, minutes saved, claim basis and approval per action. | read |  |  |
+| `log_action` | Record an outside action (send, spend, cancel...). | write |  |  |
 
 ## admin
 
@@ -39,9 +41,10 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `agent_policy` | The user's agent policy rules that apply to you, as rows, with its state and revision. | read |  |  |
-| `policy_check` | Before you send, spend, delete, sign up, call or publish on the user's behalf outside this brain, ask whether the user's agent policy allows it. | read |  |  |
+| `agent_policy` | The user's agent policy rules that apply to you, as rows, with its state, revision and enforcement mode; call policy_check for one action. | read |  |  |
+| `policy_check` | Before an outside action for the user (send, spend, delete, sign up, call, publish), ask if their agent policy allows it: allow, ask, deny or none. | read |  |  |
 | `policy_reserve` | Before a spend, check the agent policy with its day, week and month budgets and hold the amount for 24 hours, in one step, so two agents cannot both use the last of a budget. | write |  |  |
+| `policy_snapshot` | The served-policy snapshot a harness policy hook reads (served.json): the rules, enforcement mode and tool map that apply to you, for a client with no local brain. | read |  |  |
 
 ## chronicle
 
@@ -53,29 +56,18 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 | `chronicle_since` | Life Chronicle: events + timeline entries on or after a date, optionally filtered by event kind. | read |  |  |
 | `volunteer_chronicle` | Life Chronicle agent-orientation: the recent timeline (last N days) + the current validity-resolved ontology for the named entities, in one zero-LLM payload, so an agent orients before acting. | read |  |  |
 
-## code
-
-| Tool | Description | Scope | Starter | Gate |
-|---|---|---|---|---|
-| `code_blast` | BEFORE editing any function, run code_blast with the symbol name to surface every transitive caller grouped by depth (direct → 2-hop → 3-hop). | read |  |  |
-| `code_callees` | When tracing how a function flows to its dependencies (DB calls, HTTP calls, file I/O), run code_callees from the entry point. | read |  |  |
-| `code_callers` | BEFORE editing any function, run code_callers with the symbol name to find every caller (the people who'd be affected by your change). | read |  |  |
-| `code_def` | Where is this symbol defined? | read |  |  |
-| `code_flow` | When tracing how a request flows through the codebase from entry point to side effect (DB write, HTTP call, file I/O), run code_flow from the entry point. | read |  |  |
-| `code_refs` | Find every reference to a symbol across the codebase (every file, every line). | read |  |  |
-
 ## correct
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `correct` | The user corrected you: saves their standing rule and replaces fact_id with corrected_fact (or withdraws it). | write | yes |  |
+| `correct` | Only when user states a standing rule (rule, required): saves it and replaces/withdraws fact_id; MCP may await owner approval. | write | yes |  |
 
 ## discovery
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `capabilities` | Which gbrain ops this installation serves and this connection can call now, listed or not, with the fix for each one that is not callable. | read |  |  |
-| `request_tools` | More tools and params: no arguments lists your catalog; {tools: [names]} returns schemas with every param you may pass; {surface} widens it (per client or stdio session). | read | yes |  |
+| `request_tools` | Tools: {} lists catalog; {tools} schemas; {pack} opt-in pack; {surface} widens. | read | yes |  |
 
 ## entities
 
@@ -107,8 +99,9 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `household_add` | Add one household record (supply, birthday, bill, deadline, appointment, return or credit). | write |  |  |
-| `household_due` | Household items overdue, at risk or coming up (bills, supplies, birthdays, school dates, returns, credits), ranked, each with a reason, its slug and a proposed action. | read | yes |  |
+| `at_risk` | What needs the user this week at home and on their teams (bills, renewals, deadlines, invoices), overdue or at risk first, each with a reason and a proposed action. | read |  |  |
+| `household_add` | Add one household or team record (supply, birthday, bill, deadline, appointment, return, credit or renewal). | write |  |  |
+| `household_due` | Household items overdue, at risk or coming up (bills, supplies, birthdays, school dates, returns, credits), ranked, each with a reason, its slug and a proposed action. | read |  |  |
 | `household_mark` | Record what happened to a household record: done, bought, paid, booked, submitted, returned, used, gift_ideas, gift_bought, given, skip, pause, resume or archive. | write |  |  |
 
 ## identity
@@ -158,7 +151,7 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `accept_wakeshift_terms` | Record that the user agreed to the agreement step a watch tool returned (agreement_required): this brain operator's terms and privacy policy and Wakeshift's Connector Terms and Privacy Policy. | write |  | `mcp.publish_wakeshift` |
-| `cancel_job` | Cancel a waiting, active or delayed job you may manage. | admin | yes |  |
+| `cancel_job` | Cancel a waiting, active or delayed job you may manage (admin). | admin | yes |  |
 | `get_agent_job` | Poll a submit_agent job: status, result, queue_position. | agent | yes |  |
 | `get_job` | Get job status and details by ID. | admin |  |  |
 | `get_job_progress` | Get structured progress for a running job. | admin |  |  |
@@ -170,7 +163,7 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 | `resume_job` | Resume a paused background job (back to waiting). | admin |  |  |
 | `retry_job` | Re-queue a failed or dead background job. | admin |  |  |
 | `send_job_message` | Send a sidechannel message to a running job's inbox (for jobs that read steering messages). | admin |  |  |
-| `submit_agent` | Submit an agent job (agent scope; tools and budget bound to your client). | agent | yes |  |
+| `submit_agent` | Submit an agent job (agent scope; client-bound tools and budget). | agent | yes |  |
 | `submit_job` | Submit a background job. | admin |  |  |
 | `unwatch` | Stop watching: ends this connection's open Wakeshift watches on one job, write request or cron (or one watch by its id), so no wake comes for it. | write |  | `mcp.publish_wakeshift` |
 | `wait_job` | Wait until a job is completed, failed, dead or cancelled (at most 55 s per call), then return it like get_job plus terminal. | admin |  |  |
@@ -217,18 +210,18 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `get_memory_settings` | Memory writeback settings: the mode agents follow, the exact rule text, every mode's rule, background capture state, and whether you may change it. | read |  |  |
-| `memory_conversation_mode` | Use when the user says "save everything from here" (all) or "stop saving" (off): returns this conversation's memory rule. | write | yes |  |
+| `memory_conversation_mode` | Returns this conversation's memory rule when user says "save everything" (all) or "stop saving" (off). | write | yes |  |
 | `set_memory_writeback` | Change the brain-wide writeback mode agents are told to follow (inherit uses the operator's setting). | admin |  | `mcp.publish_memory_settings` |
 
 ## memory-verbs
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `context_pack` | Core memory, budget-packed cards, open threads and hot facts for up to 8 entities, zero LLM. | read | yes |  |
+| `context_pack` | Core memory, cards, threads, facts (max 8 entities, zero LLM). | read | yes |  |
 | `delta` | Pages, facts, thread events changed since a cursor, zero LLM. | read | yes |  |
-| `entity` | Person/company/account card, zero LLM. | read | yes |  |
-| `forget` | Expire a remembered fact by its fact_id (never a page slug). | write | yes |  |
-| `recall` | Read facts by entity, since or session_id; `query` also searches pages. | read | yes |  |
+| `entity` | Entity card, zero LLM. | read | yes |  |
+| `forget` | Expire a fact by fact_id (not slug). | write | yes |  |
+| `recall` | Facts by entity, since or session_id; `query` also searches pages. | read | yes |  |
 | `remember` | Save {fact, provenance (required), `entity` (subject; recall needs it)} or items[]. | write | yes |  |
 | `synthesize` | [EXPENSIVE / SLOW: LLM calls] Cited answer to a broad question across pages. | read | yes |  |
 
@@ -239,7 +232,7 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 | `onboarding_off` | Turn the first-session suggestion off for this install (the owner only). | write |  |  |
 | `onboarding_status` | Whether the first-session suggestion is armed on this brain, and why not when it is off: not_new_install, not_personal, window_expired, sessions_exhausted or stopped. | read |  |  |
 | `propose_decide` | Record the user's answer to one proposed job (the owner only): accepted or declined, by signal. | write |  |  |
-| `propose_jobs` | Jobs your agent could take on, found in data already in the brain with no model call: people waiting on the user, threads they owe a reply, recurring meetings with no prep page, bulk senders they never wrote to, and the same question asked in two agents. | read |  |  |
+| `propose_jobs` | Up to five jobs your agent could take on, found in data already in the brain with no model call and ranked by estimated minutes saved in the next 7 days: people waiting on the user, threads they owe a reply, recurring meetings with no prep page, bulk senders they never wrote to, the same question asked in two agents, a task started the same way in three conversations, and context pasted into two. | read |  |  |
 
 ## ontology
 
@@ -258,10 +251,10 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 | `append_page` | Add text to the end of a page, in time proportional to the text: use it for logs and conversations instead of re-putting a large page. | write |  |  |
 | `begin_page_upload` | Start writing a page too large for one request: then upload_page_part from part 0 and commit_page_upload. | write |  |  |
 | `cancel_write_request` | Cancel your accepted write before it publishes; returns the receipt. | write | yes |  |
-| `capture` | Quick note ("just remember this"): slugged under inbox/ by date + content hash, so recapturing is idempotent. | write | yes |  |
+| `capture` | Quick note ("just remember this"): slugged under inbox/ by date + hash (idempotent). | write | yes |  |
 | `commit_page_upload` | Write an upload's page once every part is sent; returns put_page's receipt. | write |  |  |
 | `delete_page` | Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). | write |  |  |
-| `edit_page` | Change part of a page: prefer this over put_page for small changes. | write | yes |  |
+| `edit_page` | Partial edit: prefer this over put_page for small changes. | write | yes |  |
 | `fetch` | Fetch the full text of one search result by its opaque, source-qualified `id` (OpenAI deep-research contract: the search/fetch pair). | read |  |  |
 | `find_pages` | Find pages by name or path (what ls/find would answer), sorted by slug. | read |  |  |
 | `get_chunks` | Return a page's indexed content chunks (the units search ranks), in chunk_index order, 50 at a time by default. | read |  |  |
@@ -270,6 +263,7 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 | `get_raw_data` | Retrieve raw data for a page. | read |  |  |
 | `get_versions` | Page version history, newest snapshot first: metadata only (id, snapshot_at, title, type, tags, frontmatter) for the newest 20 versions by default. | read |  |  |
 | `get_write_request` | Your write's receipt by request_id (after write_pending or a lost reply). | write | yes |  |
+| `known_names` | Every name the brain knows a person by (title, aliases, X handles) on the pages this caller may read, with a digest for caching, so a skill or document can be checked for private names on the caller's own machine before it is shared. | read |  |  |
 | `list_page_purges` | Owner-only (`gbrain pages purges list`). | admin |  |  |
 | `list_pages` | List pages by type, slug_prefix, frontmatter where; what did I touch this week: sort=updated_desc. | read | yes |  |
 | `list_write_conflicts` | Pages whose writes keep ending in a source_changed conflict, grouped by slug. | read |  |  |
@@ -335,17 +329,17 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `delete_skill` | CAS-delete a canonical shared skill and revoke future managed activation. | write + skill_editor | yes |  |
-| `get_skill` | Fetch a skill's prose and follow it: when it says search or store, call the same-named MCP tool here. | read | yes | `mcp.publish_skills` |
-| `get_skill_asset` | Read an approved file from an exact skill revision (data, never executed). | read | yes | `mcp.publish_skills` |
+| `delete_skill` | CAS-delete a canonical shared skill and revoke future managed activation. | write + skill_editor |  |  |
+| `get_skill` | Fetch a skill's prose and follow it: when it says search or store, call the same-named MCP tool here. | read |  | `mcp.publish_skills` |
+| `get_skill_asset` | Read an approved file from an exact skill revision (data, never executed). | read |  | `mcp.publish_skills` |
 | `get_skill_policy` | Read the owner publication policy and CAS epoch, including when sharing is disabled. | admin + skill_publisher |  |  |
-| `join_brain` | Enroll this authenticated principal to follow approved shared skills. | read + skills_member_self | yes |  |
-| `leave_brain` | Stop only this principal’s enrollment. | read + skills_member_self | yes |  |
-| `list_brain_skillpack` | Skillpacks this brain ships: skills and a scaffold spec to offer the user. | read | yes | `mcp.publish_skills` |
-| `list_skills` | Skills: prose instruction sets (NOT executable code) for tasks with this server's tools, with triggers, usable_tools and unavailable_tools. | read | yes | `mcp.publish_skills` |
-| `put_skill` | Publish a complete file-canonical skill revision with CAS and a durable receipt. | write + skill_editor | yes |  |
+| `join_brain` | Enroll this authenticated principal to follow approved shared skills. | read + skills_member_self |  |  |
+| `leave_brain` | Stop only this principal’s enrollment. | read + skills_member_self |  |  |
+| `list_brain_skillpack` | Skillpacks this brain ships: skills and a scaffold spec to offer the user. | read |  | `mcp.publish_skills` |
+| `list_skills` | Skills: prose instruction sets (NOT executable code) for tasks with this server's tools, with triggers, usable_tools and unavailable_tools. | read |  | `mcp.publish_skills` |
+| `put_skill` | Publish a complete file-canonical skill revision with CAS and a durable receipt. | write + skill_editor |  |  |
 | `set_skill_policy` | Explicitly approve a versioned shared-skill disclosure and follow policy. | admin + skill_publisher |  |  |
-| `sync_brain_skills` | Get a complete authorized shared-skills view and optionally record an own issued-batch delivery acknowledgment. | read + skills_member_self | yes |  |
+| `sync_brain_skills` | Get a complete authorized shared-skills view and optionally record an own issued-batch delivery acknowledgment. | read + skills_member_self |  |  |
 
 ## sources
 
@@ -395,6 +389,8 @@ Every non-localOnly operation on the MCP surface: 217 tools across 35 areas. **S
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
-| `add_timeline_entry` | Append a dated entry to a page timeline. | write | yes |  |
+| `add_timeline_entry` | Append a dated timeline entry (replays no-op; Timeline section needs no call). | write | yes |  |
+| `entity_timeline` | Zero-LLM dated history of one entity: timeline entries, mentions on other pages, and dated facts (superseded/ended marked), oldest first with citations. | read | yes |  |
+| `find_conflicts` | Zero-LLM conflict view of one entity: attributes where notes or facts give 2+ values, newest first with page#paragraph or fact citations. | read | yes |  |
 | `get_timeline` | Get timeline entries for a page, optionally filtered by date window. | read |  |  |
 

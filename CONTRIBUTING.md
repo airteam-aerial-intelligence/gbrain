@@ -1,5 +1,15 @@
 # Contributing to GBrain
 
+Thank you for helping improve GBrain. **Responsiveness is open; the code supply
+chain is closed.** Bug reports, minimal reproductions, failing test cases, and
+production issue reports are the highest-leverage contributions—we triage and
+reply quickly. External pull requests are warmly welcomed as reference
+implementations, repros, and design proposals; accepted code fixes are
+re-implemented and verified internally with full contributor attribution. See
+[Welcome PRs](#welcome-prs) and
+[How an outside pull request is handled](#how-an-outside-pull-request-is-handled)
+for how contributions work.
+
 ## Setup
 
 ```bash
@@ -228,10 +238,12 @@ bash scripts/check-test-discriminates.sh <test-file> <source-file> [<source-file
 
 It reverts the source files to the pre-fix state (plain file copies, no git
 stash), runs the test file, requires at least one EXECUTED test to fail —
-exit ≠ 0 alone does not count, because a missing file or import crash also
-exits non-zero (exit 3, the vacuous-failure class) — restores, and prints the
-paste-ready field line. Exit 1 means the test passed with the fix reverted:
-tighten the assertions before asking for review.
+it counts Bun's individual `(fail) <name>` lines, not its failure summary —
+then restores the files. Exit 0 prints the paste-ready field line. Exit 1
+means the test passed with the fix reverted: tighten the assertions before
+asking for review. Exit 3 means Bun exited nonzero without a failed test
+(a vacuous failure). If Bun reports an unhandled error, check whether reverting
+the fix removed a module the test imports. Exit 2 means a usage or setup error.
 
 Vacuous-assertion shapes to avoid (they recur):
 - asserting only `exit ≠ 0` (a missing binary also exits non-zero);
@@ -240,10 +252,11 @@ Vacuous-assertion shapes to avoid (they recur):
 - asserting a substring that would also appear in the broken output —
   assert parsed structure instead.
 
-For a whole range of merged changes or open PRs, the contributor audit runs
-the same check per change without the helper's whole-file revert: it reverses
-only that change's product hunks at the audited head, so later fixes stay in
-place. Try it on the offline fixture first:
+For a range of merged changes or internal branch commits, the contributor audit
+runs the same check per change without the helper's whole-file revert: it
+reverses only that change's product hunks at the audited head, so later fixes
+stay in place (never pass `--prs` with untrusted external PR heads; external
+diffs are read as text only). Try it on the offline fixture first:
 
 ```bash
 bun scripts/contributor-audit-fixture.ts /tmp/audit-demo   # prints the audit command for the fixture range
@@ -292,8 +305,8 @@ uncommitted edits included; see "Ubicloud fan-out" in
 
 E2E selection runs every E2E file for any change that is not doc-only; diff
 narrowing is retired because a typical E2E file imports most of `src/`. A
-doc-only diff still runs llms freshness, the KEY_FILES byte caps, documented
-paths, skill references and the privacy guards (`scripts/ci-doc-checks.sh`).
+doc-only diff still runs llms freshness, the KEY_FILES byte caps, the README
+growth guard, documented paths, skill references and the privacy guards (`scripts/ci-doc-checks.sh`).
 See [E2E selection](docs/TESTING.md#e2e-selection).
 
 ### Memory-trust smoke (trust tiers, write gate, purge)
@@ -381,16 +394,14 @@ and it automatically appears in the CLI, MCP server, and tools-json:
    domain needs no façade change; a brand-new domain module gets one spread line
    in `operations.ts`. Shared contract types live in `src/core/ops/contract.ts`,
    the security/scope fences in `src/core/ops/context.ts`.
-2. If the operation writes (`mutating: true`), set `writeInference` on it: `'none'`
-   (no model call before commit), `'embedding'` (may embed before commit, never a
-   generative model), `'async_derived'` (generative work only after commit, e.g. a
-   queued extraction job), `'opt_in_media'` (generative preprocessing before commit
-   only behind a user opt-in), `'explicit_llm'` (the op is itself a model call) or
-   `'non_content'` (administrative state). Unset resolves to `'none'`, the strictest
-   promise. For a `'none'`, `'embedding'` or `'async_derived'` op, add a runtime case to
-   `test/write-path-zero-llm.serial.test.ts` (and its `COVERED` set): the test fails if
-   that write calls a generative model before commit, and only lists ops without a case.
-   Types and the existing classification: `src/core/ops/write-inference.ts`.
+2. If the operation writes (`mutating: true`), classify it in `OP_DESTRUCTIVE`
+   (`src/core/ops/destructive.ts`; `true` if destructive in any input mode, `false` if
+   strictly additive; enforced by `test/ops-mutation-tags.test.ts`) and set
+   `writeInference`: `'none'` (no model call pre-commit; default), `'embedding'`,
+   `'async_derived'` (generative work post-commit only), `'opt_in_media'`,
+   `'explicit_llm'`, or `'non_content'` (`src/core/ops/write-inference.ts`). Add a
+   runtime case in `test/write-path-zero-llm.serial.test.ts` (`COVERED`) for `'none'`,
+   `'embedding'`, or `'async_derived'` writes.
 3. Add tests
 4. That's it. The CLI, MCP server, and tools-json are generated from operations.
 
@@ -436,7 +447,7 @@ to a sibling module. Every row also adds a behavior test of its own; the
 |---|---|---|---|---|
 | Storage method (a `BrainEngine` method) | The signature in `src/core/engine.ts`; the SQL once in `src/core/engine-sql/<domain>.ts`; a one-line delegation in `src/core/pglite-engine.ts` and `src/core/postgres-engine.ts` (copy a sibling read's shape, e.g. `getAllSlugs`) | `scripts/module-size-limits.tsv`: raise the `engine.ts`, `pglite-engine.ts` and `postgres-engine.ts` ceilings by the lines you added. A new SQL-bearing engine member fails `check:engine-sql-ratchet`; `scripts/engine-sql-baseline.tsv` rows only shrink. The method also needs a family in `FAMILIES` (`test/engine-parity/coverage.ts`) and a `parityTest` case in `test/engine-parity/`; a new parity file also gets a row in `test/postgres-unit-arms.txt`. Three more tests pin engine methods: `test/export-surface-golden.test.ts` (every `PGLiteEngine` and `PostgresEngine` prototype method), `test/postgres-rls-scope-inventory.test.ts` (which Postgres reads run through `withScopedReadTransaction`) and `test/remote-read-floor.test.ts` (a new `privatePagesFilterFragment` or `privateProvenanceFilterFragment` call uses `remoteReadFloorSql` / `remoteProvenanceFloorSql`, or gets a row in its `PLAIN` list with the reason) | `GBRAIN_TEST_UPDATE_GOLDENS=1 bun test test/export-surface-golden.test.ts test/postgres-rls-scope-inventory.test.ts`, then review the golden diff; `bun test/engine-parity/coverage.ts --write` (refreshes `test/engine-parity/coverage.tsv`; `test/engine-parity/coverage.test.ts` fails until you do) | `test/engine-sql-<domain>-<topic>.test.ts` on PGLite (seed with `engine.putPage(slug, { type, title, compiled_truth })`; the default source id is `'default'`); for a write, a case in `test/helpers/engine-sql-rollback-cases.ts`, run by `bun test test/engine-sql-transaction.test.ts` |
 | Schema migration | `bun run new:migration <snake_name>` writes `src/core/schema-migrations/v<NNN>-<name>.ts`; fresh-install DDL in `src/schema.sql` (or the TS fragment its region banner names); a forward-reference probe in `src/core/engine-sql/bootstrap.ts` only when the schema blob references a column older brains lack | `src/core/schema-migrations/registry.generated.ts` (generated) | `new:migration` already regenerates the registry; rerun `bun run build:schema-migrations` only after editing or renaming a migration file. `bun run build:schema` whenever `schema.sql` or a fragment changed. Every object a fresh install should have goes in `schema.sql` (or its fragment) as well as the migration; grep `src/schema.sql` first so you do not add a second index on the same columns. A migration that updates a page column the revision trigger watches, or writes `tags`, empties search for every page it touches until the rebuild (#9192): `bun run check:migration-projection` fails until `scripts/migration-projection-baseline.tsv` says how search keeps answering | `bun test test/scripts/build-schema-migrations.test.ts test/migrate.test.ts`, then `GBRAIN_TEST_UPDATE_GOLDENS=1 bun test test/migrations-golden.test.ts test/schema-catalog-golden.test.ts` and review the golden diff |
-| Doctor check | A `{ name, emits, run }` entry in the topic module under `src/commands/doctor/checks/` (a new topic gets a new file): `name` and `emits` are string literals, and `run` names a top-level `async function run<X>(ctx): Promise<Check[]>` in the same file that builds `const checks: Check[] = []` and calls `checks.push({ name: '<literal>', ... })` directly (the `emits` test walks that AST; helpers and returned array literals are invisible to it) | `DOCTOR_CHECK_REGISTRY` in `src/commands/doctor/registry.ts` (position = output order; `test/doctor-registry-golden.test.ts` pins `dangling_aliases` as the last check, so insert before `searchModeEntry`) and every emitted name in `src/core/doctor-categories.ts` | The doctor goldens, deliberately: `GBRAIN_TEST_UPDATE_GOLDENS=1 bun test test/doctor-registry-golden.test.ts test/doctor-json-golden.test.ts` | `test/doctor-<name>.test.ts` on in-memory PGLite (copy `test/doctor-slug-collisions.test.ts`), plus `bun test test/doctor-registry.test.ts` |
+| Doctor check | A `{ name, emits, run }` entry in the topic module under `src/commands/doctor/checks/` (a new topic gets a new file): `name` and `emits` are string literals, and `run` names a top-level `async function run<X>(ctx): Promise<Check[]>` in the same file that builds `const checks: Check[] = []` and calls `checks.push({ name: '<literal>', ... })` directly (the `emits` test walks that AST; helpers and returned array literals are invisible to it) | `DOCTOR_CHECK_REGISTRY` in `src/commands/doctor/registry.ts` (position = output order; `test/doctor-registry-golden.test.ts` pins `dangling_aliases` as the last check, so insert before `searchModeEntry`) and every emitted name in `src/core/doctor-categories.ts` and in one priority set of `src/core/doctor-priority.ts` (p0 only for security, privacy, data loss or hard outage; else hygiene) | The doctor goldens, deliberately: `GBRAIN_TEST_UPDATE_GOLDENS=1 bun test test/doctor-registry-golden.test.ts test/doctor-json-golden.test.ts` | `test/doctor-<name>.test.ts` on in-memory PGLite (copy `test/doctor-slug-collisions.test.ts`), plus `bun test test/doctor-registry.test.ts test/doctor-priority.test.ts` |
 | CLI-only command | The implementation in `src/commands/<name>.ts`; the dispatch module `src/cli/commands/<name>.ts`; a help line in `printHelp` (`src/cli.ts`, so raise its `module-size-limits.tsv` ceiling by one) | A record in `CLI_COMMANDS` (`src/cli/command-table.ts`): `phase: 'pre-connect'` when the command never touches the database, `'post-connect'` when its `run(engine, args, ctx)` needs an engine; `thinClient: 'none'` unless remote brains must refuse it (`'refuse'`, or `'route-then-refuse'` for subcommand routing); `selfHelp: true` when the command has flags or subcommands (its `run` then prints its own `--help`); optional `skipStartupHooks`; `load: () => import('<literal>')` | `bun run build:flag-registry`; the CLI goldens, deliberately: `GBRAIN_TEST_UPDATE_GOLDENS=1 bun test test/cli-goldens.test.ts test/cli-dispatch-phase.test.ts test/cli-dispatch-thin-client.test.ts` | `test/<name>.test.ts` spawning `bun src/cli.ts <name>` and asserting output and exit code, plus `bun test test/cli-command-table.test.ts test/cli-flag-validation.test.ts` |
 | HTTP route (`gbrain serve --http`) | The route inside `mount<Area>(app, ctx)` in `src/commands/serve-http-<area>.ts` (`/admin/api/*` goes in `serve-http-admin-api.ts`, `/mcp` in `serve-http-mcp.ts`, OAuth in `serve-http-oauth.ts`); a new area is a new module plus one mount call in `buildServeHttpApp` (`src/commands/serve-http.ts`). An `/admin` route takes `ctx.requireAdmin` before its handler | None for a route in an existing area; a new area adds its mount call in `buildServeHttpApp` (order matters) | The route goldens, deliberately: `GBRAIN_TEST_UPDATE_GOLDENS=1 bun test test/serve-http-route-golden.test.ts test/serve-http-route-runtime-golden.test.ts` | A behavior test (`test/serve-http-<area>-<route>.test.ts`: mount the area on a bare `express()` app with a stub ctx; `mountAdminApi` reads `requireAdmin`, `sseClients` and `mcpResourceUrl` at mount time) plus `bun test test/serve-http-admin-route-guard.test.ts`, which finds the new route by itself |
 | Sync phase | A module under `src/commands/sync/` taking `(run, Pick<SyncPlan, ...>, ...)` and returning `SyncResult \| undefined`; state it shares across awaits becomes a field on `SyncRun` (`src/commands/sync/sync-run.ts`). A value for the final summary flows `SyncRun` field -> `finalizeIncrementalSync` (`sync/finalize.ts`) -> `SyncResult` (`src/commands/sync.ts`, raise its ceiling) -> `printSyncResult` (`sync/report.ts`) when it should print | The phase call order in `performSyncInner` (`src/commands/sync/incremental.ts`) | Nothing | A case in `test/sync-run-ordering.serial.test.ts` (it has the git-repo + PGLite harness: `commitPages`, `performSync`), plus `bun test test/sync.test.ts test/sync-run-ordering.serial.test.ts` |
@@ -761,13 +772,14 @@ section in [`docs/eval-bench.md`](./docs/eval-bench.md).
 Releases go through the `/ship` skill, never hand-rolled. The full release +
 contributor process (CHANGELOG voice, version-locations sync, PR conventions,
 community-PR-wave workflow) lives in [`docs/RELEASING.md`](docs/RELEASING.md).
-Community PRs are batched into release waves rather than merged one-by-one;
-contributor attribution stays attached via `Co-Authored-By:` trailers and every
-accepted contribution is credited in `CHANGELOG.md`.
+Accepted community fixes are re-implemented and verified internally through our
+full test, evaluation, security, and signed-release pipeline rather than merged
+directly from external branches; contributor attribution stays attached via
+`Contributed by @handle`, `Co-Authored-By:` trailers, and `CHANGELOG.md` credit.
 
 ### gstack repo config (`.gstack/`)
 
-Two committed files tell gstack (1.98.0.0 or later) about gbrain's own gates;
+Two committed files tell gstack (1.105.3.0 or later) about gbrain's own gates;
 gstack reads both from master, so a branch's edits take effect after it merges.
 
 - `.gstack/pregate.json`: `gstack-pregate run --allow-repo-commands` runs a
@@ -802,8 +814,8 @@ gstack reads both from master, so a branch's edits take effect after it merges.
   the stamp rule (the release stamp files and version patterns) and the
   migration numbering `gstack-pregate regate` and `gstack-tree-receipt` use
   to decide whether a head is the same tree that passed the gate, plus
-  `min_gstack_version` (1.98.0.0, the gstack this policy was checked
-  against; an older one refuses with an upgrade fix).
+  `min_gstack_version` (1.105.3.0, the first gstack that reads pregate.json's
+  `skippable.dispatch`; an older one refuses with an upgrade fix).
   `review_exclude_paths` (gstack 1.93.33.0 or newer, read from master only)
   keeps docs and generated goldens out of /ship's reviewer diffs, so a large
   wave stays under the reviewers' 2 MB ceiling: `docs/**`,
@@ -815,72 +827,150 @@ gstack reads both from master, so a branch's edits take effect after it merges.
 
 ### How an outside pull request is handled
 
-Thanks for sending one. Here is what happens to it, so nothing comes as a
-surprise:
+Thanks for contributing to GBrain. Before you start, check
+[Welcome PRs](#welcome-prs) to see what kinds of reports and proposals help
+most. Here is how our stewardship model works, so nothing comes as a surprise.
 
-- **Documentation people read** (README, guides, docs pages; not Markdown that
-  agents load, such as SKILL.md, AGENTS.md or prompts) can be merged as it is,
-  after we check every link, command and install step in it.
-- **Small, plainly correct fixes** (under about 40 lines, not counting tests:
-  an error message, a typo, a small docs fix) are taken even when the gain is
-  small. We rebuild them on current master and credit you as co-author: the
-  commit says `Contributed by @handle` and carries a `Co-Authored-By:`
-  trailer. We land at most one of these a day, so it can take a few days.
-- **Everything else**, including all other code and anything that runs, we
-  read as a detailed bug report. When we take it, we rebuild it on current
-  master with the same credit.
+**Responsiveness is open; the code supply chain is closed.** Issues, minimal
+reproductions, failing test cases, and production bug reports are the
+highest-leverage ways to improve GBrain, and we triage and reply quickly
+(typically within 48 hours). External pull requests are warmly welcomed as
+high-signal **reference implementations, repros, and design proposals**—not
+guaranteed direct merges.
 
-Every pull request, ours and an outside documentation change alike, lands on
-master as one squashed commit, with each outside author credited by a
-`Co-authored-by:` trailer. When we rebuild a change, we close your PR with a
-link to the PR that landed it. When we don't take one, we close it with a
-short note saying why and what would change our answer. So apart from
-documentation, "closed, not merged" is the normal outcome and doesn't mean
-your work was turned down.
+**Why we work this way.** External branches do not run through our full
+verification, evaluation, soak-testing, security, and signed-release pipeline,
+and directly merging unvetted external code increases regression and
+supply-chain risk. Re-implementing accepted fixes inside our verified pipeline
+lets us respond rapidly to real user problems while keeping every release
+independently tested, evaluated, and attested.
 
-A larger change is much easier to take when it shows:
+**What happens to an outside pull request:**
 
-1. a way to reproduce the problem on current master, or a failing test;
-2. what goes wrong for someone using gbrain because of it;
-3. the version you saw it on (`gbrain version`).
+- **Code, tests, scripts, workflows, dependencies, and agent-loaded Markdown**
+  (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, prompts): we read your diff as a
+  high-signal reference implementation, repro, or design spec. When we accept
+  the fix, we re-implement and verify it from scratch on current `master`
+  through our full test, evaluation, security, and signed-release pipeline,
+  credit you in full, and close your PR cleanly with a link to the verified
+  fix. We do not cherry-pick or directly merge external code branches, and we
+  do not promise a fixed external-PR merge SLA.
+- **Rare direct-merge exceptions:** direct external merges are limited to
+  narrowly scoped, mechanically verified typo or human-readable documentation
+  fixes (README, guides, and `docs/` pages—never Markdown that agents load) or
+  changes from explicitly trusted maintainers, after full internal review and
+  CI.
 
-A limit of 3 open pull requests applies only to someone whose recent pull
+**How you are credited.** Every pull request lands on `master` as one squashed
+commit. When your report or reference implementation drives a fix, the verified
+commit includes `Contributed by @handle` and a `Co-Authored-By:` trailer with
+your name, our PR lists yours on a `Supersedes #N` line (which closes your PR
+with a thank-you comment linking the verified fix), and every accepted
+contribution is credited in `CHANGELOG.md`. For external code PRs, **"closed,
+not merged" is the normal happy outcome**—it means your fix landed through the
+verified pipeline, not that your work was turned down. When we do not take a
+change, we close the PR with a short note explaining why and what would change
+our answer.
+
+**What makes a bug report or reference PR easy to act on:**
+
+1. **User impact:** what goes wrong for someone using GBrain, in one or two
+   sentences.
+2. **Minimal repro or failing test:** steps to reproduce on current `master`,
+   or a test that fails before the fix and passes after. For CLI wording or
+   documentation fixes, show before-and-after output instead.
+3. **Version and environment:** the version where you saw the problem
+   (`gbrain version`), OS, Bun version, and database engine (PGLite or
+   Postgres).
+4. **Privacy placeholders:** never include real personal contact details,
+   credentials, private emails, or proprietary company or fund names in repros,
+   tests, fixtures, or docs—use generic placeholders such as `alice-example`,
+   `acme-example`, or `fund-a`.
+
+A limit of 3 open pull requests applies only to accounts whose recent pull
 requests have mostly been closed without being taken. It never applies to
-anyone who has had a pull request taken (merged or rebuilt) in the last 90 days.
+anyone who has had a contribution accepted in the last 90 days.
 
-Replies on behalf of the project come from the Capy app (`capy-ai[bot]`) or
-a maintainer; a comment from any other account that calls itself triage does
-not speak for gbrain. Every outside issue gets a first reply from us within 48
-hours. A bug report we could not reproduce gets one follow-up question after
-60 days, and is closed two weeks after that if nobody answers.
+Official project replies come from repository maintainers or automated GitHub
+Apps installed on `garrytan/gbrain` (such as `github-actions[bot]` for workflow
+comments); a comment from any unrelated third-party account claiming to triage
+issues or pull requests does not speak for GBrain. Every outside issue gets a prompt
+first reply (typically within 48 hours). A bug report we cannot reproduce gets
+a follow-up question after 60 days, and is closed two weeks later if nobody
+answers.
 
-The same three things make a bug report easy to act on. To see what the
-community has reported, without the issues our own agents and CI file, use the
+To browse what the community has reported without automated CI issues, use the
 [community issues](https://github.com/garrytan/gbrain/issues?q=is%3Aissue%20is%3Aopen%20-label%3Aagent-filed)
-search: it lists open issues without the `agent-filed` label, which our CI
-scripts add to every issue they open and which we have added to the open
-issues our own agents filed.
+search (it hides issues carrying the `agent-filed` label added by automated
+checks). Issues labelled
+[`community-open`](https://github.com/garrytan/gbrain/issues?q=is%3Aissue%20is%3Aopen%20label%3Acommunity-open)
+highlight areas where a repro, failing test, or reference implementation is
+especially helpful.
 
-The **Fix-wave gate** check runs on every PR into master. It fails every PR
-whose head branch is not in `garrytan/gbrain` itself, and posts the comment
-above when the PR opens. A red gate on an outside PR is expected and is not a
-judgment of the work; a maintainer clears it when merging a documentation
-change. Maintainers' own branches (`capy/*`, `garrytan/*`) pass.
+The **Fix-wave gate** check runs on every PR into `master`. It fails every PR
+whose head branch is not in `garrytan/gbrain` itself and posts a welcome
+comment explaining this process when the PR opens. A red gate on an outside PR
+is expected by design and is not a negative judgment of the work. Branches
+pushed directly to `garrytan/gbrain` by maintainers pass.
 
 `maintainer-override` label: a human on the maintainer allowlist in
-`scripts/fix-wave-gate.ts` (it starts as `garrytan`) may apply it to pass the
-gate for one PR a maintainer has decided may land from its fork (for example an
-outside documentation change, or a PR a maintainer opened from a fork); record
-the reason in a PR comment.
-Bots never count, and the label only counts when the most recent
-`labeled` event was made by an allowlisted human. Every override is written to
-the check's run log and step summary with who applied it and when. Process and
-settings: [docs/RELEASING.md](docs/RELEASING.md#fix-wave-gate).
+`scripts/fix-wave-gate.ts` may apply it to pass the gate only for an approved
+direct-merge exception (a narrowly scoped, mechanically verified typo or
+human-readable documentation fix, or a PR opened from a trusted maintainer's
+fork); record the reason in a PR comment. Bots never count, and the label only
+counts when the most recent `labeled` event was made by an allowlisted human.
+Every override is written to the check's run log and step summary with who
+applied it and when. Process and settings:
+[docs/RELEASING.md](docs/RELEASING.md#fix-wave-gate).
 
 ## Welcome PRs
 
-- Additional engine implementations (see [`docs/ENGINES.md`](docs/ENGINES.md))
-- Docker Compose for self-hosted Postgres
-- Additional migration sources
-- New enrichment API integrations
-- Performance optimizations
+Issues with a minimal reproduction, failing test case, or production failure
+report are always the fastest way to help. External pull requests are warmly
+welcomed as reference implementations, repros, and design proposals—see
+[How an outside pull request is handled](#how-an-outside-pull-request-is-handled)
+for how accepted fixes are rebuilt, verified, and credited.
+
+We use two labels to make scoping clear at a glance:
+
+| Label | Means |
+|---|---|
+| `community-open` | A repro, failing test, documentation fix, or reference implementation is especially welcome here. |
+| `internal-core` | Touches security, storage engines, migrations, or build/release infrastructure: start with an issue and repro before writing code. |
+
+### High-leverage contribution areas
+
+- **Bug reports with minimal repros and failing tests**: concrete failure cases
+  on current `master` anywhere in GBrain.
+- **Documentation and guides**: README, `docs/`, examples, and install steps.
+  Narrowly scoped, mechanically verified typo and human-readable doc fixes are
+  eligible for direct merge after full review and CI; Markdown that agents load
+  (`skills/`, `AGENTS.md`, `CLAUDE.md`, prompts) is welcomed as a suggestion
+  and always rebuilt internally.
+- **CLI ergonomics and error messages**: clearer output, `--help` text, and
+  actionable errors with before-and-after examples.
+- **Importers, exporters, collectors, and enrichment adapters**: reference
+  implementations and proposals for new ways to bring data in or send it out.
+- **Docker and deployment recipes**: Compose files and self-hosting guides, for
+  example for self-hosted Postgres.
+- **Localization, CJK, and Unicode edge cases**: concrete inputs where text is
+  split, matched, sorted, or rendered incorrectly.
+
+### Issue first: core and security-sensitive areas
+
+Changes in these areas affect security, stored data, or how GBrain is built and
+released. Open an issue with the problem, a repro, or a short design proposal
+before writing code; if we accept it, we implement and verify it on current
+`master` and credit you in full.
+
+- **The Rust engine and storage engines**: `rust/`, `src/core/rust-engine/`,
+  and new database engine implementations.
+- **Auth, access, privacy, and trust boundaries**: OAuth and tokens, access
+  rules and `readable_by`, remote MCP callers, and anything that changes who
+  can read or write what.
+- **Schema migrations** and anything that rewrites stored data on upgrade.
+- **CI, release, and install**: `.github/`, `.gstack/`, release and install
+  scripts, dependencies, and lockfiles.
+- **Large or cross-cutting changes**: new architecture, multi-module refactors,
+  or changes spanning hundreds of lines. Performance proposals should also
+  start with an issue and a reproducible benchmark.

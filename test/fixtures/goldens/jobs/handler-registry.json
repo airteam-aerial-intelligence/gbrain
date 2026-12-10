@@ -28,6 +28,7 @@
     "doctor-refresh",
     "integrity",
     "purge",
+    "purge-approved",
     "synthesize",
     "patterns",
     "consolidate",

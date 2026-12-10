@@ -23,6 +23,10 @@ pub enum LossKind {
     /// The segments of segmented page bodies: the page and its body columns are copied, its text
     /// is not.
     SegmentedBody,
+    /// Rows that exist only to be locked: a write inserts the row, then selects it `FOR UPDATE`, so
+    /// the row holds no data and no read returns it. The store holds the same lock on the page
+    /// key (`transactions.rs` `hold_page_keys`).
+    LockAnchor,
 }
 
 /// The rows of a not-copied table that are brain state, not machine state: the rows whose
@@ -55,10 +59,15 @@ const fn t(table: &'static str, kind: LossKind, read: &'static str) -> NotCopied
     }
 }
 
-use LossKind::{Cache, Jobs, MachineLocal, SegmentedBody, Telemetry};
+use LossKind::{Cache, Jobs, LockAnchor, MachineLocal, SegmentedBody, Telemetry};
 
 /// Sorted by table.
 pub const NOT_COPIED: &[NotCopied] = &[
+    t(
+        "access_read_log",
+        Telemetry,
+        "gbrain access log and gbrain access who-read start empty; every logged member read appends a row, so a copy would differ by design",
+    ),
     t(
         "chat_usage_log",
         Telemetry,
@@ -143,6 +152,11 @@ pub const NOT_COPIED: &[NotCopied] = &[
         "gbrain_cycle_locks",
         MachineLocal,
         "a cycle lock held at the swap is released",
+    ),
+    t(
+        "git_canonical_brain",
+        Cache,
+        "nothing: only the Postgres writer-guard trigger reads this counter (writer-guard-schema.ts:95); the store reads strictness from each copied source's config (getSourceStrictness) and never reads the table",
     ),
     t(
         "ingest_log",
@@ -277,6 +291,11 @@ pub const NOT_COPIED: &[NotCopied] = &[
         "view sizes and digests of segmented pages are recomputed by the next read",
     ),
     t(
+        "page_write_guards",
+        LockAnchor,
+        "none: the rows only anchor the page write lock (insert, then SELECT ... FOR UPDATE) and no read returns them; the store holds that lock on the page key",
+    ),
+    t(
         "persistence_brain",
         MachineLocal,
         "the write path of the primary brain",
@@ -385,6 +404,11 @@ pub const NOT_COPIED: &[NotCopied] = &[
         "session_context_state",
         MachineLocal,
         "each agent session starts a new context window",
+    ),
+    t(
+        "shared_skill_state",
+        MachineLocal,
+        "catalog view tokens and cursors issued before the swap stop working once; the store makes its own secret and derives its serving epoch from the brain id, as after a restore",
     ),
     t(
         "subagent_messages",

@@ -36,6 +36,16 @@ describe('fitSessionStartSections', () => {
     expect(fitSessionStartSections([first], 10)).toEqual({ kept: [], dropped: ['first_session'] });
     expect(fitSessionStartSections([{ name: 'nightly_learning', text: '' }]).kept).toEqual([]);
   });
+
+  test('at_risk prints right after the first-session section, and keeps its one-line short form when its full text does not fit', () => {
+    const atRisk: SessionStartSection = { name: 'at_risk', text: 'Needs you this week (at_risk, 2026-12-01): 1 overdue, 2 at risk.\n- [overdue] "Water bill was due 2026-11-28" (household/money/bill/water-bill)', fallback: 'at_risk: 3 items need you; call at_risk.' };
+    expect(fitSessionStartSections([learned, atRisk, first]).kept.map(s => s.name)).toEqual(['first_session', 'at_risk', 'nightly_learning']);
+    const budget = Buffer.byteLength(first.text) + 2 + Buffer.byteLength(atRisk.fallback!);
+    const tight = fitSessionStartSections([learned, atRisk, first], budget);
+    expect(tight.kept).toEqual([first, { name: 'at_risk', text: atRisk.fallback! }]);
+    expect(tight.dropped).toEqual(['nightly_learning']);
+    expect(fitSessionStartSections([atRisk], 10)).toEqual({ kept: [], dropped: ['at_risk'] });
+  });
 });
 
 describe('composeSessionStartWithSections', () => {
@@ -61,6 +71,19 @@ describe('composeSessionStartWithSections', () => {
     expect(out.emitted).toBe(false);
     expect(out.quiet).toBe(false);
     expect(out.text).not.toContain(first.text);
+  });
+
+  test('at_risk uses its short fallback whole before dropping when core leaves tight room', () => {
+    const atRisk: SessionStartSection = {
+      name: 'at_risk',
+      text: 'Needs you this week:\n' + '- overdue item for acme-example '.repeat(60),
+      fallback: 'at_risk: 3 items need you; call at_risk.',
+    };
+    const core = 'c'.repeat(CLAUDE_HOOK_OUTPUT_CAP_CHARS - 400);
+    const out = composeSessionStartWithSections(core, [atRisk], [COACH], new Set([COACH]));
+    expect(out.text).toContain(atRisk.fallback!);
+    expect(out.text).not.toContain(COACH);
+    expect((out.text + '\n').length).toBeLessThanOrEqual(CLAUDE_HOOK_OUTPUT_CAP_CHARS);
   });
 });
 

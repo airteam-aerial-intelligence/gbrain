@@ -139,8 +139,33 @@ fn fence_row_groups_collect_numbers_and_expiry_and_skip_conversation_rows() {
     assert_eq!(
         groups,
         [
-            json!({ "source_id": "default", "source_markdown_slug": "n/a", "row_nums": [1, 3], "all_expired": false }),
-            json!({ "source_id": "default", "source_markdown_slug": "n/b", "row_nums": [1, 2], "all_expired": true }),
+            json!({ "source_id": "default", "source_markdown_slug": "n/a", "row_nums": [1, 3], "cli_rows": [], "all_expired": false }),
+            json!({ "source_id": "default", "source_markdown_slug": "n/b", "row_nums": [1, 2], "cli_rows": [], "all_expired": true }),
+            json!({ "source_id": "default", "source_markdown_slug": "n/c", "row_nums": [], "cli_rows": [{ "row_num": 1, "fact": "c1", "visibility": "private", "expired": false }], "all_expired": true }),
+        ]
+    );
+}
+
+#[test]
+fn fence_row_groups_split_cli_rows_and_preserve_ordinary_all_expired() {
+    let b = brain("cycle-groups-cli");
+    insert(
+        &b,
+        "default",
+        json!([
+            { "fact": "m1", "source": "manual", "row_num": 1, "source_markdown_slug": "n/mixed" },
+            { "fact": "m2", "source": "cli:extract-conversation-facts", "visibility": "world", "row_num": 2, "source_markdown_slug": "n/mixed" },
+            { "fact": "m3", "source": "cli:remember", "row_num": 3, "source_markdown_slug": "n/mixed" },
+            { "fact": "g1", "source": "manual", "row_num": 1, "source_markdown_slug": "n/gone", "expired_at": iso(T0 - DAY) },
+            { "fact": "g2", "source": "cli:extract-conversation-facts:seg", "row_num": 2, "source_markdown_slug": "n/gone", "expired_at": iso(T0 - DAY) },
+        ]),
+    );
+    let groups = b.list_fence_row_groups().unwrap();
+    assert_eq!(
+        groups,
+        [
+            json!({ "source_id": "default", "source_markdown_slug": "n/gone", "row_nums": [1], "cli_rows": [{ "row_num": 2, "fact": "g2", "visibility": "private", "expired": true }], "all_expired": true }),
+            json!({ "source_id": "default", "source_markdown_slug": "n/mixed", "row_nums": [1, 3], "cli_rows": [{ "row_num": 2, "fact": "m2", "visibility": "world", "expired": false }], "all_expired": false }),
         ]
     );
 }
@@ -342,6 +367,40 @@ fn unconsolidated_buckets_apply_the_page_attribution_visibility_and_readers_rule
         [("people/a".to_string(), 3)]
     );
     assert!(count(&q(Some("other"), false, 1.0)).is_empty());
+}
+
+/// #9886: a claim whose only date sits in a wiki link, a Markdown link destination or right before a quoted title names a
+/// referenced document, not the fact's own date; the SQL count skips it and so does this one.
+#[test]
+fn bulk_days_skip_a_claim_date_inside_a_reference() {
+    let b = brain("cycle-bulk-reference");
+    let day = "2026-05-01T00:00:00.000Z";
+    let references = [
+        "See [[records/2024-03-14]] for the previous session",
+        "Acme Example followed up on [[meetings/2024-03-14|the kickoff]]",
+        "See [previous session](records/2024-03-14)",
+        "Acme Example delivered what 2024-03-14 \u{201c}Planning notes\u{201d} promised",
+        "\u{8fd9}\u{6b21}\u{6d3b}\u{52a8} 2024-03-14\u{300c}\u{793a}\u{4f8b}\u{300d}",
+        "See [minutes](records/(draft)/2024-03-14)",
+        "Acme Example delivered what 2024-03-14 \"Planning notes\" promised",
+    ];
+    let own = [
+        "Acme Example closed a seed round on 2025-03-14",
+        "Acme Example closed a seed round on 2025-03-14, see [[companies/acme-example]]",
+        "On 2025-03-14 Acme Example signed with [Alice Example](people/alice-example)",
+    ];
+    let mut rows = Vec::new();
+    for fact in references.iter().chain(own.iter()) {
+        rows.push(json!({ "fact": fact, "entity_slug": "companies/acme-example", "source": "bulk-import", "valid_from": day }));
+    }
+    insert(&b, "default", Value::Array(rows));
+    let days = b
+        .find_bulk_fact_days(&args(
+            json!({ "sourceIds": null, "rule": { "minFacts": 1.0, "minShare": 0.1, "minEntities": 1.0 } }),
+        ))
+        .unwrap();
+    assert_eq!(days.len(), 1);
+    assert_eq!(days[0]["dated_claims"], own.len());
 }
 
 #[test]

@@ -34,6 +34,7 @@ import type { BrainEngine } from '../engine.ts';
 import { MinionQueue } from './queue.ts';
 import type { MinionHandler } from './types.ts';
 import { buildJobContext } from './job-context.ts';
+import { withEngineScope } from '../engine-scope.ts';
 import { runWithJobSpend } from './spend-authorization.ts';
 import { withChatPhase } from '../ai/chat-usage.ts';
 import { withAIAttribution } from '../ai/invocation-guard.ts';
@@ -180,8 +181,8 @@ export async function runChildJobEntry(
       // isolated child runs its own gateway, so the wrap must live here too.
       const authority = await authorizeJobExecution(engine, job);
       // Provider calls carry the job's id/name and add to `usage`, reported back to the worker in the outcome file.
-      const result = await withUsageScope(usage, () => withSubmissionAuthority(authority, () => withAIAttribution({ job_id: job.id, job_name: job.name },
-        () => withChatPhase(`job:${job.name}`, () => runWithJobSpend(engine, job, context, handler))), abort.signal));
+      const result = await withUsageScope(usage, () => withEngineScope(engine, () => withSubmissionAuthority(authority, () => withAIAttribution({ job_id: job.id, job_name: job.name },
+        () => withChatPhase(`job:${job.name}`, () => runWithJobSpend(engine, job, context, handler))), abort.signal)));
       // completeJob's {value: x} wrap decision must run BEFORE JSON
       // serialization: a JSON round-trip changes typeof for Date /
       // toJSON-bearing results (object → string), which would flip the wrap

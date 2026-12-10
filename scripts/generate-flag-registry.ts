@@ -104,8 +104,10 @@ const DELEGATED_MODULES: Record<string, string[]> = {
  * names other commands' flags (auth rescope, mcp grant, doctor) in warning
  * text that setup, mcp, connect, skillpack and auth print. shadow/replay-spawn.ts builds the replay child's argv
  * (`--no-env-file` is a Bun runtime flag for that child, not a flag `engine` parses).
+ * upgrade-binary-hints.ts prints scripts/install.sh recovery commands (`--no-init`,
+ * `--prefix`, `--version`) for another executable, not flags parsed by upgrade or post-upgrade.
  */
-const EXCLUDED_MODULES = ['thin-client-routing.ts', 'persistence-delegate.ts', 'job-isolation.ts', 'strict-args.ts', 'direct-pool-profile.ts', 'flag-equals.ts', 'shared-exposure.ts', 'replay-spawn.ts'];
+const EXCLUDED_MODULES = ['thin-client-routing.ts', 'persistence-delegate.ts', 'job-isolation.ts', 'strict-args.ts', 'direct-pool-profile.ts', 'flag-equals.ts', 'shared-exposure.ts', 'replay-spawn.ts', 'upgrade-binary-hints.ts'];
 
 function isExcludedModule(p: string): boolean {
   // Basename comparison is path-separator agnostic: on Windows p ends in
@@ -437,6 +439,8 @@ function buildFlagArtifacts(root: string): { registry: Record<string, string[]>;
     'post-upgrade': ['--type', '--aliases'],
     // bundled-skill's skill_not_found hint names setup's refresh command; it parses its own flags strictly.
     'bundled-skill': ['--skill-loading', '--skills-index-only', '--install'],
+    // propose's job hints name other commands' flags (skillify scaffold's --description); propose never reads it.
+    propose: ['--description'],
   };
   const consumes = (text: string, flag: string): boolean =>
     new RegExp(`['"\`]${flag}['"\`]`).test(text);

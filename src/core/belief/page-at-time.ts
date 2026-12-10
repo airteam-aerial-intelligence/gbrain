@@ -58,8 +58,8 @@ export interface PageInterval {
   /** Why no body is returned. */
   body_reason?: BodyReason;
   version_id?: number;
-  /** `trust_tier`: the page's stored tier (live) or the version's snapshot (null when none was taken). */
-  page?: { title: string | null; type: string | null; frontmatter: Record<string, unknown>; tags: string[]; compiled_truth: string | null; timeline: string | null; body_bytes: number | null; trust_tier: string | null };
+  /** `trust_tier` and `write_origin`: the page's stored values (live) or the version's snapshot (null when none was taken). */
+  page?: { title: string | null; type: string | null; frontmatter: Record<string, unknown>; tags: string[]; compiled_truth: string | null; timeline: string | null; body_bytes: number | null; trust_tier: string | null; write_origin?: unknown };
 }
 
 export interface PageAtTime {
@@ -83,7 +83,7 @@ const json = (v: unknown) => typeof v === 'string' ? JSON.parse(v) : v;
 const iso = (v: unknown) => v == null ? null : new Date(v as string).toISOString();
 
 /** The page events of every lifetime that ever stood at `slug` in the source's current incarnation (backfill rows excluded), each with whether a later event of its lifetime was recorded by T. */
-async function readPageEvents(engine: BrainEngine, sourceId: string, slug: string, at: Date): Promise<PageEventRow[]> {
+export async function readPageEvents(engine: BrainEngine, sourceId: string, slug: string, at: Date): Promise<PageEventRow[]> {
   const rows = await engine.executeRaw<PageEventRow>(`WITH inc AS (SELECT incarnation FROM sources WHERE id = $1),
     lt AS (SELECT DISTINCT e.page_lifetime FROM belief_events e, inc WHERE e.source_id = $1 AND e.source_incarnation = inc.incarnation AND e.slug = $2
       AND e.subject_kind = 'page' AND e.page_lifetime IS NOT NULL AND e.origin <> 'backfill')
@@ -109,14 +109,20 @@ interface Draft { lifetime: string; slug: string; revision: string | null; delet
 /** Replays one lifetime's events into intervals: one per content state (a revision, or a view change at one revision), rename or removal. A purge-redacted event (value NULL) carries no revision, so a purged lifetime's content changes collapse: its intervals split only where its slug or deleted state changed, which the event type and row still say. */
 function replay(events: PageEventRow[]): Draft[] {
   const out: Draft[] = [];
-  let state: { slug: string; deleted: boolean; revision: string | null } | null = null;
+  let state: { slug: string; deleted: boolean; revision: string | null; visibility: string } | null = null;
   for (const e of events) {
     const v = e.value ?? {};
     const gone = GONE[e.event_type] ?? (v.hard === true ? 'hard_deleted' : null);
-    const content = gone == null && typeof v.revision_after === 'string';
-    const next: { slug: string; deleted: boolean; revision: string | null } = { slug: e.slug, revision: content ? v.revision_after as string : state?.revision ?? null,
-      deleted: gone != null || e.event_type === 'page.deleted' || (v.deleted === true && e.event_type !== 'page.restored') };
-    if (state && !content && gone == null && next.slug === state.slug && next.deleted === state.deleted) continue;
+    const revAfter = gone == null && typeof v.revision_after === 'string' ? v.revision_after : null;
+    const sameRevBaseline = !!state && e.event_type === 'baseline' && gone == null && revAfter != null && revAfter === state.revision;
+    const content = revAfter != null && !sameRevBaseline;
+    const next: { slug: string; deleted: boolean; revision: string | null; visibility: string } = {
+      slug: e.slug,
+      revision: revAfter ?? state?.revision ?? null,
+      deleted: gone != null || e.event_type === 'page.deleted' || (v.deleted === true && e.event_type !== 'page.restored'),
+      visibility: e.visibility,
+    };
+    if (state && !content && gone == null && next.slug === state.slug && next.deleted === state.deleted && next.visibility === state.visibility) continue;
     state = next;
     out.push({ lifetime: e.lifetime, slug: next.slug, revision: next.revision, deleted: next.deleted, gone, content,
       event: { id: e.id, type: e.event_type, origin: e.origin, recorded_at: e.recorded_at, visible_at: e.observed_at, source_time: e.source_time, visibility: e.visibility } });
@@ -202,7 +208,7 @@ async function withBodies(engine: BrainEngine, lifetimes: Array<{ lifetime: stri
     const liveHead = openHead && openHead.revision === row!.revision ? openHead : null;
     const revisions = [...new Set(content.map(d => d.revision).filter((r): r is string => !!r))];
     const versions = pageId != null && bodies && revisions.length ? await engine.executeRaw<Record<string, unknown>>(`SELECT id, knowledge_revision::text AS revision,
-        ${text}, title, type, frontmatter, tags, body_storage, trust_tier,
+        ${text}, title, type, frontmatter, tags, body_storage, trust_tier, write_origin,
         COALESCE(body_bytes, octet_length(COALESCE(compiled_truth, '')) + octet_length(COALESCE(timeline, ''))) AS body_bytes
       FROM page_versions WHERE page_id = $1 AND knowledge_revision = ANY($2::uuid[]) ORDER BY id`, [pageId, revisions]) : [];
     const pairing = new Map<number, Record<string, unknown>>();
@@ -232,14 +238,14 @@ async function withBodies(engine: BrainEngine, lifetimes: Array<{ lifetime: stri
         title: (version.title as string | null) ?? null, type: (version.type as string | null) ?? null, frontmatter: (json(version.frontmatter) as Record<string, unknown>) ?? {},
         tags: (json(version.tags) as string[] | null) ?? [], compiled_truth: segmented ? null : (version.compiled_truth as string | null) ?? null,
         timeline: segmented ? null : (version.timeline as string | null) ?? null, body_bytes: version.body_bytes == null ? null : Number(version.body_bytes),
-        trust_tier: (version.trust_tier as string | null) ?? null } });
+        trust_tier: (version.trust_tier as string | null) ?? null, write_origin: json(version.write_origin) ?? null } });
     }
   }
   return out;
 }
 
 async function livePage(engine: BrainEngine, pageId: number, withText: boolean) {
-  const [row] = await engine.executeRaw<Record<string, unknown>>(`SELECT p.title, p.type, p.frontmatter, p.body_storage, ${withText ? 'p.compiled_truth, p.timeline' : 'NULL::text AS compiled_truth, NULL::text AS timeline'}, p.trust_tier,
+  const [row] = await engine.executeRaw<Record<string, unknown>>(`SELECT p.title, p.type, p.frontmatter, p.body_storage, ${withText ? 'p.compiled_truth, p.timeline' : 'NULL::text AS compiled_truth, NULL::text AS timeline'}, p.trust_tier, p.write_origin,
       COALESCE(p.body_bytes, octet_length(COALESCE(p.compiled_truth, '')) + octet_length(COALESCE(p.timeline, ''))) AS body_bytes,
       COALESCE((SELECT json_agg(t.tag ORDER BY t.tag) FROM tags t WHERE t.page_id = p.id), '[]'::json) AS tags
     FROM pages p WHERE p.id = $1`, [pageId]);
@@ -247,7 +253,7 @@ async function livePage(engine: BrainEngine, pageId: number, withText: boolean) 
   return { segmented, view: { title: (row!.title as string | null) ?? null, type: (row!.type as string | null) ?? null,
     frontmatter: (json(row!.frontmatter) as Record<string, unknown>) ?? {}, tags: (json(row!.tags) as string[]) ?? [],
     compiled_truth: segmented ? null : (row!.compiled_truth as string | null) ?? null, timeline: segmented ? null : (row!.timeline as string | null) ?? null,
-    body_bytes: row!.body_bytes == null ? null : Number(row!.body_bytes), trust_tier: (row!.trust_tier as string | null) ?? null } };
+    body_bytes: row!.body_bytes == null ? null : Number(row!.body_bytes), trust_tier: (row!.trust_tier as string | null) ?? null, write_origin: json(row!.write_origin) ?? null } };
 }
 
 /** The page's best-effort history summary (the backfill's `backfill` event), named in a `coverage_from` refusal. */

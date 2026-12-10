@@ -31,6 +31,7 @@ export function writeEpoch(dir: string, opts: { build?: EpochBuild | null; addon
   return ensureEpoch(dir, {
     seed_id: SEED.seed_id, rust_addon_sha256: opts.addon === undefined ? ADDON_SHA : opts.addon, comparator_version: 1, adapter_version: 'abi1.catalog1',
     capability_set_hash: 'caps', readiness_policy_hash: 'policy',
+  // pregate-literal: SHADOW_ADAPTER_VERSION=11 unrelated literal, not the adapter version
   }, Date.parse('2026-11-26T12:00:00Z'), opts.build === null ? undefined : (opts.build ?? BUILD));
 }
 
@@ -43,14 +44,14 @@ export function writeStoreFiles(dir: string, bytes = 4096, formatVersion = FORMA
 }
 
 export type Gate = { verdict: string; threshold: unknown; measured: unknown; rows: unknown; losses: unknown };
-export const passGate = (): Gate => ({ verdict: 'PASS', threshold: 0.9, measured: 0.95, rows: 470, losses: 0 });
+export const passGate = (): Gate => ({ verdict: 'PASS', threshold: 'P@5 at least both values', measured: 0.95, rows: [], losses: [] });
 
-/** The published file as an object; `patch` edits it. */
+/** The published file as an object, in the schema gbrain-evals emits (`engine-bench.eval-gates/1`); `patch` edits it. */
 export function gatesObject(patch: (f: Record<string, unknown>) => void = () => undefined): Record<string, unknown> {
   const f: Record<string, unknown> = {
-    schema_version: 1, gbrain_commit: COMMIT, gbrain_tag: TAG, rust_addon_sha256: ADDON_SHA, engine_format_version: FORMAT_VERSION,
+    schema_version: 'engine-bench.eval-gates/1', gbrain_commit: COMMIT, gbrain_tag: TAG, rust_addon_sha256: ADDON_SHA, engine_format_version: String(FORMAT_VERSION),
     evals_commit: EVALS_COMMIT, generated_at: '2026-11-28T09:00:00Z', target: TARGET, status: 'FINAL',
-    gates: { E1: passGate(), E2: passGate(), E3: passGate() }, receipt_links: ['https://example.test/receipt'],
+    gates: { E1: passGate(), E2: passGate(), E3: passGate() }, receipt_links: [{ role: 'answers', path: 'docs/benchmarks/answers.json', sha256: 'a'.repeat(64) }],
   };
   patch(f);
   return f;

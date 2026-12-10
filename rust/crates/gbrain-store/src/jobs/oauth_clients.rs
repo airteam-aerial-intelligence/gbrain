@@ -134,9 +134,9 @@ pub(super) struct ClientRecord {
     pub(super) private_facts: String,
 }
 
-/// The characters of the POSIX class `[[:space:]]`.
+/// The POSIX class `[[:space:]]` as PGLite reads it (non-ASCII spaces such as U+3000 included).
 fn is_posix_space(c: char) -> bool {
-    matches!(c, ' ' | '\t' | '\n' | '\x0B' | '\x0C' | '\r')
+    crate::cli_reads::pg_text::is_pg_space(c)
 }
 
 impl ClientRecord {
@@ -311,7 +311,7 @@ impl ClientRecord {
 
 /// A timestamp as `to_jsonb` prints one in a UTC session: `2026-01-02T03:04:05.5+00:00` (the fraction without trailing
 /// zeros, and none when it is zero).
-fn jsonb_time(micros: i64) -> String {
+pub(super) fn jsonb_time(micros: i64) -> String {
     let text = iso(micros);
     let (whole, frac) = text.trim_end_matches('Z').split_at(19);
     let frac = frac.trim_end_matches('0');
@@ -355,22 +355,78 @@ pub(crate) fn remove_source_rows(tx: &mut dyn KvWrite, source_id: &str) -> Resul
 }
 
 /// Every client, by client id.
+/// `SELECT client_id FROM oauth_clients WHERE source_id=$1 LIMIT 1`: one client (revoked ones
+/// included) that names the source, the byte-first, or `None`.
+pub(crate) fn source_client_in(read: &dyn KvRead, source_id: &str) -> Result<Option<String>> {
+    let mut ids: Vec<String> = all_clients(read)?
+        .into_iter()
+        .filter(|c| c.source_id.as_deref() == Some(source_id))
+        .map(|c| c.client_id)
+        .collect();
+    ids.sort();
+    Ok(ids.into_iter().next())
+}
+
+/// The graduation drain's dangling-client read (`engine-sql/graduation-drain.ts`
+/// `listDanglingOAuthClients`): the clients bound to a source id no source record holds, by
+/// client id in byte order (`COLLATE "C"`), as `{ client_id, client_name, bound_source_id }`.
+pub(crate) fn dangling_clients_in(read: &dyn KvRead) -> Result<Vec<Value>> {
+    let sources: std::collections::HashSet<String> = crate::sources::all_sources(read)?
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    let mut rows: Vec<ClientRecord> = all_clients(read)?
+        .into_iter()
+        .filter(|c| {
+            c.bound_source_id
+                .as_ref()
+                .is_some_and(|id| !sources.contains(id))
+        })
+        .collect();
+    rows.sort_by(|a, b| a.client_id.as_bytes().cmp(b.client_id.as_bytes()));
+    Ok(rows
+        .into_iter()
+        .map(|c| json!({ "client_id": c.client_id, "client_name": c.client_name, "bound_source_id": c.bound_source_id }))
+        .collect())
+}
+
 pub(super) fn all_clients(read: &dyn KvRead) -> Result<Vec<ClientRecord>> {
     let mut rows = Vec::new();
+    each_client(read, &mut |r| {
+        rows.push(r);
+        true
+    })?;
+    Ok(rows)
+}
+
+/// Whether some client matches `pred`; the scan stops at the first match.
+pub(super) fn any_client(read: &dyn KvRead, pred: impl Fn(&ClientRecord) -> bool) -> Result<bool> {
+    let mut hit = false;
+    each_client(read, &mut |r| {
+        hit = pred(&r);
+        !hit
+    })?;
+    Ok(hit)
+}
+
+/// Visit every client in key order until `f` returns `false`.
+fn each_client(read: &dyn KvRead, f: &mut dyn FnMut(ClientRecord) -> bool) -> Result<()> {
     let mut bad = None;
-    scan_prefix(read, &prefix(CLIENT), false, &mut |_, v| {
-        match serde_json::from_slice::<ClientRecord>(v) {
-            Ok(r) => rows.push(r),
+    scan_prefix(
+        read,
+        &prefix(CLIENT),
+        false,
+        &mut |_, v| match serde_json::from_slice::<ClientRecord>(v) {
+            Ok(r) => f(r),
             Err(e) => {
                 bad = Some(StoreError::invalid(format!(
                     "unreadable client record: {e}"
                 )));
-                return false;
+                false
             }
-        }
-        true
-    })?;
-    bad.map_or(Ok(rows), Err)
+        },
+    )?;
+    bad.map_or(Ok(()), Err)
 }
 
 /// The ids of the clients that are not deleted: archived authority a restore refuses.
@@ -383,19 +439,20 @@ pub(crate) fn live_client_ids(read: &dyn KvRead) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The shadow seed (`seed.rs`): stores a client's spend columns copied from another engine (`budget_usd_per_day` in
-/// dollars, as the column holds it). `false` when the client id is already stored.
+/// The shadow seed (`seed.rs`): stores a client's spend columns and member binding copied from another engine
+/// (`budget_usd_per_day` in dollars, as the column holds it). `false` when the client id is already stored.
 pub(crate) fn seed_client(
     tx: &mut dyn KvWrite,
     client: (&str, &str, Option<&str>),
     bound_tools: Option<Vec<String>>,
     budget_usd_per_day: Option<f64>,
-    deleted_at: Option<i64>,
+    (deleted_at, member_id): (Option<i64>, Option<String>),
 ) -> Result<bool> {
     let (client_id, client_name, scope) = client;
     if client_id.contains('\0')
         || client_name.contains('\0')
         || scope.is_some_and(|s| s.contains('\0'))
+        || member_id.as_ref().is_some_and(|m| m.contains('\0'))
     {
         return Err(StoreError::new(
             INVALID_ARGUMENT,
@@ -416,6 +473,7 @@ pub(crate) fn seed_client(
     record.bound_tools = bound_tools;
     record.budget = budget_usd_per_day.map(budget_hundredths).transpose()?;
     record.deleted_at = deleted_at;
+    record.member_id = member_id;
     put_json(tx, &client_key(client_id), &record)?;
     Ok(true)
 }
@@ -848,6 +906,37 @@ pub(crate) fn remove_client(tx: &mut dyn KvWrite, client_id: &str) -> Result<boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_agent_word_split_uses_pglite_space_class() {
+        // `(^|[[:space:]])agent([[:space:]]|$)` in the SQL (src/core/grants/schema.ts).
+        let mismatches = crate::fingerprint_fixture::space_mismatches(is_posix_space);
+        assert_eq!(mismatches, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_scope_split_by_a_pglite_space_holds_the_agent_word() {
+        // The call site, not just the predicate: `read<U+3000>agent` holds the word `agent` (U+3000 is in PGLite's
+        // `[[:space:]]`), so an agent grant missing its bindings is refused; `read\u{3000}agents` is not the word.
+        let client = |scope: &str| -> ClientRecord {
+            serde_json::from_value(serde_json::json!({
+                "client_id": "c", "client_name": "n", "scope": scope, "created_at": 0
+            }))
+            .expect("a minimal client row")
+        };
+        for separator in ['\u{3000}', '\u{2003}', '\u{85}', ' ', '\t'] {
+            assert!(
+                client(&format!("read{separator}agent")).has_agent_word(),
+                "U+{:04X} splits the scope",
+                separator as u32
+            );
+        }
+        assert!(!client("read\u{3000}agents").has_agent_word());
+        assert!(
+            !client("read\u{A0}agent").has_agent_word(),
+            "U+00A0 is not a PGLite space"
+        );
+    }
 
     #[test]
     fn budget_text_prints_two_decimals_with_the_sign() {

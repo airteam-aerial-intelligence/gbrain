@@ -17,8 +17,8 @@ guards are exempt-with-reason, not fixture-tested).
 `bun run verify`) proves every `selftest=yes` scanner CAN fail: it runs each
 one against known-bad (must exit non-zero) and known-good (must pass) fixture
 trees under `test/fixtures/guards/<guard>/{bad,good}/` via the
-`GBRAIN_GUARD_ROOT` env seam (guards run 4 at a time, `GUARD_SELF_TEST_JOBS`
-overrides; results print in manifest order; the whole pass must finish inside
+`GBRAIN_GUARD_ROOT` env seam (each guard-and-fixture pair is its own job, 4
+at a time, `GUARD_SELF_TEST_JOBS` overrides; results print in manifest order; the whole pass must finish inside
 its 30 s budget), and enforces manifest completeness — a new
 `scripts/check-*` script that isn't registered in the manifest fails the
 build. A guard whose pattern rots into a permanently-green no-op fails CI
@@ -27,7 +27,7 @@ instead of masquerading as coverage.
 A guard may carry extra known-bad trees named `bad-<variant>/`; each one must
 fail on its own. Refactor wave 1 adds one inside each split module location for
 every scanner that names a split file, listed in
-[`docs/designs/refactor-wave-1/path-consumers.md`](designs/refactor-wave-1/path-consumers.md).
+[`internal/docs/designs/refactor-wave-1/path-consumers.md`](../internal/docs/designs/refactor-wave-1/path-consumers.md).
 
 ### Layering guard
 

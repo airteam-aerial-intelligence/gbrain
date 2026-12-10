@@ -7,12 +7,15 @@
  *  - `revision_conflict` and `revision_required` are `PageRevisionConflictError`; a missing page is the error
  *    PGLite's member throws (`PageMissingError` for addLink and addTimelineEntry).
  *  - `origin_claimed` is `page_identity_changed` with detail `origin_already_claimed`, PGLite's origin-guard refusal.
+ *  - `read_only_transaction` is Postgres's refusal of a write in a READ ONLY transaction: code `25006`
+ *    (`read_only_sql_transaction`), message `cannot execute <member> in a read-only transaction`.
  *  - Every other code stays on the original error, which already carries it (`invalid_slug`, `empty_overwrite`, ...).
  */
 import { opError } from '../ops/contract.ts';
 import { originAlreadyClaimed } from '../persistence/origin-guard.ts';
 import { PageMissingError } from '../engine-errors.ts';
 import { PageRevisionConflictError } from '../page-state/types.ts';
+import { READ_ONLY_SQLSTATE } from '../postgres-engine/read-write-transactions.ts';
 
 export interface StoreErrorContext {
   member: string;
@@ -27,6 +30,15 @@ export interface StoreErrorContext {
 export function storeErrorCode(error: unknown): string | undefined {
   const code = typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
   return typeof code === 'string' ? code : undefined;
+}
+
+/**
+ * True for the store's refusal of a call on a transaction a panic or a failed undo left rollback-only (`invalid_state`,
+ * message `the transaction is aborted: ...`; rust/docs/store/transactions.md). A member that maps its own
+ * `invalid_state` refusal passes this one through unchanged.
+ */
+export function isAbortedTransaction(error: unknown): boolean {
+  return storeErrorCode(error) === 'invalid_state' && error instanceof Error && error.message.startsWith('the transaction is aborted:');
 }
 
 /** True for the rejections that are about a page's revision, which the page members re-read before they map. */
@@ -57,6 +69,8 @@ export function mapStoreError(error: unknown, ctx: StoreErrorContext): unknown {
       return pageNotFound(error, ctx);
     case 'origin_claimed':
       return originClaimed(error);
+    case 'read_only_transaction':
+      return Object.assign(new Error(`cannot execute ${ctx.member} in a read-only transaction`), { code: READ_ONLY_SQLSTATE });
     default:
       return error;
   }

@@ -1,13 +1,18 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
+  defaultExtractArchive,
   defaultFetchAttestation,
+  expectedArchiveName,
   expectedAssetName,
+  isHomebrewManaged,
   parseAttestationBundle,
   resolvePlatformAsset,
   runBinarySelfUpdate,
+  swapLockPathForTarget,
   verifyIntegrity,
   type ParsedAttestation,
   type ReleaseAsset,
@@ -30,8 +35,11 @@ const OTHER_DIGEST = 'b'.repeat(64);
  * SLSA-provenance attestation. Used to isolate the non-integrity behaviors that
  * predate this gate.
  */
+const LEGACY_UNPINNED_KEYRING = { enforcedFromVersion: null, keys: [] } as const;
+
 function passingIntegrity(assetName: string, digest = FAKE_DIGEST) {
   return {
+    keyring: LEGACY_UNPINNED_KEYRING,
     computeDigest: () => digest,
     fetchAttestation: async (): Promise<ParsedAttestation[]> => [
       { subjects: [{ name: assetName, sha256: digest }], builderId: VALID_BUILDER },
@@ -138,6 +146,7 @@ describe('runBinarySelfUpdate', () => {
       const res = await runBinarySelfUpdate(target, {
         platform: 'darwin',
         arch: 'arm64',
+        keyring: LEGACY_UNPINNED_KEYRING,
         fetchRelease: async () => ({ tag: 'v9.9.9', assets: ASSETS }),
         download: async () => {
           throw new Error('disk full');
@@ -198,6 +207,7 @@ describe('runBinarySelfUpdate', () => {
       const res = await runBinarySelfUpdate(target, {
         platform: 'darwin',
         arch: 'arm64',
+        keyring: LEGACY_UNPINNED_KEYRING,
         fetchRelease: async () => ({ tag: 'v9.9.9', assets: ASSETS }),
         download: async (_url, dest) => writeFileSync(dest, 'TAMPERED'),
         computeDigest: () => FAKE_DIGEST,
@@ -224,6 +234,7 @@ describe('runBinarySelfUpdate', () => {
       const res = await runBinarySelfUpdate(target, {
         platform: 'darwin',
         arch: 'arm64',
+        keyring: LEGACY_UNPINNED_KEYRING,
         fetchRelease: async () => ({ tag: 'v9.9.9', assets: ASSETS }),
         download: async (_url, dest) => writeFileSync(dest, 'NEW'),
         computeDigest: () => FAKE_DIGEST,
@@ -248,6 +259,7 @@ describe('runBinarySelfUpdate', () => {
       const res = await runBinarySelfUpdate(target, {
         platform: 'darwin',
         arch: 'arm64',
+        keyring: LEGACY_UNPINNED_KEYRING,
         fetchRelease: async () => ({ tag: 'v9.9.9', assets: ASSETS }),
         download: async (_url, dest) => writeFileSync(dest, 'NEW'),
         computeDigest: () => FAKE_DIGEST,
@@ -271,6 +283,7 @@ describe('runBinarySelfUpdate', () => {
       const res = await runBinarySelfUpdate(target, {
         platform: 'darwin',
         arch: 'arm64',
+        keyring: LEGACY_UNPINNED_KEYRING,
         fetchRelease: async () => ({ tag: 'v9.9.9', assets: ASSETS }),
         download: async (_url, dest) => writeFileSync(dest, 'NEW'),
         computeDigest: () => FAKE_DIGEST,
@@ -296,6 +309,7 @@ describe('runBinarySelfUpdate', () => {
       const res = await runBinarySelfUpdate(target, {
         platform: 'darwin',
         arch: 'arm64',
+        keyring: LEGACY_UNPINNED_KEYRING,
         fetchRelease: async () => ({ tag: 'v9.9.9', assets: ASSETS }),
         download: async (_url, dest) => writeFileSync(dest, 'NEW'),
         computeDigest: () => FAKE_DIGEST,
@@ -307,6 +321,192 @@ describe('runBinarySelfUpdate', () => {
       });
       expect(res.reason).toBe('integrity_failed');
       expect(readFileSync(target, 'utf8')).toBe('OLD');
+    });
+  });
+});
+
+describe('runBinarySelfUpdate: compressed archive', () => {
+  const WITH_ARCHIVES: ReleaseAsset[] = [
+    ...ASSETS,
+    { name: 'gbrain-darwin-arm64.tar.xz', url: 'https://example.com/darwin-arm64.tar.xz' },
+    { name: 'gbrain-linux-x64.tar.xz', url: 'https://example.com/linux-x64.tar.xz' },
+  ];
+  const ARCHIVE_DIGEST = 'c'.repeat(64);
+  /** The archive and the raw binary are attested separately; digests are keyed by what was downloaded. */
+  function archiveAware(downloaded: Map<string, string>) {
+    return {
+      keyring: LEGACY_UNPINNED_KEYRING,
+      computeDigest: (p: string) => (p.endsWith('.tar.xz') ? ARCHIVE_DIGEST : FAKE_DIGEST),
+      fetchAttestation: async (digest: string): Promise<ParsedAttestation[]> => [
+        { subjects: [{ name: digest === ARCHIVE_DIGEST ? 'gbrain-linux-x64.tar.xz' : 'gbrain-linux-x64', sha256: digest }], builderId: VALID_BUILDER },
+      ],
+      download: async (url: string, dest: string) => {
+        downloaded.set(url, dest);
+        writeFileSync(dest, url.endsWith('.tar.xz') ? 'ARCHIVE' : 'RAW BINARY');
+      },
+      smoke: () => true,
+      checkVersion: () => true,
+    };
+  }
+
+  test('archive names follow the raw asset names', () => {
+    expect(expectedArchiveName('linux', 'x64')).toBe('gbrain-linux-x64.tar.xz');
+    expect(expectedArchiveName('darwin', 'arm64')).toBe('gbrain-darwin-arm64.tar.xz');
+    expect(expectedArchiveName('linux', 'arm64')).toBeNull();
+  });
+
+  test('prefers the archive, verifies it, unpacks it and never downloads the raw binary', async () => {
+    await withTmp(async (dir) => {
+      const target = join(dir, 'gbrain');
+      writeFileSync(target, 'OLD');
+      const downloaded = new Map<string, string>();
+      const res = await runBinarySelfUpdate(target, {
+        platform: 'linux',
+        arch: 'x64',
+        fetchRelease: async () => ({ tag: 'v9.9.9', assets: WITH_ARCHIVES }),
+        archiveSupported: () => true,
+        extractArchive: (_archive, dest) => writeFileSync(dest, 'UNPACKED BINARY'),
+        ...archiveAware(downloaded),
+      });
+      expect(res.ok).toBe(true);
+      expect([...downloaded.keys()]).toEqual(['https://example.com/linux-x64.tar.xz']);
+      expect(readFileSync(target, 'utf8')).toBe('UNPACKED BINARY');
+      expect(readdirSync(dir).sort()).toEqual([basename(swapLockPathForTarget(target)), 'gbrain'].sort());
+    });
+  });
+
+  test('an archive that fails its attestation is final: no unpack, no raw fallback, target untouched', async () => {
+    await withTmp(async (dir) => {
+      const target = join(dir, 'gbrain');
+      writeFileSync(target, 'OLD');
+      const downloaded = new Map<string, string>();
+      let unpacked = false;
+      const res = await runBinarySelfUpdate(target, {
+        platform: 'linux',
+        arch: 'x64',
+        fetchRelease: async () => ({ tag: 'v9.9.9', assets: WITH_ARCHIVES }),
+        archiveSupported: () => true,
+        extractArchive: () => { unpacked = true; },
+        ...archiveAware(downloaded),
+        fetchAttestation: async () => [{ subjects: [{ name: 'gbrain-linux-x64.tar.xz', sha256: OTHER_DIGEST }], builderId: VALID_BUILDER }],
+      });
+      expect(res.reason).toBe('integrity_failed');
+      expect(res.asset).toBe('gbrain-linux-x64.tar.xz');
+      expect(unpacked).toBe(false);
+      expect([...downloaded.keys()]).toEqual(['https://example.com/linux-x64.tar.xz']);
+      expect(readFileSync(target, 'utf8')).toBe('OLD');
+      expect(readdirSync(dir)).toEqual(['gbrain']);
+    });
+  });
+
+  test('a failed unpack falls back to the attested raw binary', async () => {
+    await withTmp(async (dir) => {
+      const target = join(dir, 'gbrain');
+      writeFileSync(target, 'OLD');
+      const downloaded = new Map<string, string>();
+      const res = await runBinarySelfUpdate(target, {
+        platform: 'linux',
+        arch: 'x64',
+        fetchRelease: async () => ({ tag: 'v9.9.9', assets: WITH_ARCHIVES }),
+        archiveSupported: () => true,
+        extractArchive: () => { throw new Error('xz: not found'); },
+        ...archiveAware(downloaded),
+      });
+      expect(res.ok).toBe(true);
+      expect([...downloaded.keys()]).toEqual(['https://example.com/linux-x64.tar.xz', 'https://example.com/linux-x64']);
+      expect(readFileSync(target, 'utf8')).toBe('RAW BINARY');
+      expect(readdirSync(dir).sort()).toEqual([basename(swapLockPathForTarget(target)), 'gbrain'].sort());
+    });
+  });
+
+  // Value: protects=a failed archive download falls back to the attested raw binary; fails_when=the archive catch returns
+  // download_failed instead of falling back; why_new=existing fallback test covers a failed unpack only; seam=none;
+  // no_claim=real network (download mocked; unit only)
+  test('a failed archive download falls back to the attested raw binary', async () => {
+    await withTmp(async (dir) => {
+      const target = join(dir, 'gbrain');
+      writeFileSync(target, 'OLD');
+      const downloaded = new Map<string, string>();
+      const aware = archiveAware(downloaded);
+      const res = await runBinarySelfUpdate(target, {
+        platform: 'linux',
+        arch: 'x64',
+        fetchRelease: async () => ({ tag: 'v9.9.9', assets: WITH_ARCHIVES }),
+        archiveSupported: () => true,
+        extractArchive: () => { throw new Error('must not unpack'); },
+        ...aware,
+        download: async (url: string, dest: string) => {
+          if (url.endsWith('.tar.xz')) throw new Error('HTTP 503');
+          await aware.download(url, dest);
+        },
+      });
+      expect(res.ok).toBe(true);
+      expect([...downloaded.keys()]).toEqual(['https://example.com/linux-x64']);
+      expect(readFileSync(target, 'utf8')).toBe('RAW BINARY');
+      expect(readdirSync(dir).sort()).toEqual([basename(swapLockPathForTarget(target)), 'gbrain'].sort());
+    });
+  });
+
+  test('without archive support, or without an archive in the release, only the raw binary is fetched', async () => {
+    for (const [assets, supported] of [[WITH_ARCHIVES, false], [ASSETS, true]] as const) {
+      await withTmp(async (dir) => {
+        const target = join(dir, 'gbrain');
+        writeFileSync(target, 'OLD');
+        const downloaded = new Map<string, string>();
+        const res = await runBinarySelfUpdate(target, {
+          platform: 'linux',
+          arch: 'x64',
+          fetchRelease: async () => ({ tag: 'v9.9.9', assets: [...assets] }),
+          archiveSupported: () => supported,
+          ...archiveAware(downloaded),
+        });
+        expect(res.ok).toBe(true);
+        expect([...downloaded.keys()]).toEqual(['https://example.com/linux-x64']);
+      });
+    }
+  });
+
+  test('defaultExtractArchive unpacks only the gbrain entry of a real tar.xz', async () => {
+    if (!Bun.which('tar') || !Bun.which('xz')) return;
+    await withTmp(async (dir) => {
+      const stage = join(dir, 'stage');
+      mkdirSync(stage);
+      writeFileSync(join(stage, 'gbrain'), 'REAL BYTES');
+      writeFileSync(join(stage, 'extra'), 'IGNORED');
+      chmodSync(join(stage, 'gbrain'), 0o755);
+      const archive = join(dir, 'a.tar.xz');
+      execFileSync('tar', ['-cJf', archive, '-C', stage, 'gbrain', 'extra']);
+      const dest = join(dir, 'out');
+      defaultExtractArchive(archive, dest);
+      expect(readFileSync(dest, 'utf8')).toBe('REAL BYTES');
+      expect(readdirSync(dir).sort()).toEqual(['a.tar.xz', 'out', 'stage']);
+      expect(() => defaultExtractArchive(join(dir, 'missing.tar.xz'), join(dir, 'out2'))).toThrow();
+      expect(readdirSync(dir).sort()).toEqual(['a.tar.xz', 'out', 'stage']);
+    });
+  });
+});
+
+describe('runBinarySelfUpdate: Homebrew installs', () => {
+  test('a binary inside a Cellar keg is refused before any network call, with the brew command', async () => {
+    await withTmp(async (dir) => {
+      const keg = join(dir, 'Cellar', 'gbrain', '9.9.9', 'bin');
+      mkdirSync(keg, { recursive: true });
+      writeFileSync(join(keg, 'gbrain'), 'OLD');
+      mkdirSync(join(dir, 'bin'));
+      const link = join(dir, 'bin', 'gbrain');
+      symlinkSync(join(keg, 'gbrain'), link);
+      expect(isHomebrewManaged(link)).toBe(true);
+      expect(isHomebrewManaged(join(dir, 'nope'))).toBe(false);
+      let fetched = false;
+      const res = await runBinarySelfUpdate(link, {
+        platform: 'darwin',
+        arch: 'arm64',
+        fetchRelease: async () => { fetched = true; return null; },
+      });
+      expect(res.reason).toBe('managed_by_homebrew');
+      expect(res.error).toContain('brew upgrade gbrain && gbrain post-upgrade');
+      expect(fetched).toBe(false);
+      expect(readFileSync(join(keg, 'gbrain'), 'utf8')).toBe('OLD');
     });
   });
 });

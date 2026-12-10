@@ -59,7 +59,7 @@ import {
 } from '../core/sources-ops.ts';
 import { isValidRepoName } from '../core/github-source.ts';
 import { ALL_GOOGLE_SERVICES, DEFAULT_CALENDAR_ID } from '../core/google/types.ts';
-import { defaultGoogleAddTuning, parseGoogleAddFlag, preflightGoogleAccess } from './sources-google-flags.ts';
+import { defaultGoogleAddTuning, parseGoogleAddFlag, parseGoogleIngestTiersFlag, preflightGoogleAccess } from './sources-google-flags.ts';
 import { noGrantFloorNext, reportAddOutcome } from './sources-add-next.ts';
 import {
   resolveSourceWithTier,
@@ -162,6 +162,7 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
         '                    [--access vault|command|env] [--token-command "<cmd>"] [--token-env <VAR>]   (non-vault Google access: gog/gcloud/gateway)\n' +
         '                    [--access gbrainio] [--gbrainio-command <path>]   (Gmail read through a gbrain.io terminal)\n' +
         '                    [--private-senders-file <path>]   (threads with these addresses or @domains become owner-only pages)\n' +
+        '                    [--ingest-tiers | --no-ingest-tiers]   (sort Gmail threads into tiers before import; default on for gbrainio only)\n' +
         '       apple-contacts kind: --helper-host <host> --token-file <0600 json> [--helper-port <port>] [--proxy socks5h://host:port] [--contacts-dir <dir>] [--record git|database] [--dir <path>]',
     );
     process.exit(2);
@@ -237,6 +238,7 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
         .filter(Boolean);
       continue;
     }
+    if (parseGoogleIngestTiersFlag(a, gTuning)) continue;
     if (parseGoogleAddFlag(a, args[i + 1], gTuning)) { i++; continue; }
     if (a === '--scope') {
       const scope = args[++i];
@@ -288,6 +290,10 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
   }
   if (gKind && (remoteUrl || localPath || ghKind)) {
     console.error('Error: --kind google is mutually exclusive with --url, --path, and --kind github.');
+    process.exit(2);
+  }
+  if (!gKind && gTuning.ingestTiers !== undefined) {
+    console.error(`Error: --${gTuning.ingestTiers ? '' : 'no-'}ingest-tiers requires --kind google.`);
     process.exit(2);
   }
   if (gKind && !gAccount) {
@@ -424,6 +430,17 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
     `  federated: ${fed}${fed ? ' — appears in cross-source default search' : ' — only searched when explicitly named via --source'}`,
   );
   const notices = await reportAddOutcome({ id, chosen: ghKind || gKind ? true : federated, federated: fed, path: finalRemoteUrl || ghKind || gKind ? null : created.local_path, json, say });
+  let duplicateImport: import('../core/duplicate-import-check.ts').PriorDirectoryImport[] = [];
+  if (force && created.local_path && !finalRemoteUrl && !ghKind && !gKind) {
+    try {
+      const dupMod = await import('../core/duplicate-import-check.ts');
+      duplicateImport = await dupMod.findPriorDirectoryImport(engine, created.local_path, id);
+      if (duplicateImport.length > 0) say(dupMod.formatDuplicateImportWarning(id, duplicateImport));
+    } catch (err) {
+      (await import('../core/engine-capability-refusal.ts')).rethrowCapabilityRefusal(err);
+      console.error(`[gbrain] Warning: could not check for prior duplicate imports: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   const next = !fed && federated === null ? await noGrantFloorNext(engine, id).catch(() => null) : null;
   if (next) say(`  next: ${next.command} — ${next.why}`);
   if (ghKind || gKind) {
@@ -459,7 +476,7 @@ async function runAdd(engine: BrainEngine, args: string[]): Promise<void> {
       console.error(`         Run \`gbrain sources harden ${id}\` to retry.`);
     }
   }
-  if (json) console.log(JSON.stringify({ id, name: created.name, local_path: created.local_path, remote_url: finalRemoteUrl ?? null, federated: fed, ...(next ? { next } : {}), ...(notices ? { notices } : {}) }));
+  if (json) console.log(JSON.stringify({ id, name: created.name, local_path: created.local_path, remote_url: finalRemoteUrl ?? null, federated: fed, ...(next ? { next } : {}), ...(notices ? { notices } : {}), ...(duplicateImport.length ? { duplicate_import: duplicateImport } : {}) }));
 }
 
 /**
@@ -487,7 +504,10 @@ async function maybeAnnounceBrainPack(engine: BrainEngine, created: OpsSourceRow
     const { loadNagState, saveNagState, findNag, decideNagAction, recordNagDisplay, upsertNag } = await import(
       '../core/skillpack/nag-state.ts'
     );
-    const { buildBrainPackAdvisory } = await import('../core/skillpack/brain-pack-advisory.ts');
+    const [{ buildBrainPackAdvisory }, { isHumanStderr }] = await Promise.all([
+      import('../core/skillpack/brain-pack-advisory.ts'),
+      import('../core/interaction.ts'),
+    ]);
 
     // Installed = pack present in skillpack-state at this exact version (#12: state-based).
     const stateEntry = findEntry(loadState(), manifest.name);
@@ -515,6 +535,7 @@ async function maybeAnnounceBrainPack(engine: BrainEngine, created: OpsSourceRow
         scaffoldSource: localPath,
         installed: true,
         activeSchemaPack,
+        human: isHumanStderr(),
       });
       if (text) process.stderr.write(text);
       return;
@@ -530,6 +551,7 @@ async function maybeAnnounceBrainPack(engine: BrainEngine, created: OpsSourceRow
       installed: false,
       activeSchemaPack,
       level: decision.level,
+      human: isHumanStderr(),
     });
     if (!text) return;
     process.stderr.write(text);
@@ -1917,6 +1939,7 @@ export async function runSources(engine: BrainEngine, args: string[]): Promise<v
     case 'set-strategy': return (await import('./sources-strategy.ts')).runSetStrategy(engine, rest);
     case 'set-pull-strategy': return (await import('./sources-pull-strategy.ts')).runSetPullStrategy(engine, rest);
     case 'set-sync':   return (await import('./sources-sync-enabled.ts')).runSetSync(engine, rest);
+    case 'set-extract-atoms': return (await import('./sources-extract-atoms.ts')).runSetExtractAtoms(engine, rest);
     case 'rebind':     return (await import('./sources-rebind.ts')).runRebind(engine, rest);
     case 'refresh':    return (await import('./sources-refresh.ts')).runSourcesRefresh(engine, rest);
     case 'git-reconcile': return (await import('./sources-git-reconcile.ts')).runSourcesReconcile(engine, rest);
@@ -2030,6 +2053,8 @@ Subcommands:
   set-strategy <id> <markdown|code|auto>  Persist the sync strategy every sync of the source uses (PR #5955).
   set-pull-strategy <id> <rebase|merge>   How pulls reconcile local commits with origin (#5429); default rebase.
   set-sync <id> <on|off> [--dry-run] [--expect <on|off>]   Include or exclude the source from automatic sync (config.syncEnabled).
+  set-extract-atoms <id> <on|off> [--dry-run] [--expect <on|off>]
+                                    Include or keep the source out of provider-based atom extraction (config.extract_atoms); pages stay searchable.
   rebind <id> [--yes]                                     Record a changed push destination for an iMessage source's folder (preview first).
   host-repo <id> --dir <path> [--push-remote <url>] [--dry-run | --expect <plan_hash>]
                                     Managed brains: host an empty source in a new bare repository with a gbrain-owned worktree; it becomes git-canonical.

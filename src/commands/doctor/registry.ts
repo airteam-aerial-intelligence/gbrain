@@ -21,6 +21,8 @@
 
 import { resolverHealthEntry, retrievalReflexEntry, skillConformanceEntry } from './checks/skill-group.ts';
 import { skillHealthEntry } from './checks/skill-health.ts';
+import { skillSaveHooksEntry } from './checks/skill-save-hooks.ts';
+import { skillFollowHealthEntry } from './checks/skill-follow-health.ts';
 import {
   bootstrapChecksEntry,
   memorableRelayEntry,
@@ -50,6 +52,7 @@ import { ownerOnlyMarksTriggersEntry } from './checks/owner-only-marks-triggers.
 import { postgresTlsEntry } from './checks/postgres-tls.ts';
 import { databaseEncodingEntry } from './checks/database-encoding.ts';
 import { schemaFunctionBodiesEntry } from './checks/schema-function-bodies.ts';
+import { schemaPackActiveEntry } from './checks/schema-pack-active.ts';
 import {
   pgvectorEntry,
   rlsEntry,
@@ -107,7 +110,15 @@ import { legacyJobAuthorityEntry } from './checks/legacy-job-authority.ts';
 import { legacyTokenGrantsEntry } from './checks/legacy-token-grants.ts';
 import { unscopedMultiUserTokenEntry } from './checks/unscoped-multi-user-token.ts';
 import { grantNewOpsEntry } from './checks/grant-new-ops.ts';
-import { linksExtractionLagEntry, syncFreshnessEntry, searchModeEntry } from './checks/sync-search.ts';
+import {
+  linksExtractionLagEntry,
+  syncFreshnessEntry,
+  searchModeEntry,
+  wedgedQueueEntry,
+  orphanedPrivateQueueEntry,
+  googleOauthEntry,
+  graphSignalsCoverageEntry,
+} from './checks/sync-search.ts';
 import { persistenceConsumersEntry, serveBuildDriftEntry } from './checks/persistence-consumers.ts';
 import { ownerHostStaleEntry } from './checks/owner-host-stale.ts';
 import { embeddingPlaneDisagreementEntry } from './checks/embedding-plane.ts';
@@ -129,12 +140,15 @@ import { learningNoteEntry } from './checks/learning-note.ts';
 import { firstSessionSuggestionEntry } from './checks/first-session-suggestion.ts';
 import { memoryProposalsEntry } from './checks/memory-proposals.ts';
 import { policyValidEntry } from './checks/policy-valid.ts';
+import { policyServedEntry } from './checks/policy-served.ts';
+import { policyHookEntry } from './checks/policy-hook.ts';
 import { rulesRegressionEntry } from './checks/rules-regression.ts';
 import { supersessionCalibrationEntry } from './checks/supersession-calibration.ts';
 import { factAdmissionFloorsEntry } from './checks/fact-admission-floors.ts';
 import { unlinkedFactsEntry } from './checks/unlinked-facts.ts';
 import { edgeValidityEntry } from './checks/edge-validity.ts';
 import { coreMemoryEntry } from './checks/core-memory.ts';
+import { compiledContextWithdrawalEntry } from './checks/compiled-context-withdrawal.ts';
 import { dedupeAutoLinksEntry, entityDuplicatesEntry, personTitleDuplicatesEntry } from './checks/entity-duplicates.ts';
 import { plannerStatsEntry } from './checks/planner-stats.ts';
 import { revisionBackfillEntry } from './checks/revision-backfill.ts';
@@ -196,6 +210,7 @@ import { managedSyncConvergenceEntry } from './checks/managed-sync-convergence.t
 import { managedSyncBlockedEntry } from './checks/managed-sync-blocked.ts';
 import { syncAdmissionEntry } from './checks/sync-admission.ts';
 import { atomHeldFailedEntry } from './checks/atom-holds.ts';
+import { modelBatchesStuckEntry } from './checks/model-batches.ts';
 import { extractionInputTruncatedEntry } from './checks/extraction-input.ts';
 import { derivationUnpricedModelEntry } from './checks/derivation-pricing.ts'; // PR 4 (Wave B incremental derivation, transcripts)
 import {
@@ -213,6 +228,7 @@ import {
 import { StatementDeadlineError, deadlineBoundEngine, withStatementDeadline, type StatementDeadline } from '../../core/statement-deadline.ts';
 import type { Check } from '../doctor.ts';
 import { infoCheck } from './check-fix.ts';
+import { entryRunsAtPriority } from './priority.ts';
 import { withGitListingCache } from '../../core/git-visible-files.ts';
 import type { BrainEngine } from '../../core/engine.ts';
 import { applyLastKnown, lastKnownMode, queueRefresh, readLastKnown, unmeasuredCheck, writeLastKnown, type EntryOutcome, type LastKnownMode } from './last-known.ts';
@@ -222,6 +238,8 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   retrievalReflexEntry,
   skillConformanceEntry,
   skillHealthEntry,
+  skillSaveHooksEntry,
+  skillFollowHealthEntry,
   skillpackUpdateEntry,
   bootstrapChecksEntry,
   memorableRelayEntry,
@@ -290,6 +308,7 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   databaseEncodingEntry,
   schemaVersionEntry,
   schemaFunctionBodiesEntry,
+  schemaPackActiveEntry,
   rlsEventTriggerEntry,
   embeddingsEntry,
   embeddingProviderEntry,
@@ -347,6 +366,8 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   firstSessionSuggestionEntry,
   memoryProposalsEntry,
   policyValidEntry,
+  policyServedEntry,
+  policyHookEntry,
   rulesRegressionEntry,
   unlinkedFactsEntry,
   edgeValidityEntry,
@@ -369,12 +390,15 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   // Held writes no live page matches: held for a soft-deleted page, or for no page (doctor/checks/write-gate-holds-stranded.ts).
   writeGateHoldsStrandedEntry,
   coreMemoryEntry,
+  compiledContextWithdrawalEntry,
   persistenceConsumersEntry,
   // GBRA-133: this role's session connections across every process, against the pooler's limit (read-only).
   sessionLaneBudgetEntry,
   runtimeBuildSkewEntry,
   cliSocketRefusalsEntry,
   atomHeldFailedEntry,
+  // #9820: the opt-in Anthropic batch route's unconfirmed, quarantined, expired or unapplied batches (read-only).
+  modelBatchesStuckEntry,
   extractionInputTruncatedEntry,
   derivationUnpricedModelEntry,
   ghostPagesEntry,
@@ -417,6 +441,10 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   ownerIdentityEntry,
   fenceIntegrityEntry,
   searchModeEntry,
+  wedgedQueueEntry,
+  orphanedPrivateQueueEntry,
+  googleOauthEntry,
+  graphSignalsCoverageEntry,
 ];
 
 /**
@@ -478,13 +506,17 @@ function selected(entry: DoctorEntry, only: ReadonlySet<string> | null | undefin
 }
 
 /** `--only`: keep the requested checks; a requested check that produced nothing says why. */
-function onlyResult(checks: Check[], only: ReadonlySet<string>, stopped: boolean): Check[] {
+function onlyResult(checks: Check[], only: ReadonlySet<string>, unrun: ReadonlySet<string>, stopped: boolean): Check[] {
   const missing = [...only].filter((n) => !checks.some((c) => c.name === n));
   const kept = checks.filter((c) => only.has(c.name) || (stopped && missing.length > 0 && c.name === 'connection'));
   for (const name of missing) {
-    kept.push(stopped
-      ? { name, status: 'warn', message: 'Not run: the database checks stopped early (see the connection check).', details: { health: 'unknown' }, fix_unavailable_reason: 'check_errored' }
-      : infoCheck(name, 'No finding: this check does not apply to this brain right now.', 'not_applicable'));
+    if (stopped) {
+      kept.push({ name, status: 'warn', message: 'Not run: the database checks stopped early (see the connection check).', details: { health: 'unknown' }, fix_unavailable_reason: 'check_errored' });
+    } else if (unrun.has(name)) {
+      kept.push({ name, status: 'warn', message: 'Not run: no entry checked this name with the selected options.', details: { health: 'unknown', exact: false }, fix_unavailable_reason: 'check_errored' });
+    } else {
+      kept.push(infoCheck(name, 'No finding: this check does not apply to this brain right now.', 'not_applicable'));
+    }
   }
   return kept;
 }
@@ -528,9 +560,10 @@ export function runDoctorRegistry(ctx: DoctorContext, entries: readonly DoctorEn
     const startedAt = Date.now();
     const preLaneReserveMs = dbLaneAt >= 0 && ctx.deadline?.deadlineAt != null ? Math.floor((ctx.deadline.deadlineAt - startedAt) / 2) : 0;
     const checks: Check[] = [];
+    const unrun = new Set(ctx.only);
     let entryBudgetMs: number | null = null;
     for (const entry of entries) {
-      if (!selected(entry, ctx.only)) continue;
+      if (!selected(entry, ctx.only) || (!CONNECTION_LANE.has(entry) && !entryRunsAtPriority(entry, ctx.priority ?? 'all'))) continue;
       if (!CONNECTION_LANE.has(entry) && !entryRunsAt(entry.tier, tier)) {
         if (lastKnown && entryRunsAt(entry.tier, 'standard')) outcomes.push({ entry, state: 'not_run', checks: [], elapsed_ms: 0 });
         continue;
@@ -570,12 +603,17 @@ export function runDoctorRegistry(ctx: DoctorContext, entries: readonly DoctorEn
         if (ctx.connectError instanceof DoctorBudgetError) {
           const at = entries.indexOf(entry);
           for (const later of entries.slice(at + 1)) {
-            if (CONNECTION_LANE.has(later) || !entryRunsAt(later.tier, tier) || !selected(later, ctx.only)) continue;
+            if (CONNECTION_LANE.has(later) || !entryRunsAt(later.tier, tier) || !selected(later, ctx.only) || !entryRunsAtPriority(later, ctx.priority ?? 'all')) continue;
             checks.push(...later.emits.filter((n) => !ctx.only || ctx.only.has(n)).map((n) => budgetUnknownCheck(n, ctx.connectError instanceof DoctorBudgetError ? ctx.connectError.elapsedMs : 0, ctx.deadline?.budgetMs ?? 0, 'overall')));
           }
         }
         // An engine-free --only run stops at the database gate by design: only a failed or skipped connect stopped the database checks early.
-        return ctx.only ? onlyResult(checks, ctx.only, ctx.connectError !== undefined || ctx.connectionFailed === true || ctx.fastMode) : checks;
+        return ctx.only ? onlyResult(checks, ctx.only, unrun, ctx.connectError !== undefined || ctx.connectionFailed === true || ctx.fastMode) : checks;
+      }
+      if (unrun.size && !(entry.scopeAllOnly && ctx.scope !== 'all')) {
+        for (const name of emitted) {
+          if (ctx.engine || !entry.engineChecks?.includes(name)) unrun.delete(name);
+        }
       }
       const pastDeadline = ctx.deadline?.deadlineAt != null && Date.now() >= ctx.deadline.deadlineAt;
       const produced = result.map((c) => {
@@ -592,7 +630,7 @@ export function runDoctorRegistry(ctx: DoctorContext, entries: readonly DoctorEn
     }
     ctx.progress.finish();
     if (lastKnown && rawEngine && !ctx.connectionFailed) return withLastKnown(rawEngine, checks, outcomes, lastKnown);
-    return ctx.only ? onlyResult(checks, ctx.only, false) : checks;
+    return ctx.only ? onlyResult(checks, ctx.only, unrun, false) : checks;
   });
 }
 

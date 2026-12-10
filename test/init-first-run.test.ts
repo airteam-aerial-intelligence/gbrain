@@ -6,7 +6,7 @@
  * filesystem.
  */
 import { describe, expect, test } from 'bun:test';
-import { archiveLine, buildInitFirstRunNotices, setupFirstRunNotices, upkeepLine } from '../src/commands/init-first-run.ts';
+import { archiveLine, buildInitFirstRunNotices, setupFirstRunNotices, TELEMETRY_LINE, upkeepLine } from '../src/commands/init-first-run.ts';
 import { costMatrixSentence } from '../src/core/search/mode-advice.ts';
 import { renderCliNotices } from '../src/core/agent-markers.ts';
 import { cliRenderContext, inertText, renderNotice } from '../src/core/agent-output.ts';
@@ -180,6 +180,22 @@ describe('setupFirstRunNotices (gbrain setup <harness>)', () => {
     }
   });
 
+  test('when the harness CLI binary is missing (harnessInstalled: false), never claims the harness is wired now', () => {
+    const [claude] = setupFirstRunNotices(fromInit({ searchMode, writeback: true }), 'Claude Code', { harnessInstalled: false, harnessBinary: 'claude' });
+    expect(claude.why).not.toContain('Claude Code is wired, so memory works now');
+    expect(claude.user_message).not.toContain('Claude Code is wired, so memory works now');
+    expect(claude.why).toContain('no `claude` binary was found');
+    expect(claude.user_message).toContain('gbrain is set up and Claude Code config files were written, but no `claude` binary was found');
+    expect(claude.user_message).toContain('Install Claude Code (or add `claude` to PATH if it is already installed elsewhere), then open a new Claude Code session');
+    expect(claude.user_message).toContain(costMatrixSentence());
+
+    const [codex] = setupFirstRunNotices(fromInit({ searchMode }), 'Codex', { harnessInstalled: false, harnessBinary: 'codex' });
+    expect(codex.why).not.toContain('Codex is wired, so memory works now');
+    expect(codex.user_message).not.toContain('Codex is wired, so memory works now');
+    expect(codex.why).toContain('no `codex` binary was found');
+    expect(codex.user_message).toContain('Install Codex (or add `codex` to PATH if it is already installed elsewhere), then start a new Codex session');
+  });
+
   test('nothing left to relay → no notice; foreign or missing notices are ignored', () => {
     expect(setupFirstRunNotices([{ code: 'first_run_decisions', kind: 'ask', why: 'x', decisions: [wiring] }], 'Claude Code')).toEqual([]);
     expect(setupFirstRunNotices([{ code: 'other', kind: 'info', why: 'x' }, null], 'Claude Code')).toEqual([]);
@@ -223,6 +239,27 @@ describe('the conversation archive line (GST-2768)', () => {
   });
 });
 
+describe('opt-in usage telemetry in the first-run bundle', () => {
+  test('asked only while unanswered, with no option marked recommended and nothing applied by default', () => {
+    expect(buildInitFirstRunNotices({ searchMode }).flatMap(n => n.decisions ?? []).map(d => d.id)).not.toContain('telemetry');
+    const [bundle] = buildInitFirstRunNotices({ telemetry: true });
+    const decision = bundle.decisions!.find(d => d.id === 'telemetry')!;
+    expect(decision.default).toBe('unanswered');
+    expect(decision.options.find(o => o.id === 'unanswered')!.argv).toBeUndefined();
+    expect(decision.options.map(o => o.argv?.join(' ')).filter(Boolean)).toEqual(['gbrain telemetry anonymous', 'gbrain telemetry community', 'gbrain telemetry off']);
+    for (const label of decision.options.map(o => o.label)) expect(label.toLowerCase()).not.toContain('recommended');
+    expect(decision.default_reason).toContain('No option is recommended');
+    expect(decision.question).toContain('Never pick one yourself');
+    expect(bundle.user_message).toContain(TELEMETRY_LINE);
+  });
+
+  test('setup relays the same question even when it is the only open one', () => {
+    const notices = setupFirstRunNotices(buildInitFirstRunNotices({ telemetry: true }), 'Codex');
+    expect(notices).toHaveLength(1);
+    expect(notices[0].decisions!.map(d => d.id)).toEqual(['telemetry']);
+    expect(notices[0].user_message).toContain(TELEMETRY_LINE);
+  });
+});
 describe('the [SHOW USER] relay of the first-run summary', () => {
   const showUser = (block: string) => block.split('[SHOW USER]\n')[1]!.split('\n[/SHOW USER]')[0]!;
 

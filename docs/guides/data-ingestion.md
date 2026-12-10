@@ -5,11 +5,14 @@ One command, local or hosted, synchronous receipt:
 ```bash
 gbrain capture "the thought I want to remember"
 gbrain capture --file ./notes/today.md
+gbrain capture --file ./docs/report.docx        # auto-converts .docx/.xlsx/.pptx/.csv/.tsv/.svg offline
 echo "from a pipe" | gbrain capture --stdin
 SLUG=$(gbrain capture "..." --quiet)
 ```
 
 Page writes return durable receipts. Replacements require the revision you read or explicit `force`; keep the request UUID when retrying. Accepted work can remain queued while its owner is unavailable, and uncertain publication has an explicit recovery state. Embedding completion is separate from canonical commitment. A source without a configured repository can hold DB-only pages, which need a database backup alongside withdrawal and receipt records. See [concurrent writes](concurrent-writes.md) and the [persistence boundary](../architecture/system-of-record.md#page-write-persistence-boundary). Default slug `inbox/YYYY-MM-DD-<hash8>` so captures cluster in a predictable triage location. On thin-client installs the verb routes through MCP to the server.
+
+`gbrain capture --file` and single-file `gbrain import <file>` convert `.docx`, `.xlsx`, `.pptx`, `.csv`, `.tsv`, and `.svg` offline into bounded Markdown while keeping original files untouched (`gbrain import` defaults to `<stem>-<ext>`, accepts `--slug <slug>`, and refuses `slug_conflict` rather than overwriting an unrelated page; directory imports opt in with `gbrain import <dir> --convert-documents`). Conversion and image-decoding limits (`ingestion.zip_max_ratio`, `ingestion.max_image_pixels`) are in [limits per entry point](memory-boundaries.md#large-page-limits).
 
 **Say to your agent:** *"Remember this: ..."* — *"Save this thought to my brain"* — *"Capture this."* And to fill an empty brain from your existing life: *"Fill my brain"* (the cold-start skill walks your email, calendar, contacts, and archives one consented step at a time).
 
@@ -35,8 +38,13 @@ curl -X POST https://your-brain/ingest \
   -d "# a thought from a Shortcut"
 ```
 
-For mobile capture, the inbox folder source picks up anything dropped into
-`~/.gbrain/inbox/` from iOS Shortcuts / AirDrop / Drafts / Finder.
+For mobile capture, the inbox folder source watches `~/.gbrain/inbox/` for
+text files (`.md`, `.txt`, `.html`, `.json`) and convertible documents
+(`.docx`, `.xlsx`, `.pptx`, `.csv`, `.tsv`, `.svg`) dropped from iOS
+Shortcuts / AirDrop / Drafts / Finder. Convertible documents are staged via
+private `0600` content-addressed snapshots under `.snapshots/` and archived
+to `.archived/YYYY-MM-DD/` only after durable dispatch acknowledgment;
+unrecognized extensions are refused in place.
 
 Your Gmail, calendar, and contacts sync natively. `gbrain google setup` walks
 bring-your-own OAuth end to end (your own free Google Cloud client — you own
@@ -63,7 +71,9 @@ parses agent session logs (Claude Code, Codex, OpenClaw, Hermes, Grok Build) and
 consumer chat exports (ChatGPT / Claude.ai `conversations.json`) into readable
 conversation pages with provenance back to the exact session file. Pattern-based redaction runs over message bodies, titles, speakers, and session
 metadata before anything is written — vendor key prefixes, JWTs, cloud/API key
-shapes, `Bearer` and `Authorization: Basic` headers, database and `http(s)`
+shapes, password-manager share links whose decryption key sits in the URL
+fragment (1Password, Bitwarden Send, Proton Pass, Keeper One-Time Share and
+Yopass; host-anchored so ordinary SPA routes stay untouched), `Bearer` and `Authorization: Basic` headers, database and `http(s)`
 URLs carrying a password, private keys (also when an excerpt cut off the
 `BEGIN` or `END` line), high-entropy `KEY=`/`TOKEN=`/`password=`
 assignments (quoted values may contain punctuation), and typed passwords
@@ -80,6 +90,19 @@ gbrain transcripts ingest ~/Downloads/conversations.json  # consumer export (unz
 gbrain transcripts ingest --max-bytes 4gb <store>          # oversized store; omit to keep per-format caps
 gbrain transcripts status                    # found vs imported, per harness
 ```
+
+If you converted another platform's history to a supported format, set its
+origin separately from the parser:
+
+```bash
+gbrain transcripts ingest converted.json --format claude-export --provider muse-example
+```
+
+`--provider` moves the import under `conversations/<provider>/` and labels
+the page ID and provenance with that provider. It does not add a parser or
+rename pages from earlier imports. Use 1–40 characters: lowercase letters
+or digits, with single hyphens between them. Reruns with the same provider skip
+unchanged pages; `--since last` has a separate checkpoint for each provider.
 
 For one redacted page per conversation per local day plus a daily index (off until `gbrain transcripts archive on`), see the [conversation archive](conversation-archive.md).
 

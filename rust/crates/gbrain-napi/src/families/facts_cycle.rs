@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::store_binding::{Brain, required};
 use gbrain_store::facts::cycle::{
     BucketQuery, BulkDayQuery, EntityFactsQuery, ExtractionOutcomeQuery, FenceRowOccupantQuery,
-    PageCoordinate, PageFileOriginQuery, WorldFactCount,
+    MayMatchQuery, PageCoordinate, PageFileOriginQuery, WorldFactCount,
 };
 
 #[napi]
@@ -43,7 +43,7 @@ impl Brain {
         })
     }
 
-    /// `listFenceRowGroups`: resolves `{ source_id, source_markdown_slug, row_nums, all_expired }` groups.
+    /// `listFenceRowGroups`: resolves `{ source_id, source_markdown_slug, row_nums, cli_rows, all_expired }` groups.
     #[napi]
     pub fn list_fence_row_groups<'env>(&self, env: &'env Env) -> napi::Result<Object<'env>> {
         self.run(env, move |s| s.list_fence_row_groups())
@@ -55,6 +55,19 @@ impl Brain {
         self.run(env, move |s| {
             let id: f64 = required(id, "readFactSubject id")?;
             s.read_fact_subject(id)
+        })
+    }
+
+    /// `factsOrAliasesMayMatch({ sourceId, slugTokens, aliasNorms })`: resolves a boolean.
+    #[napi]
+    pub fn facts_or_aliases_may_match<'env>(
+        &self,
+        env: &'env Env,
+        args: Value,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            let a: MayMatchQuery = required(args, "factsOrAliasesMayMatch args")?;
+            s.facts_or_aliases_may_match(&a)
         })
     }
 

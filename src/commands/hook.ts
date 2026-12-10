@@ -83,7 +83,7 @@ import { openSessionCorpus } from '../core/context/corpus-source.ts';
 import { hookLaneLabel, resolveSeat, seatReasonHint, writeSeatSidecar } from '../core/context/seat.ts';
 import { hookSpeakerDecision, type AncestorProcess } from '../core/context/session-speaker.ts';
 import { gateWritebackTurn, WRITEBACK_SKIP_REASONS } from '../core/facts/writeback-gate.ts';
-import { resolveWritebackConfigFromFile } from '../core/facts/writeback-config.ts';
+import { resolveNoiseScrubberConfigFromFile, resolveWritebackConfigFromFile } from '../core/facts/writeback-config.ts';
 import { recordCaptureIfOff } from '../core/context/capture-consent.ts';
 import { memorableGateAllowed, recordAndRelayReceipt, redactedToolCallsJson } from '../core/context/hook-heartbeat.ts';
 import { captureSpecFor } from '../core/transcripts/capture-spec.ts';
@@ -96,7 +96,12 @@ import {
 } from '../core/context/hook-heartbeat.ts';
 import { CLAUDE_HOOK_OUTPUT_CAP_CHARS } from '../core/bootstrap/host-specs.ts';
 import { pluginHookYields } from '../core/bootstrap/plugin-lanes.ts';
-import { composeSessionStartWithSections } from '../core/context/session-start-output.ts';
+import {
+  composeSessionStart,
+  formatMemoryDigest,
+  type SessionStartBlockInput,
+  type SessionStartComposeResult,
+} from '../core/context/session-start-output.ts';
 import { claudeCodePressure } from '../core/context/pressure.ts';
 import { readManifest, readReceipt, type InstallReceipt } from '../core/bootstrap/format.ts';
 import { githubOwnerRepoString } from '../core/repo-visibility.ts';
@@ -275,8 +280,15 @@ Events (wired into .claude/settings.local.json by gbrain bootstrap):
   compact         (PreCompact) bank the window's standing entities into the
                   session cursor so the post-compaction session-start serves
                   a warm context pack; emits nothing
+  pre-tool        (PreToolUse, before_tool_call) the agent policy's answer for an
+                  outside action: deny, ask or no opinion (--harness
+                  <claude-code|codex|openclaw>; Codex turns ask into deny)
+  post-tool       (PostToolUse, after_tool_call) settle or record that action
+                  in the action ledger
+  policy-fetch    thin client: refresh the served policy from the brain host
 
-Env: GBRAIN_HOOKS=0 disables all events (immediate exit 0).
+Env: GBRAIN_HOOKS=0 disables every memory event (immediate exit 0); the policy
+     events still answer while enforcement is on (gbrain policy enforce).
      GBRAIN_SESSION_AGENT=<label>|off|owner names who wrote the session's user
      turns (an agent's are never saved as yours; off saves nothing).
 All events fail open: errors exit 0 with empty stdout and a heartbeat entry at
@@ -302,6 +314,8 @@ export async function runHook(args: string[], io: HookIo = {}): Promise<number> 
     process.stderr.write(USAGE + '\n');
     return 1;
   }
+  // The policy events come first: the memory kill switch below never turns off the owner's policy (only gbrain policy enforce does).
+  if (event === 'pre-tool' || event === 'post-tool' || event === 'policy-fetch') return (await import('./hook-policy.ts')).runPolicyHook(event, args, { ...(io.stdin !== undefined ? { stdin: io.stdin } : {}), ...(io.write ? { write: io.write } : {}), ...(io.configOverride !== undefined ? { configOverride: io.configOverride } : {}), ...(io.disableTelemetry ? { disableTelemetry: true } : {}) });
   // Kill switch — before any file/socket touch, no heartbeat (the user asked
   // for silence, and a disabled hook writing telemetry would be a lie).
   if (process.env.GBRAIN_HOOKS === '0') return 0;
@@ -515,15 +529,13 @@ async function hookSessionStart(io: HookIo): Promise<number> {
   const t0 = Date.now();
   let outcome: HookHeartbeatEntry['outcome'] = 'ok';
   let reason: string | undefined;
-  const out: string[] = [];
-  const coreBox: { core: { text: string; revision: string; chars_used: number } | null; reason?: string } = { core: null };
-  // Deferred nag records: fire ONLY after the digest actually reached stdout
-  // (record-after-write — a deadline-suppressed note must re-fire next time).
-  const deferredRecords: Array<() => void> = [];
-  // Onboarding PR 2: coaching parts (and their records) a confirmed first-session section suppresses for this session,
-  // and what the pack step learned about the named sections (copied at compose time; a late pack changes nothing).
+  const blocks: SessionStartBlockInput[] = [];
+  const coreBox: { core: { text: string; revision: string; chars_used: number; pages?: Array<{ source_id: string; slug: string; chars: number }> } | null; reason?: string } = { core: null };
+  // Coaching callbacks fire ONLY when the block actually survives into delivered stdout and is not quieted.
   const coaching = new Map<string, () => void>();
   const pack6: FirstSessionPackState = { reached: false, sections: [] };
+  let composeMeta: SessionStartComposeResult | null = null;
+  let composedCore: typeof coreBox.core = null;
   let startup = false;
   let sessionId = 'unknown';
 
@@ -531,59 +543,57 @@ async function hookSessionStart(io: HookIo): Promise<number> {
     const j = await readStdinJson(io, 250);
     startup = j?.source === 'startup';
     sessionId = sanitizeSessionId(j?.session_id);
+    // silent-read-ok: a thin client's background policy refresh never delays or fails session start; the hook decides from the copy it has
+    void import('../core/policy/hosted.ts').then(m => m.refreshHostedPolicySoon(io.configOverride !== undefined ? io.configOverride : loadConfig())).catch(() => undefined);
     const ws = io.cwd ?? (typeof j?.cwd === 'string' ? (j.cwd as string) : hookSessionCwd());
     const awaitServe = sessionStartAwaitsServe(j?.source, io.harness ?? 'claude-code', ws);
     const deadlineMs = awaitServe ? SESSION_START_SERVE_WAIT_DEADLINE_MS : SESSION_START_DEADLINE_MS;
     let serveNotReady = false;
 
     const work = (async () => {
-      // 1. MEMORY.md digest — allowlisted sections only, ≤3KB [A3].
+      // 1. MEMORY.md digest — allowlisted sections only, ≤3KB whole units [A3].
       const digest = memoryDigest(join(ws, 'MEMORY.md'));
-      if (digest) out.push(digest);
+      if (digest) blocks.push({ key: 'digest', priority: 30, text: digest, kind: 'digest' });
 
-      // 3. Push staleness [B4].
+      // 3. Push staleness / active failure [B4].
       const pushNote = await pushStatusNote();
-      if (pushNote) out.push(pushNote);
+      if (pushNote) blocks.push({ key: 'health:push', priority: 10, text: pushNote, kind: 'atomic' });
 
       // 3b. Monthly backup-coverage note (cache read; bounded by the shared
       //     nag gate — dampener + per-channel ceiling + global monthly cap).
       const backupNote = backupSessionStartNote();
       if (backupNote) {
-        out.push(backupNote.text);
-        coaching.set(backupNote.text, backupNote.record);
+        blocks.push({ key: 'coaching:backup', priority: 60, text: backupNote.text, kind: 'atomic', coaching: true });
+        coaching.set('coaching:backup', backupNote.record);
       }
 
       // 4. Visible degradation [B3] + parser-drift status file [G3].
       const failNote = await hookFailureNotice();
-      if (failNote) out.push(failNote);
+      if (failNote) blocks.push({ key: 'health:fail', priority: 10, text: failNote, kind: 'atomic' });
       const statusNote = await statusFileNotice();
-      if (statusNote) out.push(statusNote);
+      if (statusNote) blocks.push({ key: 'health:status', priority: 10, text: statusNote, kind: 'atomic' });
 
-      // 5. Dirty-tree recovery push [G4] — bootstrap workspaces ONLY (the
-      //    initialized agent.json manifest is the gate; `gbrain hook
-      //    session-start` run in an arbitrary repo must never commit it).
-      //    The push itself runs as a detached child; the hook only spawns.
+      // 5. Dirty-tree recovery push [G4] — bootstrap workspaces ONLY.
       const dirty = await dirtyTreePush(ws, io);
       if (dirty) {
-        if (dirty.note) out.push(dirty.note);
+        if (dirty.note) {
+          blocks.push({
+            key: dirty.degraded ? 'health:dirty_degraded' : 'status:dirty_routine',
+            priority: dirty.degraded ? 10 : 60,
+            text: dirty.note,
+            kind: 'atomic',
+          });
+        }
         if (dirty.reason && outcome === 'ok') {
           if (dirty.degraded) outcome = 'degraded';
           reason = reasonCode(dirty.reason);
         }
       }
 
-      // 6. v0.45.7 ambient recall — boundary context pack over IPC. SessionStart
-      //    is Claude Code's cold-start AND post-compaction re-entry point
-      //    (source=compact/resume), so this one arm covers both. The server
-      //    owns the intelligence (banked entities + since-cursor + advance);
-      //    world-only always. Every failure is a silent skip — the file-only
-      //    digest above must never be hostage to the brain being down.
+      // 6. v0.45.7 ambient recall — boundary context pack over IPC.
       try {
         const cfg = loadConfig();
         if (sanitizeSessionId(j?.session_id) !== 'unknown') await sessionCorpus(io, cfg, sanitizeSessionId(j?.session_id), ws); // #6268: freeze at start
-        // Engine-uniform (#4245): same config-keyed socket/secret resolution as the
-        // user-prompt and compact arms; IPC timeout clamped to the remaining deadline.
-        // Same session-id sanitizer as compact banking (a raw id splits the cursor key).
         serveNotReady = awaitServe; // still true if the deadline fires mid-wait
         const sourceId = await contextSource(io, cfg, j?.session_id, ws);
         pack6.reached = true;
@@ -594,7 +604,7 @@ async function hookSessionStart(io: HookIo): Promise<number> {
           trigger: typeof j?.source === 'string' ? `session-start:${j.source as string}` : 'session-start',
           deadlineAt: t0 + deadlineMs,
           awaitServe,
-          sections: ['first_session', 'nightly_learning', 'standing_rules'],
+          sections: ['first_session', 'at_risk', 'nightly_learning', 'standing_rules'],
           harness: io.harness ?? 'claude-code',
           retryOnce: startup,
         });
@@ -608,7 +618,7 @@ async function hookSessionStart(io: HookIo): Promise<number> {
         }
         if (pack && !pack.ok && pack.error === 'source_mismatch' && outcome === 'ok') { outcome = 'degraded'; reason = 'source_mismatch'; } // #5941
         if (pack?.ok && pack.degradedReason === 'server_budget' && outcome === 'ok') { outcome = 'degraded'; reason = 'server_budget'; }
-        if (pack?.ok && pack.block?.text) out.push(pack.block.text);
+        if (pack?.ok && pack.block?.text) blocks.push({ key: 'pack', priority: 45, text: pack.block.text, kind: 'pack' });
         if (pack?.ok && pack.block?.core && process.env.GBRAIN_CORE !== '0') coreBox.core = pack.block.core;
         else if (pack?.ok && !pack.block?.core) coreBox.reason = 'stale_serve_no_core';
       } catch { /* fail-open: no pack, digest stands alone */ }
@@ -619,20 +629,22 @@ async function hookSessionStart(io: HookIo): Promise<number> {
       outcome = 'degraded';
       reason = serveNotReady ? 'serve_not_ready' : 'deadline';
     }
-    // Print whatever accumulated before the deadline — a partial digest
-    // beats an empty one (the deadline bounds latency, not usefulness).
-    // Always-loaded core first, then the named sections in priority order (onboarding PR 2), then the digest/pack
-    // parts, trimmed to the cap; coaching goes quiet only when the payload still holds the first-session section.
     const sections = res === DEADLINE && !pack6.outcome && !pack6.firstSession ? [] : [...pack6.sections];
-    const { text, quiet, emitted, first } = composeSessionStartWithSections(coreBox.core?.text ?? '', sections, out.filter(Boolean), new Set(coaching.keys()));
+    composedCore = coreBox.core;
+    composeMeta = composeSessionStart({
+      coreText: composedCore?.text ?? '',
+      corePages: composedCore?.pages,
+      sections,
+      blocks,
+      harness: io.harness === 'codex' ? 'codex' : 'claude-code',
+    });
+    const { text, quiet, emitted, first } = composeMeta;
     if (text) {
       write(io, io.harness === 'codex' ? `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text.toWellFormed() } })}\n` : text + '\n');
-      const records = [...deferredRecords, ...(quiet ? [] : [...coaching.values()])];
-      for (const record of records) {
-        try {
-          record();
-        } catch {
-          /* fail-open — worst case the note re-fires */
+      if (!quiet) {
+        for (const [key, record] of coaching) {
+          if (!composeMeta.survivingKeys.has(key)) continue;
+          try { record(); } catch { /* fail-open — worst case the note re-fires */ }
         }
       }
     }
@@ -644,51 +656,47 @@ async function hookSessionStart(io: HookIo): Promise<number> {
     outcome = 'error';
     reason = errorCode(e); // fail-open: empty stdout, exit 0
   }
+  const hasCoreText = Boolean(composedCore?.text);
+  const coreOmitted = Boolean(hasCoreText && composeMeta && (composeMeta.coreOmitted || !composeMeta.text));
+  const coreDelivered = Boolean(composedCore && !coreOmitted);
   await writeHeartbeat(io, {
     ts: new Date().toISOString(),
     event: 'session-start',
     outcome,
     ...(reason ? { reason } : coreBox.reason ? { reason: coreBox.reason } : {}),
     duration_ms: Date.now() - t0,
-    ...(coreBox.core ? { core_chars: coreBox.core.chars_used, core_revision: coreBox.core.revision } : {}),
+    ...(coreDelivered
+      ? {
+          core_chars: composeMeta?.coreTrimmed ? (composeMeta.deliveredCoreChars ?? composedCore!.chars_used) : composedCore!.chars_used,
+          core_revision: composedCore!.revision,
+        }
+      : {}),
+    ...(composeMeta?.trimmed
+      ? {
+          trimmed: true,
+          shed_blocks: composeMeta.shedBlocks,
+          shed_items: composeMeta.shedItems,
+          ...(composeMeta.briefShed ? { brief_shed: true } : {}),
+        }
+      : {}),
+    ...(coreOmitted ? { core_omitted: true } : {}),
   });
   return 0;
 }
 
 /**
  * Extract the digest-eligible sections from MEMORY.md [A3]. Only headings in
- * DIGEST_SECTIONS qualify — the template's security-boundary note and every
- * other section stay out of injected context. Capped at
- * DIGEST_MEMORY_CAP_BYTES.
+ * DIGEST_SECTIONS qualify — fitted in whole atomic units under
+ * DIGEST_MEMORY_CAP_BYTES (never cutting mid-rule or emitting bare headings).
  */
 export function memoryDigest(memoryPath: string): string | null {
-  let raw: string;
   try {
     const st = statSync(memoryPath);
     if (!st.isFile() || st.size > 512 * 1024) return null; // malformed/huge — skip
-    raw = readFileSync(memoryPath, 'utf8');
+    return formatMemoryDigest(readFileSync(memoryPath, 'utf8'), DIGEST_SECTIONS, DIGEST_MEMORY_CAP_BYTES);
   } catch {
     return null;
   }
-  const picked: string[] = [];
-  let inSection = false;
-  for (const line of raw.split('\n')) {
-    const h = /^(#{1,3})\s+(.+?)\s*$/.exec(line);
-    if (h) {
-      inSection = DIGEST_SECTIONS.includes(h[2].trim().toLowerCase());
-      if (inSection) picked.push(line);
-      continue;
-    }
-    if (inSection) picked.push(line);
-  }
-  const body = picked.join('\n').trim();
-  if (!body) return null;
-  let text = `From MEMORY.md:\n${body}`;
-  if (Buffer.byteLength(text, 'utf8') > DIGEST_MEMORY_CAP_BYTES) {
-    const cut = Buffer.from(text, 'utf8').subarray(0, DIGEST_MEMORY_CAP_BYTES - 2).toString('utf8');
-    text = cut.replace(/�+$/, '') + '…';
-  }
-  return text;
 }
 
 async function liveBufferDir(): Promise<string> {
@@ -1530,7 +1538,7 @@ async function hookStop(io: HookIo): Promise<number> {
   // event; IPC down = degraded (the sweep's corpus pass extracts the banked
   // file later). Zero LLM here — the gate is deterministic and "Thanks"
   // never even produces a file.
-  let wbReason: string | undefined;
+  let wbReason: string | undefined, wbShadowWouldSkip = false;
   const wbT0 = Date.now();
   try {
     const wbWork = (async (): Promise<string> => {
@@ -1580,8 +1588,8 @@ async function hookStop(io: HookIo): Promise<number> {
         return 'parse_failed';
       }
       if (!lastUser || !lastUser.text) return 'no_user_turn';
-      const gated = gateWritebackTurn(lastUser.text);
-      if (!gated.ok) return gated.reason;
+      const gated = gateWritebackTurn(lastUser.text, { scrubberMode: resolveNoiseScrubberConfigFromFile(cfg).mode });
+      if (!gated.ok) return gated.reason; else if (gated.shadowWouldSkip) wbShadowWouldSkip = true;
       const { dir, stamp, source } = await sessionCorpus(io, cfg, sid, ws);
       const speaker = hookSpeaker(io, dir, sid); // #8064: the speaker marker precedes the banked turn file
       if (speaker.bank !== true) return speaker.reason;
@@ -1640,7 +1648,7 @@ async function hookStop(io: HookIo): Promise<number> {
       // Step-local clock: this event's duration must reflect the 2s-budgeted
       // step, not hookStop's whole run (a wb_deadline reason with a
       // duration exceeding the deadline would mislead triage).
-      duration_ms: Date.now() - wbT0,
+      duration_ms: Date.now() - wbT0, ...(wbShadowWouldSkip ? { shadow_would_skip: true } : {}),
     });
   }
 

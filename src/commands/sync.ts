@@ -38,7 +38,7 @@ export interface SyncResult {
   /** #6948: held duplicate-origin files whose verified twins this sync merged, or why it left them (repair/origin-twins-heal.ts). */
   origin_twins_resolved?: import('../core/repair/origin-twins-heal.ts').OriginHealReport;
   /** #6722: pages this run left large or embed_skip (chunked, keyword-searchable) and their embedding state. */ size_states?: import('../core/page-embedding-budget.ts').SyncSizeStates;
-  status: 'up_to_date' | 'synced' | 'first_sync' | 'dry_run' | 'blocked_by_failures' | 'partial';
+  status: 'up_to_date' | 'synced' | 'first_sync' | 'dry_run' | 'blocked_by_failures' | 'partial'; /** True on a plain-directory source's first sync. */ firstSync?: boolean;
   fromCommit: string | null;
   toCommit: string;
   added: number;
@@ -235,6 +235,8 @@ export interface SyncOpts {
   githubItem?: { repo: string; number: number; kind: 'issue' | 'pr'; deleted?: boolean };
   /** Multi-repo: sync strategy override (markdown, code, auto). */
   strategy?: 'markdown' | 'code' | 'auto';
+  /** #10649: the source's stored strategy when an explicit `strategy` differs (set by preflight); it decides which pages are kept or retired. */
+  persistedStrategy?: 'markdown' | 'code' | 'auto';
   /**
    * #753/#774 — sync only files under this subdirectory of the git repo.
    * Git operations (pull, diff, rev-parse) still run against the repo root

@@ -280,8 +280,9 @@ export function assertReplayIntent(row: WriteRequest, expectedDigest: string): W
   return row;
 }
 export async function admitWrite(engine: BrainEngine, input: WriteAdmission, overrides?: Partial<JournalLimits>,
-  transaction: <T>(fn: (tx: BrainEngine) => Promise<T>) => Promise<T> = fn => engine.transaction(fn, { pipelineFirst: isPersistenceDeclaration })): Promise<WriteRequest> {
-  const { requestId, apply } = await prepareAdmission(engine, input, overrides);
+  transaction: <T>(fn: (tx: BrainEngine) => Promise<T>) => Promise<T> = fn => engine.transaction(fn, { pipelineFirst: isPersistenceDeclaration }),
+  hooks?: { onReplay?: () => void }): Promise<WriteRequest> {
+  const { requestId, apply } = await prepareAdmission(engine, input, overrides, hooks);
   // #6355: a lent connection (the consumer's warm lane) whose session dropped is dead for every later attempt, so the
   // re-run takes a transaction from the engine's pool after the pool itself is rebuilt.
   let run = transaction;
@@ -296,7 +297,7 @@ export async function admitWrite(engine: BrainEngine, input: WriteAdmission, ove
 export async function admitWriteInTransaction(tx: BrainEngine, input: WriteAdmission, overrides?: Partial<JournalLimits>): Promise<WriteRequest> {
   return (await prepareAdmission(tx, input, overrides)).apply(tx);
 }
-async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, overrides?: Partial<JournalLimits>) {
+async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, overrides?: Partial<JournalLimits>, hooks?: { onReplay?: () => void }) {
   const limits = await readJournalLimits(engine,overrides);
   const requestId = requireUuid(input.requestId ?? randomUUID());
   const fingerprint = intentDigest(input);
@@ -339,7 +340,9 @@ async function prepareAdmission(engine: BrainEngine, input: WriteAdmission, over
           `Request ID ${requestId} was already accepted for a ${prior.target_kind ?? 'page'} write (protocol ${prior.protocol_version ?? 1}), so this ${input.targetKind ?? 'page'} write was not admitted. Read the original request${prior.principal_kind === 'local_cli' ? ' with the command in fix' : ' with get_write_request'} if you meant to replay it; otherwise submit this write with a new request_id.`,
           prior.principal_kind === 'local_cli' ? { fix: requestInspectFix(prior) } : {});
       }
-      return assertReplayIntent(prior, fingerprint);
+      const verified = assertReplayIntent(prior, fingerprint);
+      hooks?.onReplay?.();
+      return verified;
     }
     // #6904: only after a replay returned, so an accepted request id reconciles whatever the schema reads.
     const schemaRefusal = await schemaAdmissionRefusal(tx);
@@ -1172,14 +1175,19 @@ export async function vacuumPersistenceQueues(engine: BrainEngine): Promise<numb
   return Number(requests?.rows ?? 0);
 }
 
+/** #10644: owned sources one coordinated segment sweep collects, so a sweep transaction stays bounded on a host owning thousands. */
+const SEGMENT_SWEEP_SOURCES_PER_WRITE = 100;
+
 /**
  * Wave B segment GC (spec 3.5), run by the resident owner next to the queue
  * vacuum: expires body stagings past their deadlines (their staged manifest
  * and chunk rows go with them), deletes retired chunk rows and manifest rows
  * no retained generation needs, and unreferenced segment texts past the grace
- * window. On a managed brain it collects only the sources this host owns, each
- * in a coordinated write. A brain that never staged a segment pays one
- * existence probe.
+ * window. On a managed brain it collects only the sources this host owns, in
+ * coordinated writes of up to SEGMENT_SWEEP_SOURCES_PER_WRITE sources each,
+ * each declaring only its own sources (#10644: a write per source cost every
+ * sync's consumer a transaction per owned source). A brain that never staged a
+ * segment pays one existence probe.
  */
 export async function sweepSegmentStorage(engine: BrainEngine): Promise<void> {
   const [row] = await engine.executeRaw<{ present: boolean }>(
@@ -1188,9 +1196,12 @@ export async function sweepSegmentStorage(engine: BrainEngine): Promise<void> {
   if (!await readManagedMode(engine)) { await engine.sweepSegments({ expireStagings: true }); return; }
   const owned = await engine.executeRaw<{ source_id: string }>(`SELECT s.source_id FROM persistence_source_bindings s
     JOIN persistence_worktrees w ON w.id=s.worktree_id WHERE w.owner_host_id=$1::uuid AND w.state='active'`, [hostIdFor(engine)]);
-  for (const { source_id: sourceId } of owned) {
-    const writes = await segmentWriteScope(engine, sourceId);
-    await writes(exec => exec.sweepSegments({ sourceId, expireStagings: true }));
+  // Each write declares only its own sources; the native page_body sweep scopes one source, so a Rust brain goes per source.
+  const per = engine.kind === 'rust' ? 1 : SEGMENT_SWEEP_SOURCES_PER_WRITE;
+  for (let at = 0; at < owned.length; at += per) {
+    const sourceIds = owned.slice(at, at + per).map(row => row.source_id);
+    const writes = await segmentWriteScope(engine, sourceIds);
+    await writes(exec => exec.sweepSegments(per === 1 ? { sourceId: sourceIds[0], expireStagings: true } : { sourceIds, expireStagings: true }));
   }
 }
 
@@ -1240,7 +1251,7 @@ export async function compactWriteReceiptsDetailed(engine: BrainEngine, retentio
     AND NOT COALESCE(${UNRESOLVED_CALLER_REFUSAL_SQL('r')}, false)
     ${OPEN_SYNC_CURSOR_EXCLUSION('r')}
     ${NEWEST_SYNC_RECEIPT_EXCLUSION('r')}
-    ORDER BY sequence LIMIT 100`, [retentionDays]);
+    ORDER BY completed_at, sequence LIMIT 100`, [retentionDays]);
   const result: ReceiptCompactionResult = { compacted: 0, freed_bytes: 0, skipped_by_reason: {} };
   for (const row of rows) {
     const done = await compactReceipt(engine, row).catch(error => {
@@ -1295,7 +1306,8 @@ export function receiptFor(stored: WriteRequest, facts?: WriteHealthFacts, now =
   // PR B: a deferred row reads as queued (every receipt reader, an older client's included, knows that state) plus `deferred`.
   const state: Exclude<RequestState, 'deferred'> = stored.state === 'deferred' ? 'queued' : stored.state;
   const row = { ...stored, state };
-  const outcome = row.outcome && 'private_rows_kept' in row.outcome && !ownerWidened() ? (({ private_rows_kept: _kept, ...rest }) => rest)(row.outcome) : row.outcome;
+  let outcome = row.outcome && 'private_rows_kept' in row.outcome && !ownerWidened() ? (({ private_rows_kept: _kept, ...rest }) => rest)(row.outcome) : row.outcome;
+  if (outcome && '_affected_withdrawal' in outcome) outcome = (({ _affected_withdrawal: _w, ...rest }) => rest)(outcome);
   return {
     ...(outcome ?? {}),
     ...(outcome ? { outcome } : {}),

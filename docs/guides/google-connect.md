@@ -225,9 +225,9 @@ the Apple Contacts source uses:
 - Only identity links are written. No page is edited, so what every caller
   can read stays the same.
 
-`--apply` also sets `google_contacts.identity_links` on, so each sync links
-the contacts it changed and settles the waiting ones. `--unlink` removes
-every link the source made and sets it off.
+`google_contacts.identity_links` defaults to `on`, so each sync links changed
+contacts and settles waiting ones. `--apply` backfills existing contacts; `--unlink`
+or `gbrain config set google_contacts.identity_links off` turns it off.
 
 #### Decide the contacts that wait
 
@@ -294,9 +294,22 @@ title, phone numbers and user-created contact groups:
   group it cannot name at all is carried as its raw `contactGroups/<id>`. A
   renamed or deleted group reaches a page when that contact next changes, or
   on `gbrain sync --full`.
+- `emails:` and `phones:` hold the values on the contact card itself. In a
+  Google Workspace domain Google also returns every address and phone on the
+  account the card is linked to, aliases included; those are left out, so a
+  card no longer picks up an alias that belongs to someone else's account. A
+  card with no address of its own still keeps the linked account's primary
+  address, so it can be matched.
 - A contact with phones but no email gets a page too; one with no name
-  either lives at `contact-<id-hash>` (never at its phone number). A contact
-  with neither emails nor phones renders nothing.
+  either lives at `contact-<id-hash>` (never at its phone number), and so
+  does a contact whose name has no Latin letters or digits (`张三`), which
+  keeps its name as the page title. A contact with neither emails nor phones
+  renders nothing.
+- <a id="contact_page_owned"></a>`contact_page_owned`: when the path a
+  contact renders to already belongs to another contact, the contact is
+  refused before anything is written or its old page removed, retried on the
+  next sync and held after repeated refusals (`gbrain sources status <id>`).
+  Rename one of the two contacts in Google, or remove the other page.
 
 The contacts cursor is bound to the field mask that minted it: the People
 API rejects a sync token reused with different request parameters, so the
@@ -460,7 +473,7 @@ account reports `refresh_probe: unprobed`. Less-common flags
 hosted fast path (a verified OAuth client brokering consent, tokens still
 stored locally) is feature-gated off until the relay server exists; its full
 design lives at
-[`docs/designs/HOSTED_OAUTH_RELAY.md`](../designs/HOSTED_OAUTH_RELAY.md).
+[`internal/docs/designs/HOSTED_OAUTH_RELAY.md`](../../internal/docs/designs/HOSTED_OAUTH_RELAY.md).
 
 Sync freshness is honest by construction: the GMAIL sweep's success gates the
 source's synced stamp (it protects loop freshness — the thing `gbrain
@@ -653,7 +666,17 @@ again. The first sync fills `--history-days`, newest mail first, and
 resumes where it stopped if it runs out of time. `--gbrainio-command` sets a
 full path when `gbrainio` is not on `PATH`.
 
-Threads are sorted into tiers before anything is written:
+Ingest tiers are on by default only for a gbrain.io source. Any Gmail source
+can choose when it is added: `--ingest-tiers` turns them on (for example on a
+source that reads through your own Google connection) and `--no-ingest-tiers`
+turns them off. With neither flag the default above applies. Pick at add time,
+because turning tiers on is part of the source's identity.
+
+```bash
+gbrain sources add mail --kind google --account you@example.com --ingest-tiers
+```
+
+With tiers on, threads are sorted before anything is written:
 
 | Tier | Which threads | What gbrain does |
 |---|---|---|
@@ -873,7 +896,7 @@ chmod -R go-rwx "$DIR"/emails "$DIR"/calendar "$DIR"/people
 
 ```bash
 find /path/to/google/dir \( -perm -040 -o -perm -004 \) -print | head   # prints nothing
-gbrain doctor   # [OK] google_file_modes
+gbrain doctor --only google_file_modes   # [OK] google_file_modes
 ```
 
 ### Related messages

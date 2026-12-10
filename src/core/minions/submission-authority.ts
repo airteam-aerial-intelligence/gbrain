@@ -14,6 +14,7 @@ import { authSourcesFromGrant, grantFromTokenRow } from '../grants/model.ts';
 import { isValidSourceId } from '../source-id.ts';
 import { parseStoredActor } from '../access/actor-model.ts';
 import { discoverGitRoot } from '../sync-git.ts';
+import { isMcpSurface } from '../mcp-surface-names.ts';
 import type { MinionJob } from './types.ts';
 import { authorizeRemoteCallerExecution, parseRemoteCallerAuthority, type RemoteCallerAuthority } from './remote-caller-authority.ts';
 
@@ -33,7 +34,7 @@ export interface RemoteAgentAuthority {
     actor?: { system: string; external_id: string; member: string };
     /** #9669: the tool surface of the connection that submitted the job; every tool call is confined to it. Absent on a
      *  job accepted before it was recorded, which keeps the full surface it was accepted under. */
-    surface?: 'verbs' | 'starter' | 'full';
+    surface?: 'verbs' | 'core' | 'starter' | 'full';
     /** The owner key job reads match (jobOwnerKey); absent on jobs accepted before it was recorded. */
     owner?: string;
     /** The end user the submitting call declared (X-Gbrain-End-User); the job's tool calls attribute writes to it. */
@@ -122,7 +123,7 @@ export function parseSubmissionAuthority(value: unknown): SubmissionAuthority | 
         !Array.isArray(g.allowedTools) || !g.allowedTools.length || !g.allowedTools.every(v => typeof v === 'string' && v.length) ||
         !Array.isArray(g.allowedSlugPrefixes) || !g.allowedSlugPrefixes.every(v => typeof v === 'string') ||
         actingForInvalid(g) ||
-        (g.surface !== undefined && !['verbs', 'starter', 'full'].includes(g.surface as string)) || !ownerFieldsOk(g) ||
+        (g.surface !== undefined && !isMcpSurface(g.surface)) || !ownerFieldsOk(g) ||
         typeof a.payloadHash !== 'string' || !/^[a-f0-9]{64}$/.test(a.payloadHash)) return null;
     return structuredClone(a) as unknown as RemoteAgentAuthority;
   }

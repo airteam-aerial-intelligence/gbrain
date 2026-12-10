@@ -221,6 +221,8 @@ export interface AddSourceOpts {
     gbrainioCommand?: string;
     /** One address or @domain per line; their threads become owner-only pages (`g_private_senders_file`). */
     privateSendersFile?: string;
+    /** #10571: Gmail ingest tiers (`g_ingest_tiers`) on or off; omitted keeps the access mode's default. */
+    ingestTiers?: boolean;
   };
   /**
    * Register a meetings-kind source (meeting notes from a provider API). The
@@ -478,6 +480,24 @@ async function insertApiSource(engine: BrainEngine, opts: AddSourceOpts, kind: '
   if (kind === 'apple-contacts') await ensureOwnerOnlyMarkTriggersAtRun(engine, true);
 }
 
+async function assertAddLocalPathClear(
+  engine: BrainEngine,
+  opts: AddSourceOpts,
+  finalPath: string,
+  hasRemoteUrl: boolean,
+): Promise<void> {
+  await assertNoOverlappingPath(engine, opts.id, finalPath);
+  if (
+    hasRemoteUrl || opts.force ||
+    opts.github || opts.google || opts.meetings || opts.slack || opts.imessage || opts.appleContacts
+  ) return;
+  const { findPriorDirectoryImport, duplicateImportErrorText } = await import('./duplicate-import-check.ts');
+  const priorImports = await findPriorDirectoryImport(engine, finalPath, opts.id);
+  if (priorImports.length > 0) {
+    throw new SourceOpError('overlapping_path', duplicateImportErrorText(opts.id, finalPath, priorImports));
+  }
+}
+
 export async function addSource(
   engine: BrainEngine,
   opts: AddSourceOpts,
@@ -574,7 +594,7 @@ export async function addSource(
   if (parsedUrl) {
     finalPath = opts.cloneDir ?? defaultCloneDir(opts.id);
   }
-  if (finalPath) await assertNoOverlappingPath(engine, opts.id, finalPath);
+  if (finalPath) await assertAddLocalPathClear(engine, opts, finalPath, !!parsedUrl);
 
   // ── Path A: --url (clone + INSERT + rename) ────────────────────────────
   if (parsedUrl) {

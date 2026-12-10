@@ -26,7 +26,7 @@ none until its next `putRawData`, which gives it one; until then naming it refus
 | JS | Resolves | Mirrors |
 | --- | --- | --- |
 | `brain.putRawData(slug, source, dataJson, { sourceId? }?)` | `null`. Inserts or replaces the row of (page, source) and stamps `fetched_at`. With a `sourceId` (not empty) only that source's page; without one, every page by that slug in any source. Soft-deleted pages count. No page: `page_not_found` with PGLite's message (`putRawData failed: page "<slug>" not found`, or `... (source=<id>) not found`). A null `source` or `dataJson` on a found page: `constraint_violation`. A NUL byte in text or a `\u0000` in the JSON: `invalid_argument` | `putRawData` |
-| `brain.getRawData(slug, source?, { sourceId?, sourceIds?, includeDeleted? }?)` | `{ source, data, fetched_at }[]` of every page by that slug in scope (`sourceIds` when not empty, else `sourceId` when not empty, else every source), only `source` when it is given and not empty. Soft-deleted pages are skipped unless `includeDeleted`. Rows come in SQL's order, page source then raw-data source, both byte-wise; a repeated `sourceIds` entry reads once | `getRawData` |
+| `brain.getRawData(slug, source?, { sourceId?, sourceIds?, includeDeleted? }?)` | `{ source, data, fetched_at }[]` of every page by that slug in scope (`sourceIds` when not empty, else `sourceId` when not empty, else every source), only `source` when it is given and not empty. Soft-deleted pages and pages marked in `needs_rederive` are skipped unless `includeDeleted` (export and engine migration pass it). Rows come in SQL's order, page source then raw-data source, both byte-wise; a repeated `sourceIds` entry reads once | `getRawData` |
 | `brain.upsertFile(spec)` | `{ id, created }`. `spec` is a `FileSpec` with `metadata` as JSON text; `source_id` is `default` when absent. When a file already has that `storage_path` (in any source) every column but `id`, `source_id` and `created_at` is replaced and `created` is false. A new row needs its source and page to exist; an update checks the page only when `page_id` changes. `constraint_violation` for a null `filename`, `storage_path`, `content_hash` or `metadata`, or a missing source (`files_source_id_fkey`) or page (`files_page_id_fkey`); `invalid_argument` for a NUL byte, a `page_id` that is not a whole `integer`, or a `size_bytes` that is not a whole `bigint` | `upsertFile` |
 | `brain.getFile(sourceId, storagePath)` | the `FileRow` at that path when it belongs to `sourceId`, else `null` | `getFile` |
 | `brain.listFiles(pageSlug, limit)` | `FileRow[]`: with a `pageSlug` (not `null`), the files of that slug in any source by `filename`; with `null`, every file by `page_slug` (files with no slug last), then `filename`. Ties go by id. At most `limit`, which must be a whole `integer` and not negative (`invalid_argument` otherwise); a NUL byte in `pageSlug` is `invalid_argument` | `listFiles` |
@@ -39,7 +39,8 @@ Cascades:
 
 - Page hard delete (`remove_page_rows`): deletes the page's raw data (`ON DELETE CASCADE`) and sets
   `page_id` to null on its files (`ON DELETE SET NULL`). The file rows and their `page_slug` stay.
-  Soft delete changes nothing here; `getRawData` hides the rows of a soft-deleted page.
+  Soft delete changes nothing here; `getRawData` hides the rows of a soft-deleted page and of a page marked in
+  `needs_rederive`.
 - Page rename (`updateSlug`, `aliases.rs`): `rename_page_files` gives the page's files named by the old slug the new
   `page_slug`, finding them through the `r 0x03` page index, so only rows bound by `page_id` move. A file with no
   `page_id` stays, as on PGLite.
@@ -69,10 +70,10 @@ Each reads the typed arguments; the store never sees the statement.
 
 | Members | Served as |
 | --- | --- |
-| `listFileRowsForSlug`, `listAllFileRows`, `listFileRowsForVerify` | a scan of the `r 0x02` records ordered by `filename`, by `page_slug` then `filename` (nulls last), and by `storage_path`; 100, 100 and 1000 rows; `size_bytes` as a number, `metadata` as the object |
+| `listFileRowsForVerify` | a scan of the `r 0x02` records ordered by `storage_path`, 1000 rows (`files list` is the served `listFiles`); `size_bytes` as a number, `metadata` as the object |
 | `hasFileWithHash` | the record at the path and a compare of its `content_hash` |
-| `upsertCliFileRow`, `upsertRawFileRow`, `upsertSyncFileRow` | `upsertFile`'s write plus the metadata merge: the new keys over the old object (a stored value that is not an object reads as `{}`), then jsonb key order. The raw lane names `source_id`; the others take `default`. A repeat updates the hash, size and type only |
-| `upsertOpFileRow` | the same write; on a repeat the source and page change only when the new row names a page (`source_id` kept, `page_id` coalesced) |
+| `upsertCliFileRow`, `upsertRawFileRow`, `upsertSyncFileRow` | `upsertFile`'s write plus the metadata merge: the new keys over the old object (a stored value that is not an object reads as `{}`), then jsonb key order. The raw lane names `source_id`; the others take `default`. `upsertCliFileRow` and `upsertRawFileRow` bind the live page at `page_slug` in that source (`page_id`, as PGLite's `(SELECT id FROM pages WHERE source_id = .. AND slug = .. AND deleted_at IS NULL)`); `upsertSyncFileRow` binds none. A repeat updates the hash, size and type, and, when the row bound a page, takes the page's id and slug together (a row that binds none keeps its pair) |
+| `upsertOpFileRow` | the same write; the row names the page's slug as it is now, read by its id (a page renamed while the bytes uploaded is listed under its new slug), else the slug given; on a repeat the source, page id and slug change only when the new row names a page (`source_id` kept, `page_id` coalesced, `page_slug` kept otherwise) |
 | `registerFileRow` | insert, or refresh only when `page_slug`, `filename`, `source_id` and `page_id` all match (null equals null); false leaves the row alone |
 | `readFileOwner`, `claimFilePage`, `countFilesRegisteredElsewhere` | the record at the path; a source and page update that keeps the `r 0x03` page index in step; a count of 0 or 1 (a null filename never differs) |
 | `readPageIdInSource` | the page record by slug and source, soft-deleted pages included, as the statement did not filter them |

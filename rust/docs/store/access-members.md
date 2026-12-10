@@ -16,6 +16,26 @@ Keys (tag `x`, `keys::ACCESS_MEMBERS`):
 | `x 0x03 <group id> 0x00 <member id>` | empty | `access_group_members`, primary key `(group_id, member_id)` |
 | `x 0x04 <system> 0x00 <external id>` | link record: `member_id`, `created_at` | `access_member_links` (v286), primary key `(system, external_id)`; `access_member_links.rs` |
 
+Every sub-tag under `x`, `keys::ACCESS_MEMBERS`, and the file that owns it. `crates/gbrain-store/tests/key_registry.rs` fails when
+two record kinds declare one, so a new kind takes the next free byte (`0x0e`); never reuse a byte a format moved a kind off
+(`x 0x04` now holds links only, and a store of format 7 or older held the token secret there as well).
+
+| Sub-tag | Record kind | File |
+| --- | --- | --- |
+| `0x01` | access member | `access_members.rs` |
+| `0x02` | access group | `access_members.rs` |
+| `0x03` | access group member | `access_members.rs` |
+| `0x04` | access member link | `access_member_links.rs` |
+| `0x05` | shared-skill member | `shared_skill_members.rs` |
+| `0x06` | shared-skill delivery batch | `shared_skill_members.rs` |
+| `0x07` | shared-skill policy | `shared_skill_catalog.rs` |
+| `0x08` | shared-skill policy audit | `shared_skill_catalog.rs` |
+| `0x09` | shared-skill head | `shared_skill_catalog.rs` |
+| `0x0a` | shared-skill revision | `shared_skill_catalog.rs` |
+| `0x0b` | shared-skill revision lease | `shared_skill_catalog.rs` |
+| `0x0c` | shared-skill pack | `shared_skill_publication.rs` |
+| `0x0d` | shared-skill token secret (the record is exactly `x 0x0d`) | `shared_skill_members.rs` |
+
 Ids never hold NUL (the id check), so the members of one group are one prefix. A brain holds few members, so the email
 uniqueness check, the groups of one member and the enabled-member count scan the member and group-member prefixes;
 there is no reverse index.
@@ -35,6 +55,7 @@ there is no reverse index.
 | `readAccessMembers({ id } \| { email } \| { includeRemoved })` | `AccessMemberRow[]` by id, each with its group ids sorted; by email, every member that declares exactly it, removed or not, by id (the caller refuses an email several members declare) | `engine-sql/access-control.ts` `ACCESS_MEMBER_SQL` |
 | `readAccessGroupIds(ids)` | the ids that name an existing group, each once, in byte order | `engine-sql/access-control.ts` `AUDIENCE_GROUPS_SQL` (`SELECT id FROM access_groups WHERE id = ANY($1)`) |
 | `listActiveAccessMembers()` | the member ids neither disabled nor removed, by id | `engine-sql/write-misc.ts` |
+| `hasNonOwnerAccessHolder(ownerMemberId)` | whoami's `shared`: true when a member neither disabled nor removed has an id other than the owner, or a token not revoked or a client not deleted is bound to a member other than the owner; an empty owner counts every enabled member; one read snapshot (gbrain-store `jobs::credential_binding`, [access-tokens.md](access-tokens.md)). A seeded store that finds no such holder refuses with `invalid_state` (the seed copies no access members), so whoami reports `shared` as null there; a holder it does find still answers true | `engine-sql/write-misc.ts` `NON_OWNER_ACCESS_HOLDER_SQL` |
 | `readAccessMemberLink(system, externalId)` | `{ system, external_id, member_id, created_at }`, matched exactly, or null | `SELECT ... FROM access_member_links WHERE system = $1 AND external_id = $2` (`gbrain access member link\|unlink`) |
 | `readLinkedMember(system, externalId)` | `{ id, groups }` of the member the link names when it is neither disabled nor removed, groups in byte order; null otherwise | `SELECT m.id, array_agg(g.group_id ORDER BY g.group_id) ... FROM access_member_links l JOIN access_members m ... LEFT JOIN access_group_members g ... WHERE l.system = $1 AND l.external_id = $2 AND m.disabled_at IS NULL AND m.tombstoned_at IS NULL GROUP BY m.id` |
 | `insertAccessMemberLink(system, externalId, memberId)` | null | `INSERT INTO access_member_links (system, external_id, member_id) VALUES ($1, $2, $3)` |

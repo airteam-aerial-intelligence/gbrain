@@ -394,25 +394,59 @@ mod tests {
         //   the bound arm of `Store::write`); a rollback writes its counters forward on that same
         //   handle, so it opens no second one;
         // - this module's open-time scan, the keyword index
-        //   repair (`keyword/index_build.rs`, postings only);
+        //   repair (`keyword/index_build.rs`, postings only) and the open-time repair of the
+        //   derivation sweep records' source index (`page_body/purge_record.rs`, index keys only);
+        // - `owner_only_marks::mark_native_at_open`, which writes only the native-store marker and
+        //   the held record (meta keys, no page) when an existing store opens, and
+        //   `owner_only_marks::check_mirror_at_open`, which writes only the owner-only mirror marker
+        //   (a meta key, no page) when an existing seeded store opens;
+        // - `seed::mark_seeded_at_open`, which writes only the format record (a meta key, no page) when an
+        //   existing store that holds a seed manifest opens at the native number;
         // - the keyword test modules (`index_build/tests.rs`, `index_writer/tests.rs`), which are
         //   whole files under `#[cfg(test)]`;
+        // - `keyed_index/tests.rs`, a whole file under `#[cfg(test)]` that writes what a format-8
+        //   build leaves (no keyed entries) before the brain opens again;
+        // - `facts/owner_only_once_tests.rs`, a whole file under `#[cfg(test)]` whose counting record
+        //   file passes `begin_write` on to the store it wraps (the store still wraps that handle);
+        // - `page_body/purge_sweep/tests/upgrade.rs`, a whole file under `#[cfg(test)]` whose by-hand measurement
+        //   writes a large format-20 brain into a closed record file and runs the format upgrade on it, before any
+        //   store opens it (3 calls);
         // - `seed/v0_60_766_tests.rs`, a whole file under `#[cfg(test)]` that writes an older
         //   addon's records into an empty record file before any store opens it;
+        // - `seed/format_tests.rs`, a whole file under `#[cfg(test)]` that writes or deletes a store's format record
+        //   in a closed record file, as the previous build or a damaged file left it, before any store opens it,
+        //   and whose `CrashAfterFirstCommit` wraps a record store to stop after its first commit (6 calls and
+        //   definitions);
+        // - `seed/kept_class_tests.rs`, a whole file under `#[cfg(test)]` that builds damaged record files through redb
+        //   itself before any store opens them, and whose `CommitsBeforeTheWrite` wraps a record store to commit on it
+        //   just before the open's write (once, or a put and then a delete) and passes every call on, also the
+        //   exclusive write, whose `store_at_format` writes an older or a newer build's format record into a closed store, and
+        //   whose `foreign_file` writes a redb file with a table a record file never has, as a restore could put in place
+        //   (11 calls and definitions);
         // - `test_support.rs`'s `FaultyKv`, which wraps a record store in tests to make a write
-        //   transaction fail like a disk and passes every call on (4 calls and definitions).
+        //   transaction fail like a disk and passes every call on, and its `CountingKv`, which wraps a record
+        //   store in tests to count the reads of one record family and passes every call on (8 calls and
+        //   definitions).
         let allowed: &[(&str, usize)] = &[
             ("access_flag.rs", 1),
+            ("facts/owner_only_once_tests.rs", 2),
             ("fjall_kv.rs", 1),
+            ("keyed_index/tests.rs", 1),
             ("keyword/index_build.rs", 1),
             ("keyword/index_build/tests.rs", 1),
             ("keyword/index_writer/tests.rs", 2),
             ("kv.rs", 5),
             ("lib.rs", 4),
             ("occ_kv.rs", 4),
+            ("owner_only_marks.rs", 2),
+            ("page_body/purge_record.rs", 1),
+            ("page_body/purge_sweep/tests/upgrade.rs", 3),
             ("redb_kv.rs", 7),
+            ("seed.rs", 1),
+            ("seed/format_tests.rs", 6),
+            ("seed/kept_class_tests.rs", 11),
             ("seed/v0_60_766_tests.rs", 1),
-            ("test_support.rs", 4),
+            ("test_support.rs", 8),
             ("transactions.rs", 1),
         ];
         let opens = |c: &str| {
@@ -440,7 +474,8 @@ mod tests {
         assert_eq!(write.matches("write_chain(").count(), 2);
         let chain = &lib[lib.find("fn write_chain<T>").unwrap()..];
         let chain = &chain[..chain.find("\n}\n").unwrap()];
-        assert!(chain.contains("access_flag::FlaggingWriter(inner)"));
+        assert!(chain.contains("keyed_index::KeyedWriter::new(inner)"));
+        assert!(chain.contains("access_flag::FlaggingWriter(&mut keyed)"));
 
         // `bump_page_retrievals` writes with `Store::write`, never a raw handle.
         let ops = code("page_ops/retrievals.rs");

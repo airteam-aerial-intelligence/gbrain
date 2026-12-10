@@ -6,11 +6,12 @@
 import { type HybridRequest, applyIdentityBoosts, emitHybridMeta } from './request.ts';
 import type { LexicalArms } from './arms.ts';
 import { applyFeedbackStage } from '../feedback-boost.ts';
-import { type PostFusionOpts, RRF_K, rrfFusionWeighted, runPostFusionStages, stampContentFlags, stampUnverifiedExtractions } from '../hybrid.ts';
+import { type PostFusionOpts, PRE_FUSION_POOL_FLOOR, RRF_K, rrfFusionWeighted, runPostFusionStages, stampContentFlags, stampUnverifiedExtractions } from '../hybrid.ts';
 import { type RelationalEvidenceSlotDecision, ensureRelationalEvidenceSlot } from '../relational-recall.ts';
 import type { SearchResult } from '../../types.ts';
 import type { FusionListEntry } from '../fusion-lists.ts';
-import { applyAliasHop } from '../alias-hop.ts';
+import { subqueryMaxRrfFusion } from '../subquery-rrf.ts';
+import { applyAliasHopLookup, lookupAliasHop } from '../alias-hop.ts';
 import { applyExactLookupTier } from '../exact-lookup.ts';
 import { dedupResults, segmentRegions } from '../dedup.ts';
 import { enforceTokenBudget } from '../token-budget.ts';
@@ -18,14 +19,43 @@ import { isTimeoutError, pushDegraded, stampBudgetStage } from './degraded.ts';
 import { markKeywordHits, stampEvidence } from '../evidence.ts';
 import { applyEvidenceGate, gateFillRows } from '../decide-stage.ts';
 import { isKeywordSkippedAfterTimeout } from '../../postgres-engine/keyword-timeout-cache.ts';
-import { collapsePool, prioritize } from './rank.ts';
+import { aliasHopOptsWithHygiene, collapsePool, postCollapseStubPrior, prioritize, prioritizePostCollapse, recordFullQueryAliasHits } from './rank.ts';
 import { readGeneratedPages } from '../provenance-demotion.ts';
 import { warnOncePerProcess } from '../../utils.ts';
 import { hasCJK } from '../../cjk.ts';
+import { keywordTier, MATCHED_TERM_WEIGHT } from '../cjk-keyword-sql.ts';
 import { clampSearchLimit } from '../../engine.ts';
 import { searchLimitCap } from '../eval-pool-depth.ts';
 
 const pagesOf = (r: SearchResult) => [r.slug, ...(r.collapsed ?? []).map(c => c.slug), ...(r.redirect_to ? [r.redirect_to] : [])].map(slug => `${r.source_id ?? 'default'}:${slug}`);
+
+/**
+ * GST-4141: the CJK keyword arm's tiered rows score `MATCHED_TERM_WEIGHT * tier` plus a term-frequency part below one
+ * tier, so a full match outranks a partial one. The boost stages multiply the whole score, which let a recent partial
+ * match overtake an older full match, and as the pool grew with the offset a page moved across a page boundary and was
+ * returned twice. The stages now see only the part within the tier (each row's base_score keeps the arm's score); the
+ * tier is added back after them over that part squashed below one tier, so boosts reorder rows within a tier only.
+ * Null when the rows are not one tiered statement's own rows (a fused list carries rank scores and no tier).
+ */
+function separateKeywordTiers(rows: SearchResult[]): Map<SearchResult, number> | null {
+  const tiers = new Map<SearchResult, number>();
+  for (const r of rows) {
+    const tier = keywordTier(r);
+    if (tier === undefined) return null;
+    tiers.set(r, tier);
+  }
+  for (const r of rows) {
+    r.base_score ??= r.score;
+    r.score = Math.max(0, r.score - MATCHED_TERM_WEIGHT * tiers.get(r)!);
+  }
+  return tiers;
+}
+
+function rejoinKeywordTier(r: SearchResult, tier: number | undefined): number {
+  if (tier === undefined) return r.score;
+  const within = Math.max(0, r.score);
+  return MATCHED_TERM_WEIGHT * tier + (MATCHED_TERM_WEIGHT - 1) * within / (within + MATCHED_TERM_WEIGHT - 1);
+}
 
 /**
  * The keyless path's row stages, from the arms' rows to the pool the evidence
@@ -63,12 +93,28 @@ async function keylessRowStages(
     if (relationalList.length > 0) noEmbedLists.push({ list: relationalList, k: fk, arm: 'relational' });
     noEmbedResults = rrfFusionWeighted(noEmbedLists, ctBoost, opts?.explain === true || trace !== undefined);
   }
+  let pageBlock: Map<string, number> | undefined;
   if (noEmbedResults.length > 0) {
     const generatedRead = readGeneratedPages(engine, noEmbedResults);
+    const tiers = separateKeywordTiers(noEmbedResults);
+    // GST-4141: tiered rows are re-sorted one block of the arm's order (perArmPoolLimit's floor) at a time, so a deeper
+    // page, whose pool holds more blocks, ranks the earlier blocks exactly as a shallower page did: no page repeats.
+    const blockRows = Math.max(PRE_FUSION_POOL_FLOOR, resolvedMode.diverse_pool_depth);
+    const block = new Map(tiers ? noEmbedResults.map((r, i) => [r, Math.floor(i / blockRows)]) : []);
+    const blockOf = (r: SearchResult) => block.get(r) ?? 0;
+    if (tiers) {
+      pageBlock = new Map();
+      for (const [r, b] of block) if (!pageBlock.has(pagesOf(r)[0]!)) pageBlock.set(pagesOf(r)[0]!, b);
+    }
     await runPostFusionStages(engine, noEmbedResults, postFusionOpts, req.degraded);
     await applyIdentityBoosts(req, noEmbedResults, generatedRead);
-    noEmbedResults.sort((a, b) => b.score - a.score);
+    noEmbedResults.sort((a, b) => blockOf(a) - blockOf(b) || b.score - a.score);
     noEmbedResults = await applyFeedbackStage(engine, noEmbedResults, { reranked: false });
+    if (tiers) {
+      for (const r of noEmbedResults) r.score = rejoinKeywordTier(r, tiers.get(r));
+      // Stable: the feedback order holds within each tier of each block.
+      noEmbedResults.sort((a, b) => blockOf(a) - blockOf(b) || tiers.get(b)! - tiers.get(a)!);
+    }
   }
   // T3/T4 — alias hop + evidence stamp even without an embedding provider
   // (the named-thing fix is most valuable exactly when vector is unavailable).
@@ -77,12 +123,50 @@ async function keylessRowStages(
   const heldPages = new Set(held.flatMap(pagesOf));
   const own = (rows: SearchResult[]) => held.length ? rows.filter(r => !pagesOf(r).some(k => heldPages.has(k))) : rows;
   const pooled = held.length ? [...held, ...noEmbedResults] : noEmbedResults;
-  const noEmbedDeduped = prioritize(req, own(await collapsePool(req, dedupResults(pooled, { regions: await segmentRegions(engine, pooled) }))));
+  // Dedup, collapse and the priors re-sort by score; a stable sort puts each row back in its block. An identity row (the
+  // exact-lookup tier or the alias hop, which find it at any depth) stays ahead of every block.
+  const blockAt = (r: SearchResult) => r.exact_lookup || r.alias_hit || r.qualified_alias_hit ? -1 : pageBlock!.get(pagesOf(r)[0]!) ?? 0;
+  const inBlocks = (rows: SearchResult[]) => pageBlock ? rows.sort((a, b) => blockAt(a) - blockAt(b)) : rows;
+  const aliasLookup = await lookupAliasHop(engine, query, aliasHopOpts);
+  recordFullQueryAliasHits(req, aliasLookup);
+  const noEmbedDeduped = inBlocks(prioritize(req, own(await collapsePool(req, dedupResults(pooled, { regions: await segmentRegions(engine, pooled) })))));
   trace?.observe('deduped', noEmbedDeduped);
-  const noEmbedPreExact = await applyAliasHop(engine, noEmbedDeduped, query, aliasHopOpts);
+  const noEmbedPreExact = await applyAliasHopLookup(engine, noEmbedDeduped, aliasLookup, aliasHopOptsWithHygiene(req));
   // #1663 — structural exact-lookup tier (slug / exact-title identity).
   const noEmbedExact = own(await applyExactLookupTier(engine, noEmbedPreExact, query, exactLookupOpts));
-  const noEmbedHopped = own(await collapsePool(req, held.length ? [...held, ...noEmbedExact] : noEmbedExact));
+  const noEmbedCollapsed = own(await collapsePool(req, held.length ? [...held, ...noEmbedExact] : noEmbedExact));
+  let noEmbedHopped: SearchResult[];
+  if (pageBlock) {
+    // GST-4141: keep block-stable pagination intact across shallow and deep offsets.
+    // Non-stub identity rows lead in block -1; demoted identity stubs live in a dedicated
+    // offset-invariant block (0.5: after block 0 organic rows, before block 1 organic rows,
+    // ordered deterministically by source+slug) so a deeper offset fetching their organic
+    // block never moves them across blocks or repeats/skips neighboring rows.
+    const byBlock = new Map<number, SearchResult[]>();
+    const demotedIdentity: SearchResult[] = [];
+    for (const r of inBlocks(noEmbedCollapsed)) {
+      const isIdentity = !!(r.exact_lookup || r.alias_hit || r.qualified_alias_hit);
+      const stubPrior = isIdentity ? postCollapseStubPrior(req, r) : 1;
+      if (isIdentity && stubPrior < 1) {
+        const effectivePrior = r.rank_prior != null ? Math.min(r.rank_prior, stubPrior) : stubPrior;
+        demotedIdentity.push({ ...r, rank_prior: effectivePrior, score: r.score * effectivePrior });
+        continue;
+      }
+      const b = isIdentity ? -1 : (pageBlock.get(pagesOf(r)[0]!) ?? 0);
+      const list = byBlock.get(b);
+      if (list) list.push(r); else byBlock.set(b, [r]);
+    }
+    if (demotedIdentity.length > 0) {
+      demotedIdentity.sort((a, b) =>
+        (a.source_id ?? 'default').localeCompare(b.source_id ?? 'default') || a.slug.localeCompare(b.slug));
+      byBlock.set(0.5, demotedIdentity);
+    }
+    noEmbedHopped = [...byBlock.keys()]
+      .sort((a, b) => a - b)
+      .flatMap(b => (b < 0 || b === 0.5 ? byBlock.get(b)! : prioritizePostCollapse(req, byBlock.get(b)!)));
+  } else {
+    noEmbedHopped = prioritizePostCollapse(req, noEmbedCollapsed);
+  }
   stampEvidence(noEmbedHopped, { cosineFloor: resolvedMode.evidence_cosine_floor });
   return noEmbedHopped;
 }
@@ -244,7 +328,7 @@ export async function searchWithoutEmbeddings(
 /** Every vector arm came back empty or failed: keyword fallback. */
 export async function searchVectorFallback(
   req: HybridRequest,
-  { earlyModality, keywordResults, titleResults, exactLookupOpts }: LexicalArms,
+  { earlyModality, keywordResults, titleResults, subqueryKeywordArms, exactLookupOpts }: LexicalArms,
   relationalList: SearchResult[],
   postFusionOpts: PostFusionOpts,
 ): Promise<SearchResult[]> {
@@ -258,7 +342,8 @@ export async function searchVectorFallback(
   // here too (same rationale as the no-embedding-provider path — D1).
   // issue #160: stamp unverified stubs BEFORE fusion (see the
   // no-embedding-provider path for rationale).
-  await stampUnverifiedExtractions(engine, [...keywordResults, ...titleResults, ...relationalList], opts);
+  const subqueryLexRows = subqueryKeywordArms?.flatMap((a) => a.list) ?? [];
+  await stampUnverifiedExtractions(engine, [...keywordResults, ...subqueryLexRows, ...titleResults, ...relationalList], opts);
   let fallbackResults = keywordResults;
   const trace = opts?.explainTarget;
   if (trace) {
@@ -266,7 +351,24 @@ export async function searchVectorFallback(
     trace.observe('arm:title', titleResults);
     trace.observe('arm:relational', relationalList);
   }
-  if (relationalList.length > 0 || titleResults.length > 0) {
+  if (resolvedMode.subquery_fusion === 'max_rrf' && subqueryKeywordArms && subqueryKeywordArms.length > 0) {
+    const fk = opts?.rrfK ?? RRF_K;
+    fallbackResults = subqueryMaxRrfFusion({
+      arms: [],
+      keywordFusionList: keywordResults,
+      titleFusionList: titleResults,
+      relationalList,
+      subqueryKeywordArms,
+      includeRelational: relationalList.length > 0,
+      ks: { vectorK: fk, textRrfK: fk, imageRrfK: fk, keywordK: fk, baseRrfK: fk },
+      knobs: {
+        expansionVariantBudget: resolvedMode.expansion_variant_budget,
+        keywordArmConfidenceFloor: resolvedMode.keyword_arm_confidence_floor,
+      },
+      applyBoost: ctBoost,
+      attribute: opts?.explain === true || trace !== undefined,
+    }).results;
+  } else if (relationalList.length > 0 || titleResults.length > 0) {
     const fk = opts?.rrfK ?? RRF_K;
     const fallbackLists: FusionListEntry[] = [{ list: keywordResults, k: fk, arm: 'keyword' }];
     if (titleResults.length > 0) fallbackLists.push({ list: titleResults, k: fk, arm: 'title' });
@@ -281,11 +383,13 @@ export async function searchVectorFallback(
     fallbackResults = await applyFeedbackStage(engine, fallbackResults, { reranked: false });
   }
   trace?.observe('fused', fallbackResults);
+  const aliasLookup = await lookupAliasHop(engine, query, aliasHopOpts);
+  recordFullQueryAliasHits(req, aliasLookup);
   const kwDeduped = prioritize(req, await collapsePool(req, dedupResults(fallbackResults, { regions: await segmentRegions(engine, fallbackResults) })));
   trace?.observe('deduped', kwDeduped);
-  const kwPreExact = await applyAliasHop(engine, kwDeduped, query, aliasHopOpts);
+  const kwPreExact = await applyAliasHopLookup(engine, kwDeduped, aliasLookup, aliasHopOptsWithHygiene(req));
   // #1663 — structural exact-lookup tier (slug / exact-title identity).
-  const kwHopped = await collapsePool(req, await applyExactLookupTier(engine, kwPreExact, query, exactLookupOpts));
+  const kwHopped = prioritizePostCollapse(req, await collapsePool(req, await applyExactLookupTier(engine, kwPreExact, query, exactLookupOpts)));
   stampEvidence(kwHopped, { cosineFloor: resolvedMode.evidence_cosine_floor });
   // System One S3 evidence gate (no-op when the slot is off), at the fused path's position.
   const kwGated = await applyEvidenceGate(req.decide, query, kwHopped);
@@ -310,7 +414,7 @@ export async function searchVectorFallback(
   // WP2/T3 — the embed/vector failure that emptied vectorArms already
   // pushed its stage above; add the keyword-arm outcome (skipped-by-
   // modality is not a keyword miss, hence the image gate).
-  if (keywordResults.length === 0 && earlyModality !== 'image') {
+  if (keywordResults.length === 0 && subqueryLexRows.length === 0 && earlyModality !== 'image') {
     pushDegraded(degraded, 'keyword_zero');
   }
   stampBudgetStage(degraded, kwBudgetMeta);

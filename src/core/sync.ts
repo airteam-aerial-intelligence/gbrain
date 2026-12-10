@@ -65,6 +65,8 @@ interface SyncableOptions {
    * and isn't waivable.
    */
   includeHidden?: string[];
+  /** Optional mapper from Git-root-relative path to source-scope-relative path for pruned-dir classification. */
+  scopeRel?: (path: string) => string;
   /**
    * Whether a path named like scaffolding (`isSyncMetafile`) is imported as a page all the same: a caller's
    * `metafilePagePredicate` (`sync-metafile-pages.ts`), which reads the file's head under the brain's
@@ -344,10 +346,32 @@ function globToRegex(pattern: string): RegExp {
   return new RegExp(regex);
 }
 
+const GLOB_REGEX_CACHE_MAX = 4096;
+const globRegexCache = new Map<string, RegExp>();
+const globRegexKeys: string[] = [];
+let globRegexEvictState = 0x9e3779b9;
+
+function cachedGlobToRegex(pattern: string): RegExp {
+  const cached = globRegexCache.get(pattern);
+  if (cached) return cached;
+  const compiled = globToRegex(pattern);
+  if (globRegexCache.size >= GLOB_REGEX_CACHE_MAX) {
+    globRegexEvictState = (Math.imul(globRegexEvictState, 1664525) + 1013904223) >>> 0;
+    const slot = (globRegexEvictState >>> 20) & (GLOB_REGEX_CACHE_MAX - 1);
+    const evicted = globRegexKeys[slot];
+    if (evicted !== undefined) globRegexCache.delete(evicted);
+    globRegexKeys[slot] = pattern;
+  } else {
+    globRegexKeys.push(pattern);
+  }
+  globRegexCache.set(pattern, compiled);
+  return compiled;
+}
+
 export function matchesAnyGlob(path: string, patterns?: string[]): boolean {
   if (!patterns || patterns.length === 0) return false;
   const normalized = path.replace(/\\/g, '/');
-  return patterns.some((pattern) => globToRegex(pattern).test(normalized));
+  return patterns.some((pattern) => cachedGlobToRegex(pattern).test(normalized));
 }
 
 /**
@@ -464,12 +488,29 @@ export function pruneDir(name: string, parentDir?: string): boolean {
  * git-listing fast path this function guards, so the gap is scoped to
  * importing a bare (non-git) directory.
  */
-export function isPathPruned(path: string, includeHidden?: string[]): boolean {
+/**
+ * True when `path` is under an underscore-prefixed retired/staging folder or
+ * stub inside `atoms/` (`atoms/_culled/...`, `atoms/_merged/...`,
+ * `atoms/_review/...`, `atoms/_extraction-2026-04-01.md`,
+ * `atoms/2026-04-01/_culled/...`). Non-leading underscores (`atoms/my_atom.md`)
+ * and underscore paths outside `atoms/` (`people/_draft.md`) are unaffected.
+ */
+export function isRetiredAtomPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normalized.startsWith('atoms/')) return false;
+  return normalized.slice('atoms/'.length).split('/').some((seg) => seg.startsWith('_'));
+}
+
+export function isPathPruned(path: string, includeHidden?: string[], rawPath?: string): boolean {
   const segments = path.split('/');
   if (segments.some((seg) => PRUNE_DIR_NAMES.has(seg) || seg === OWNED_FOLDER_ROOT || seg.endsWith('.raw'))) return true;
-  const dotPruned = segments.some((seg) => seg.startsWith('.'));
-  if (!dotPruned) return false;
-  return !(includeHidden && includeHidden.length > 0 && matchesAnyGlob(path, includeHidden));
+  const hiddenPruned = segments.some((seg) => seg.startsWith('.')) || isRetiredAtomPath(path);
+  if (!hiddenPruned) return false;
+  if (!includeHidden || includeHidden.length === 0) return true;
+  return !(
+    matchesAnyGlob(path, includeHidden)
+    || (rawPath !== undefined && rawPath !== path && matchesAnyGlob(rawPath, includeHidden))
+  );
 }
 
 /**
@@ -669,7 +710,7 @@ function classifySync(path: string, opts: SyncableOptions = {}): SyncableReason 
   // vendor/generated trees (`node_modules/`, `vendor/`, …) at any depth.
   // `opts.includeHidden` can waive the leading-dot part of this — see
   // `isPathPruned`'s doc comment for exactly what is and isn't waivable.
-  if (isPathPruned(path, opts.includeHidden)) return 'pruned-dir';
+  if (isPathPruned(opts.scopeRel ? opts.scopeRel(path) : path, opts.includeHidden, path)) return 'pruned-dir';
 
   // Skip meta files that aren't pages (a typed nested one is a page when the caller's predicate says so)
   if (isSyncMetafile(path) && !opts.metafilePage?.(path)) return 'metafile';

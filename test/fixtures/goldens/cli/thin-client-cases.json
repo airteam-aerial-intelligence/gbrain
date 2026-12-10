@@ -12,7 +12,7 @@
         "gbrain mcp verify --client ID --harness ID --url URL --credentials-file FILE [--delegate]",
         "gbrain mcp admin --help",
         "gbrain mcp adapters | profiles",
-        "gbrain mcp expose [--port N] [--funnel] [--surface verbs|starter|full] [--enable-dcr] [--no-tailscale] [--no-service] [--no-install] [--force] [--dry-run] [--yes] [--json]",
+        "gbrain mcp expose [--port N] [--funnel] [--surface verbs|core|starter|full] [--enable-dcr] [--no-tailscale] [--no-service] [--no-install] [--force] [--dry-run] [--yes] [--json]",
         "gbrain mcp expose --status [--json]",
         "gbrain mcp expose --remove [--yes] [--json]",
         "",
@@ -937,6 +937,16 @@
       "stderr": [
         "Error [requires_local_engine]: `gbrain guests` requires a local engine. This install is a thin client of http://127.0.0.1:1/mcp.",
         "Fix: gbrain guests",
+        "Docs: https://github.com/garrytan/gbrain/blob/master/docs/guides/error-codes.md#requires_local_engine"
+      ],
+      "stdout": []
+    },
+    {
+      "argv": "people",
+      "exitCode": 1,
+      "stderr": [
+        "Error [requires_local_engine]: `gbrain people` requires a local engine. This install is a thin client of http://127.0.0.1:1/mcp.",
+        "Fix: gbrain people",
         "Docs: https://github.com/garrytan/gbrain/blob/master/docs/guides/error-codes.md#requires_local_engine"
       ],
       "stdout": []

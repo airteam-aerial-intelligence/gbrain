@@ -1,6 +1,6 @@
 //! Jobs: the credential binding members over `access_tokens` and `oauth_clients` (the binding read and writes, the
-//! live credential read of readLiveMember and readMayActFor, readAccessCredentials and the two write grant reads;
-//! rust/docs/store/access-tokens.md, oauth-clients.md).
+//! live credential read of readLiveMember and readMayActFor, readAccessCredentials, the two write grant reads and
+//! hasNonOwnerAccessHolder, whoami's `shared` read; rust/docs/store/access-tokens.md, oauth-clients.md).
 
 use gbrain_store::jobs::{CredentialBinding, CredentialKind, CredentialLookup};
 use napi::Env;
@@ -70,6 +70,30 @@ impl Brain {
         self.run(env, move |s| s.read_live_credential(&via, &key))
     }
 
+    /// `listCredentialMemberBindings(names)`: `[{ name, member_id }]` of the live tokens and clients named.
+    #[napi]
+    pub fn list_credential_member_bindings<'env>(
+        &self,
+        env: &'env Env,
+        names: Vec<String>,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| s.list_credential_member_bindings(&names))
+    }
+
+    /// `readAccessTokenAttest(id)` and `readOauthClientAttest(clientId)`: the attest row of the token or client
+    /// (revoked or deleted too), or null.
+    #[napi]
+    pub fn read_credential_attest<'env>(
+        &self,
+        env: &'env Env,
+        target_kind: String,
+        id: String,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            s.read_credential_attest(kind(target_kind)?, &id)
+        })
+    }
+
     /// `readAccessCredentials(by)`: `[{ kind, id, name }]`.
     #[napi]
     pub fn read_access_credentials<'env>(
@@ -81,6 +105,16 @@ impl Brain {
             let by: CredentialLookup = required(by, "readAccessCredentials by")?;
             s.read_access_credentials(&by)
         })
+    }
+
+    /// `listOwnerCredentialRows(memberId)`: `[{ kind, id, name, row }]`.
+    #[napi]
+    pub fn list_owner_credential_rows<'env>(
+        &self,
+        env: &'env Env,
+        member_id: String,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| s.list_owner_credential_rows(&member_id))
     }
 
     /// `readOAuthClientWriteGrant(clientId)`: the client's write grant columns, or null.
@@ -101,5 +135,18 @@ impl Brain {
         token_id: String,
     ) -> napi::Result<Object<'env>> {
         self.run(env, move |s| s.read_access_token_write_grant(&token_id))
+    }
+
+    /// `hasNonOwnerAccessHolder(ownerMemberId)`: whether an enabled member other than the owner, or a live token or
+    /// OAuth client bound to one, exists (whoami's `shared`).
+    #[napi]
+    pub fn has_non_owner_access_holder<'env>(
+        &self,
+        env: &'env Env,
+        owner_member_id: String,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            s.has_non_owner_access_holder(&owner_member_id)
+        })
     }
 }
