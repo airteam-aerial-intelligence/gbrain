@@ -8291,6 +8291,7 @@
           "delegatedSlugPrefixes?: string[] | null | undefined",
           "effectiveSurface?: \"core\" | \"verbs\" | \"starter\" | \"full\" | undefined",
           "expiresAt?: number | undefined",
+          "externalIdentity?: { issuer: string; subject: string; actor: string; email?: string; name?: string; matchedGroup: string; } | undefined",
           "fenceProjectionDegraded?: boolean | undefined",
           "grantProfile?: string | null | undefined",
           "grantProjectionDegraded?: boolean | undefined",

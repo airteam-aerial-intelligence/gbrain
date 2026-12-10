@@ -2413,7 +2413,18 @@ CREATE TABLE public."chat_usage_log" (
   output_tokens integer DEFAULT 0 NOT NULL,
   cache_read_tokens integer DEFAULT 0 NOT NULL,
   cache_write_tokens integer DEFAULT 0 NOT NULL,
-  cost_usd double precision
+  cost_usd double precision,
+  kind text,
+  operation text,
+  job_id bigint,
+  job_name text,
+  op text,
+  caller text,
+  cli_command text,
+  latency_ms integer,
+  outcome text,
+  transport text,
+  error_class text
 );
 
 CREATE TABLE public."chronicle_judge_reservations" (
@@ -6487,6 +6498,8 @@ CREATE INDEX idx_access_tokens_hash ON public.access_tokens USING btree (token_h
 CREATE INDEX idx_budget_reservations_expires ON public.budget_reservations USING btree (expires_at) WHERE (status = 'held'::text);
 
 CREATE INDEX idx_chat_usage_log_created ON public.chat_usage_log USING btree (created_at);
+
+CREATE INDEX idx_chat_usage_log_job ON public.chat_usage_log USING btree (job_id) WHERE (job_id IS NOT NULL);
 
 CREATE INDEX idx_chat_usage_log_model ON public.chat_usage_log USING btree (model, created_at);
 
