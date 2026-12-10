@@ -1307,7 +1307,6 @@ src/core/policy/post-spool.ts	fs_import	1	W7: filesystem boundary moves to the l
 src/core/policy/store.ts	load_config	1	W6: settings plane out of the core (GST-3824 L1: the trusted local write context of a policy command)
 src/core/rules/admission.ts	als_store	1	W2: engine scope (decision E) replaces ad hoc async context (GST-3827 C2: the rule-writer scope of the correct verb and gbrain rules)
 src/core/rules/correct.ts	load_config	1	W6: settings plane out of the core (GST-3827 C2: the trusted local write context of gbrain rules approve and retire, as in policy/store.ts)
-src/core/setup/brain-first-upgrade-notice.ts	fs_import	1	W7: filesystem boundary moves to the local app (GST-3824 L1: rewrites installed brain-first blocks when the policy line setting changes)
 src/core/notifications/config.ts	process_env	1	W6: settings plane out of the core (GBRAIN_NOTIFY_SINKS, the environment twin of notify.sinks)
 src/core/notifications/outbox.ts	module_collection	1	per-engine memo that the outbox table exists (fork-only idempotent DDL; upstream carries a migration)
 src/core/notifications/sinks/webhook.ts	process_env	2	W6: the webhook URL and signing secret come from the environment variables the sink config names (credentials never live in config)
