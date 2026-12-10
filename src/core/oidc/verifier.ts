@@ -42,10 +42,21 @@ function names(value: unknown): string[] {
   return [];
 }
 
+// `*` matches any run of characters. Matched left to right without a regex: linear in the key, so a claim key
+// from a token cannot make a configured pattern backtrack.
 function keyMatches(pattern: string, key: string): boolean {
   if (!pattern.includes('*')) return pattern === key;
-  const re = new RegExp(`^${pattern.split('*').map(s => s.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*')}$`);
-  return re.test(key);
+  const parts = pattern.split('*');
+  const first = parts[0]!, last = parts[parts.length - 1]!;
+  if (key.length < first.length + last.length || !key.startsWith(first) || !key.endsWith(last)) return false;
+  let pos = first.length;
+  const end = key.length - last.length;
+  for (const part of parts.slice(1, -1)) {
+    const at = key.indexOf(part, pos);
+    if (at < 0 || at + part.length > end) return false;
+    pos = at + part.length;
+  }
+  return true;
 }
 
 /**
