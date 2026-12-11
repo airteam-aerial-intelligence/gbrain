@@ -108,7 +108,7 @@ describe('POST /mcp dispatch context', () => {
     const { opts } = calls[0];
     expect(Object.keys(opts).sort()).toEqual(FULL_SURFACE_KEYS);
     expect(opts.remote).toBe(true);
-    expect(opts.endUserHeader).toBeNull(); // no header sent: nothing to declare
+    expect(opts.endUserHeader ?? null).toBeNull(); // no header sent: nothing to declare (Express gives undefined, fetch null)
     expect(typeof opts.notifyToolListChanged).toBe('function');
     expect(opts.config?.eval?.capture).toBe(false);
     // #6696 (A5): a remote MCP write is interactive, so the background pause line never refuses it.

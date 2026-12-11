@@ -122,11 +122,6 @@ op	file_upload_begin	no_canonical_write	Opens a staged remote upload: a pending 
 op	file_upload_part	no_canonical_write	Appends bytes to a staged remote upload object under the upload root (Airteam fork).
 op	file_upload_abort	no_canonical_write	Deletes a staged remote upload and its pending row; no page, fact, take or link (Airteam fork).
 op	file_upload_commit	no_canonical_write	Stores the object and its files row; the optional image page import is importImageFile, which refuses direct imports on a managed brain (assertUnmanagedCanonicalWriter), and the image_of link is written only after that import succeeded.
-op	takes_proposal_accept	coordinator	Promotes the proposal through the coordinated takes_add mutation, run as the caller (submitPageMutation takes intent).
-op	takes_proposal_reject	no_canonical_write	Marks the take_proposals row rejected; writes no take, page or fence.
-op	notify_backfill	no_canonical_write	Enqueues notification outbox rows for past events; the outbox is not a canonical table.
-op	notify_drain	no_canonical_write	Delivers queued notification outbox rows to their sinks and records the attempt on the outbox row.
-op	notify_retry	no_canonical_write	Re-queues failed notification outbox rows; the outbox is not a canonical table.
 op	initiative_start	coordinator	Creates the initiative page through initiatives/store.ts, which publishes with submitPageMutation.
 op	initiative_bind_slack	coordinator	Updates the initiative page frontmatter (slack_channels) through store.updatePage, which publishes with submitPageMutation.
 op	finish_initiative	coordinator	Flips the initiative page status through store.updatePage (submitPageMutation), then queues the initiative-finish job, whose page and fact writes go through the store and remember/forget_fact.

@@ -511,7 +511,8 @@ describe('runCycle — yieldBetweenPhases hook', () => {
     // #2653: 23 phases (+drift). #5876: 24 (+chronicle). GBRA-40 Lane D: 25 (+facts_drain). Temporal typed edges: 26 (+edge_contradictions). C4: 27 (+standing_questions).
     // #6188: 28 (+fence_repair). #6377: 29 (+content_repair). #6865: 30 (+unindexed_files).
     // GBRA-216: 31 (+claim_conflicts). GBRA-438: 32 (+bookkeeping_gc). Nightly learning PR 1: 33 (+learning_derive). #9906: 34 (+synthesize_people).
-    expect(report.phases.length).toBe(34);
+    // Airteam fork: 35 (+ideas).
+    expect(report.phases.length).toBe(35);
   });
 });
 
