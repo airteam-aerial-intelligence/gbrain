@@ -161,7 +161,7 @@ const AST_TO_RUNTIME: Array<[RegExp, string]> = [
   [/^express\.static\(/, 'serveStatic'],
   [/^cors\(/, 'corsMiddleware'],
   [/^requireAdmin$/, 'requireAdmin'],
-  [/^(ccRateLimiter|adminLimits\.(total|failures|consent)|ingestRateLimiter|githubWebhookLimiter)$/, 'rateLimit'],
+  [/^(ccRateLimiter|adminLimits\.(total|failures|consent)|ingestRateLimiter|githubWebhookLimiter|limiter)$/, 'rateLimit'],
   [/^authRouter$/, 'router'],
   [/^mcpForegroundMiddleware$/, 'mcpForegroundMiddleware'],
   [/^(<inline>|ipLimit|tokenLimit|mountOAuthCorsGate\(.*|metricsTrackingMiddleware\(.*|withBearerScopeHint\(.*|requireBearerAuth\(.*)$/, '<anonymous>'],
