@@ -2,7 +2,7 @@
 //! `pages.salience_touched_at` columns of the PGLite engine, and the reads that rank pages by them.
 //!
 //! Members: batchLoadEmotionalInputs, setEmotionalWeightBatch, getRecentSalience,
-//! getSalienceScores.
+//! getSalienceScores, countZeroWeightWithTakes (`salience/health.rs`).
 //!
 //! Keys (every record starts with `keys::SALIENCE`, `s`):
 //! - `s <page id u64 BE>` -> `SalienceRecord` (JSON): the page's weight and the time it last
@@ -20,16 +20,20 @@
 use crate::env::iso;
 use crate::error::{CONSTRAINT_VIOLATION, Result, StoreError};
 use crate::facts::{OwnerOnlyCache, PrivacyPolicy};
-use crate::kv::{KvRead, KvWrite};
+use crate::generations::needs_rederive::{is_marked, page_marked};
+use crate::kv::{KvRead, KvWrite, scan_prefix};
 use crate::links::no_nul;
 use crate::page_columns::PageColumns;
 use crate::pages::{PageRecord, all_pages, read_page};
 use crate::sources::read_source;
-use crate::takes::{TakeRecord, page_takes, real, real_out};
+use crate::takes::{TakeRecord, all_takes, page_takes, real, real_out};
+use crate::trust::{TrustPolicy, TrustTier};
 use crate::{Store, get_json, keys, put_json};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+mod health;
 
 /// What is stored for a page whose weight was ever set.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -42,6 +46,21 @@ fn key(page_id: u64) -> Vec<u8> {
     keys::id_key(keys::SALIENCE, &[page_id])
 }
 
+/// The shadow seed (`seed.rs`): stores a page's `emotional_weight` and `salience_touched_at` as
+/// another engine holds them.
+pub(crate) fn seed_record(
+    tx: &mut dyn KvWrite,
+    page_id: u64,
+    emotional_weight: f32,
+    touched_at_us: i64,
+) -> Result<()> {
+    let record = SalienceRecord {
+        emotional_weight,
+        touched_at_us,
+    };
+    put_json(tx, &key(page_id), &record)
+}
+
 fn record(read: &dyn KvRead, page_id: u64) -> Result<Option<SalienceRecord>> {
     get_json(read, &key(page_id))
 }
@@ -51,6 +70,18 @@ pub(crate) fn remove_page_rows(tx: &mut dyn KvWrite, page: &PageRecord) -> Resul
     tx.delete(&key(page.id))
 }
 
+/// Resets a page's cached `emotional_weight` to `0.0` without moving `salience_touched_at`,
+/// matching SQL `markNeedsRederive` when a take on that page is marked (#10924).
+pub(crate) fn clear_emotional_weight(tx: &mut dyn KvWrite, page_id: u64) -> Result<()> {
+    if let Some(mut rec) = record(&*tx, page_id)?
+        && rec.emotional_weight != 0.0
+    {
+        rec.emotional_weight = 0.0;
+        put_json(tx, &key(page_id), &rec)?;
+    }
+    Ok(())
+}
+
 /// Adds `emotional_weight` and `salience_touched_at` to a page that has a record. A page without
 /// one reads its `PAGE_ROW_DEFAULTS` values (weight 0, no touch time), as the column defaults do.
 pub(crate) fn page_columns(
@@ -58,16 +89,33 @@ pub(crate) fn page_columns(
     page: &PageRecord,
     columns: &mut PageColumns,
 ) -> Result<()> {
-    if let Some(rec) = record(read, page.id)? {
+    if !page_has_marked_take(read, page.id)?
+        && let Some(rec) = record(read, page.id)?
+    {
         columns.set("emotional_weight", json!(real_out(rec.emotional_weight)));
         columns.set("salience_touched_at", json!(iso(rec.touched_at_us)));
     }
     Ok(())
 }
 
+/// True when `page_id` owns any take row marked in `needs_rederive` (`pageHasMarkedTakeSql`).
+/// Keeps cached `emotional_weight` and `salience_touched_at` hidden even if an in-flight
+/// recomputation writes stale weight back after the mark commits (#10924).
+fn page_has_marked_take(read: &dyn KvRead, page_id: u64) -> Result<bool> {
+    for t in page_takes(read, page_id)? {
+        if is_marked(read, "takes", t.id)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The `emotional_weight` a page reads, as `page_columns` reports it: the stored weight, else the
 /// column default 0. The `'salience'` order of `listEnrichCandidates` sorts on it.
 pub(crate) fn emotional_weight(read: &dyn KvRead, page_id: u64) -> Result<f64> {
+    if page_has_marked_take(read, page_id)? {
+        return Ok(0.0);
+    }
     Ok(real_out(weight_of(record(read, page_id)?)))
 }
 
@@ -140,6 +188,9 @@ pub struct RecentSalienceOptions {
     #[serde(default)]
     pub holders: Option<Vec<Option<String>>>,
     pub recency: Recency,
+    /// `excludePrivate`: the page policy (`facts/privacy.rs` `page_hidden`); null reads every page.
+    #[serde(default)]
+    pub exclude_private: Option<PrivacyPolicy>,
 }
 
 /// A page reference of `getSalienceScores`.
@@ -163,10 +214,29 @@ pub struct SalienceScoresInput {
     /// applies them whenever a read policy is passed.
     #[serde(default)]
     pub live: bool,
-    /// `excludePrivate`: the page policy `pageReadFilter` adds, as `facts/privacy.rs`
-    /// `page_hidden` reads it; null hides nothing.
+    /// `excludePrivate`: the page policy (`facts/privacy.rs` `page_hidden`); null reads every page.
     #[serde(default)]
     pub exclude_private: Option<PrivacyPolicy>,
+    /// `minTrust`: `pageEligibleSql`'s trust floor over the page's stored tier; null sets none.
+    #[serde(default)]
+    pub min_trust: Option<String>,
+    /// `suppressFlagged`: drop a page `activationSuppressedSql` flags (`trust::TrustPolicy`).
+    #[serde(default)]
+    pub suppress_flagged: bool,
+}
+
+/// Whether the read's `excludePrivate` policy hides `page`. `owner_only` holds the owner-only
+/// sources, read once per read on the first page it judges.
+fn private_hidden(
+    owner_only: &mut OwnerOnlyCache,
+    read: &dyn KvRead,
+    page: &PageRecord,
+    policy: &Option<PrivacyPolicy>,
+) -> Result<bool> {
+    match policy {
+        Some(policy) => owner_only.page_hidden(read, page, policy),
+        None => Ok(false),
+    }
 }
 
 fn listed(list: &Option<Vec<Option<String>>>, value: &str) -> bool {
@@ -207,16 +277,20 @@ impl Live<'_> {
     }
 }
 
-/// The page's active takes the read counts.
+/// The page's active takes the read counts. A take marked in `needs_rederive` is not one
+/// (`rederiveHiddenSql('takes', 't')` on the SQL join; the read has already left out a marked page).
 fn counted_takes(
     read: &dyn KvRead,
     page_id: u64,
     holders: &Option<Vec<Option<String>>>,
 ) -> Result<Vec<TakeRecord>> {
-    Ok(page_takes(read, page_id)?
-        .into_iter()
-        .filter(|t| t.active && listed(holders, &t.holder))
-        .collect())
+    let mut counted = Vec::new();
+    for take in page_takes(read, page_id)? {
+        if take.active && listed(holders, &take.holder) && !is_marked(read, "takes", take.id)? {
+            counted.push(take);
+        }
+    }
+    Ok(counted)
 }
 
 impl Store {
@@ -234,16 +308,16 @@ impl Store {
                 continue;
             }
             let tags: BTreeSet<&str> = page.tags.iter().map(String::as_str).collect();
-            let takes: Vec<Value> = page_takes(&*read, page.id)?
-                .into_iter()
-                .filter(|t| t.active)
-                .map(|t| {
-                    json!({
+            let mut takes = Vec::new();
+            for t in page_takes(&*read, page.id)? {
+                if t.active && !crate::generations::take_hidden_by_rederive(&*read, t.id, page.id)?
+                {
+                    takes.push(json!({
                         "holder": t.holder, "weight": real_out(t.weight), "kind": t.kind,
                         "active": t.active,
-                    })
-                })
-                .collect();
+                    }));
+                }
+            }
             out.push(json!({
                 "slug": page.slug, "source_id": page.source_id, "tags": tags, "takes": takes,
             }));
@@ -271,7 +345,7 @@ impl Store {
             let now = self.env.now_micros();
             let mut seen = HashSet::new();
             let mut changed = 0;
-            for (row, weight) in rows.iter().zip(weights) {
+            for (row, weight) in rows.iter().zip(weights.iter().cloned()) {
                 let Some(page) = read_page(tx, &row.source_id, &row.slug)? else {
                     continue;
                 };
@@ -311,6 +385,7 @@ impl Store {
             read: &*read,
             archived: HashMap::new(),
         };
+        let mut owner_only = OwnerOnlyCache::default();
         let mut rows: Vec<(f64, PageRecord, Value)> = Vec::new();
         for page in all_pages(&*read)? {
             if opts
@@ -320,10 +395,12 @@ impl Store {
                 || (opts.exclude_briefings && page.slug.starts_with("briefings/"))
                 || !listed(&opts.source_ids, &page.source_id)
                 || !live.passes(&page)?
+                || page_marked(&*read, page.id)?
+                || private_hidden(&mut owner_only, &*read, &page, &opts.exclude_private)?
             {
                 continue;
             }
-            let rec = if restricted {
+            let rec = if restricted || page_has_marked_take(&*read, page.id)? {
                 None
             } else {
                 record(&*read, page.id)?
@@ -375,6 +452,7 @@ impl Store {
     pub fn get_salience_scores(&self, input: &SalienceScoresInput) -> Result<Vec<Value>> {
         let restricted = input.holders.is_some();
         let read = self.read()?;
+        let trust = TrustPolicy::parse(input.min_trust.as_deref(), input.suppress_flagged)?;
         let mut live = Live {
             read: &*read,
             archived: HashMap::new(),
@@ -389,16 +467,19 @@ impl Store {
             if !seen.insert(page.id)
                 || !listed(&input.source_ids, &page.source_id)
                 || (input.live && !live.passes(&page)?)
-            {
-                continue;
-            }
-            if let Some(policy) = &input.exclude_private
-                && owner_only.page_hidden(&*read, &page, policy)?
+                || page_marked(&*read, page.id)?
+                || private_hidden(&mut owner_only, &*read, &page, &input.exclude_private)?
+                || !trust.admits(
+                    &*read,
+                    "pages",
+                    page.id,
+                    TrustTier::stored(page.trust_tier.as_deref()),
+                )?
             {
                 continue;
             }
             let count = counted_takes(&*read, page.id, &input.holders)?.len();
-            let emotional = if restricted {
+            let emotional = if restricted || page_has_marked_take(&*read, page.id)? {
                 0.0
             } else {
                 f64::from(weight_of(record(&*read, page.id)?)) * 5.0

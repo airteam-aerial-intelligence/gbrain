@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { assertModelAllowed, DeniedModelError } from './model-deny.ts';
 
 export interface AIInvocation {
   operation: string;
@@ -9,6 +10,15 @@ export interface AIInvocation {
   cacheWriteTtl?: '5m' | '1h';
   /** The input tokens the request is estimated at, for meters when the provider reports no usage. */
   estimatedInputTokens?: number;
+  /** `batch`: the call is an Anthropic batch, billed at the batch rate (model-pricing.ts pricingForRoute). */
+  route?: 'batch';
+  /** Called once the guards admit the call, with the ids of the spend-meter holds they took (mcp_spend_reservations). */
+  onAdmitted?: (reservationIds: readonly string[]) => void;
+  /**
+   * On success, leave spend-meter holds open at their maximum instead of settling them at the call's usage: a batch is
+   * billed a day later, and the caller settles each hold by id at the actual cost then. Other guards settle as usual.
+   */
+  deferSettle?: boolean;
 }
 export interface AIInvocationUsage {
   inputTokens: number;
@@ -16,7 +26,17 @@ export interface AIInvocationUsage {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
 }
-export interface AIInvocationPermit { settle(usage: AIInvocationUsage | null): Promise<void> }
+export interface AIInvocationPermit {
+  settle(usage: AIInvocationUsage | null): Promise<void>;
+  /** The spend-meter holds this permit took. */
+  reservationIds?: readonly string[];
+  /** Keep those holds open (counted at their maximum) for a later settle by id; a permit without it settles instead. */
+  defer?(usage: AIInvocationUsage | null): Promise<void>;
+}
+
+function settleOrDefer(permit: AIInvocationPermit, usage: AIInvocationUsage | null): Promise<void> {
+  return permit.defer ? permit.defer(usage) : permit.settle(usage);
+}
 export type AIInvocationGuard = (call: AIInvocation) => Promise<AIInvocationPermit>;
 const guards = new AsyncLocalStorage<AIInvocationGuard>();
 const refused = new WeakSet<object>();
@@ -36,7 +56,9 @@ export function withAIInvocationGuard<T>(guard: AIInvocationGuard, run: () => Pr
     try { inner = await guard(call); }
     // #9086: nothing was dispatched, so release the outer hold at zero usage instead of keeping it as unknown.
     catch (error) { await outer.settle({ inputTokens: 0, outputTokens: 0 }); throw error; }
-    return { settle: async usage => { await outer.settle(usage); await inner.settle(usage); } };
+    return { settle: async usage => { await outer.settle(usage); await inner.settle(usage); },
+      reservationIds: [...outer.reservationIds ?? [], ...inner.reservationIds ?? []],
+      defer: async usage => { await settleOrDefer(outer, usage); await settleOrDefer(inner, usage); } };
   }, run);
 }
 export function withAIInvocationPreflight<T>(preflight: (call: AIInvocation) => Promise<void>, run: () => Promise<T>): Promise<T> {
@@ -59,6 +81,14 @@ export interface AIAttribution {
   job_id?: number | string;
   job_name?: string;
   phase?: string;
+  /** MCP/HTTP operation name (e.g. `query`). */
+  op?: string;
+  /** Who asked: MCP client name, plus `/<end user>` when known. */
+  caller?: string;
+  /** How the request arrived: `cli`, `stdio`, `http`, ... */
+  transport?: string;
+  /** Top-level CLI command name only (never its arguments). */
+  cli_command?: string;
 }
 const attributions = new AsyncLocalStorage<AIAttribution>();
 
@@ -80,6 +110,8 @@ export interface AIInvocationEvent {
   startedAt: number;
   ms: number;
   attribution: AIAttribution | null;
+  /** Constructor name of the thrown error (never its message), or `http_<status>` when a fetch-based call resolved with a non-ok Response. Unset on success. */
+  errorClass?: string;
 }
 export type AIInvocationObserver = (event: AIInvocationEvent) => void;
 const observers = new Set<AIInvocationObserver>();
@@ -116,23 +148,51 @@ function notifyObservers(event: AIInvocationEvent): void {
 export async function invokeAI<T>(call: AIInvocation, run: () => Promise<T>, usage: (result: T) => AIInvocationUsage | null | Promise<AIInvocationUsage | null>,
   rejected?: (error: unknown) => AIInvocationUsage | null): Promise<T> {
   const meter = meters.getStore();
-  if (observers.size === 0 && !meter) return admitAndRun(call, run, usage, rejected);
+  // Airteam fork: banned models never reach a provider, guarded or not. When
+  // observed, the denial is checked inside the try so it surfaces as a
+  // `refused` event (logged with its error class, never recorded or metered).
+  if (observers.size === 0 && !meter) { assertModelAllowed(call.model, call.operation); return admitAndRun(call, run, usage, rejected); }
   const startedAt = Date.now();
   let outcome: AIInvocationEvent['outcome'] = 'error';
   let measured: AIInvocationUsage | null = null;
+  let errorClass: string | undefined;
   try {
+    assertModelAllowed(call.model, call.operation);
     const result = await admitAndRun(call, run, usage, rejected);
-    outcome = 'ok';
+    // A fetch-based call resolves with the Response even on HTTP 429/5xx: the
+    // caller throws or degrades afterwards, so observe that as an error here
+    // without changing what the call returns.
+    const failedStatus = failedHttpStatusOf(result);
+    if (failedStatus === null) outcome = 'ok';
+    else errorClass = `http_${failedStatus}`;
     try { measured = await usage(result); } catch { measured = null; }
     return result;
   } catch (error) {
-    if (isAIInvocationPolicyError(error)) outcome = 'refused';
+    if (isAIInvocationPolicyError(error) || error instanceof DeniedModelError) outcome = 'refused';
+    errorClass = errorClassOf(error);
     throw error;
   } finally {
     const event: AIInvocationEvent = { call, outcome, usage: measured, startedAt, ms: Date.now() - startedAt, attribution: currentAIAttribution() };
+    if (errorClass !== undefined) event.errorClass = errorClass;
     notifyObservers(event);
     if (meter) { try { meter(event); } catch { observerFailures += 1; } }
   }
+}
+
+/** Status of a fetch Response-like result that is not ok (`ok === false`), else null. Never throws. */
+function failedHttpStatusOf(result: unknown): number | null {
+  try {
+    if (typeof result !== 'object' || result === null) return null;
+    const r = result as { ok?: unknown; status?: unknown };
+    return r.ok === false && typeof r.status === 'number' ? r.status : null;
+  } catch { return null; }
+}
+
+function errorClassOf(error: unknown): string {
+  try {
+    const name = (error as { constructor?: { name?: unknown } } | null)?.constructor?.name;
+    return typeof name === 'string' && name ? name : typeof error;
+  } catch { return typeof error; }
 }
 
 async function admitAndRun<T>(call: AIInvocation, run: () => Promise<T>, usage: (result: T) => AIInvocationUsage | null | Promise<AIInvocationUsage | null>,
@@ -145,13 +205,14 @@ async function admitAndRun<T>(call: AIInvocation, run: () => Promise<T>, usage: 
     if (typeof error === 'object' && error !== null) refused.add(error);
     throw error;
   }
+  call.onAdmitted?.(permit.reservationIds ?? []);
   let result: T;
   try { result = await run(); }
   catch (error) { await permit.settle(rejected?.(error) ?? null); throw error; }
   let measured: AIInvocationUsage | null;
   try { measured = await usage(result); }
   catch (error) { await permit.settle(null); throw error; }
-  await permit.settle(measured);
+  await (call.deferSettle ? settleOrDefer(permit, measured) : permit.settle(measured));
   return result;
 }
 

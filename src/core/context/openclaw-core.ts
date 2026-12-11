@@ -5,7 +5,10 @@
  * session); staleness of ordinary edits of at most CORE_MEMO_TTL_MS is
  * accepted. The pressure notice fires once per session until its next
  * compaction (at the warn ratio, or earlier when the context grows fast),
- * only when a remember tool is available.
+ * only when a remember tool is available. Nightly learning's count line (learning/push.ts) rides the same fetch and is
+ * added once per session for each run that recorded unseen items. The at_risk block (household/at-risk.ts: what
+ * needs the owner this week) rides the serve's fetch, only on the owner's lane, and is added once per session; the
+ * direct-Postgres path cannot tell whose lane it is, so it never carries the block.
  *
  * #5575 ENG-11: the memo's identity is the brain's trust policy generation
  * plus the core_delivery eligibility (eligibility/generation.ts). Every
@@ -23,7 +26,9 @@ import { loadContextModule } from './load-warning.ts';
 
 export const CORE_MEMO_TTL_MS = 60_000;
 
-interface CoreFetch { text: string; pressure: PressureGate | null }
+/** Nightly learning's count line (learning/push.ts), with the run that recorded the newest unseen item. */
+export interface LearnedLine { text: string; run_id: string }
+interface CoreFetch { text: string; pressure: PressureGate | null; learned?: LearnedLine | null; atRisk?: string | null }
 
 /**
  * One refresh: a fresh core with its trust identity (null: do not memoize),
@@ -32,29 +37,75 @@ interface CoreFetch { text: string; pressure: PressureGate | null }
  */
 export type CoreRefresh =
   | { kind: 'fresh'; value: CoreFetch; identity: string | null }
-  | { kind: 'unchanged'; identity: string; pressure: PressureGate | null }
+  | { kind: 'unchanged'; identity: string; pressure: PressureGate | null; learned?: LearnedLine | null; atRisk?: string | null }
   | null;
 
 /** A core fetch given the memo's identity (when one is still inside the TTL window). */
 export type CoreFetcher = (sessionId: string | null, memoIdentity: string | null) => Promise<CoreRefresh>;
 
-/** The core_delivery cache identity (generation, then eligibility); null when it cannot be read. Read before the core content. */
-export async function coreTrustIdentity(engine: BrainEngine): Promise<string | null> {
+export const CORE_IDENTITY_V2_PREFIX = 'v2/';
+
+/** True only for a v2 withdrawal-aware core identity safe for memo reuse. */
+export function isV2CoreIdentity(identity: string | null | undefined): identity is string {
+  return typeof identity === 'string' && identity.startsWith(CORE_IDENTITY_V2_PREFIX);
+}
+
+/**
+ * The core_delivery cache identity (v2: brain + session core sources + trust
+ * policy generation/eligibility + world withdrawal digest); null when any piece
+ * cannot be read. Read before the core content.
+ */
+export async function coreTrustIdentity(engine: BrainEngine, sourceId = 'default'): Promise<string | null> {
   try {
-    const { proactiveCacheIdentity } = await loadContextModule('src/core/eligibility/generation.ts', () => import('../eligibility/generation.ts'));
-    return (await proactiveCacheIdentity({ engine }, 'core_delivery')).identity;
+    const [genMod, brainMod, coreMod, digestMod] = await Promise.all([
+      loadContextModule('src/core/eligibility/generation.ts', () => import('../eligibility/generation.ts')),
+      loadContextModule('src/core/brain-ref.ts', () => import('../brain-ref.ts')),
+      loadContextModule('src/core/core-memory.ts', () => import('../core-memory.ts')),
+      loadContextModule('src/core/context/compiled-withdrawal-digest.ts', () => import('./compiled-withdrawal-digest.ts')),
+    ]);
+    const sources = coreMod.sessionCoreSources(sourceId);
+    const [proactive, brainRef, wdDigest] = await Promise.all([
+      genMod.proactiveCacheIdentity({ engine }, 'core_delivery'),
+      brainMod.readBrainRef(engine),
+      digestMod.readCoreWithdrawalDigest(engine, sources),
+    ]);
+    if (!proactive.identity) return null;
+    return `${CORE_IDENTITY_V2_PREFIX}brain=${brainRef ?? 'none'}/sources=${sources.join(',')}/${proactive.identity}/wd=${wdDigest}`;
   } catch {
+    return null;
+  }
+}
+
+/** The learned count line for a source, or null (none, turned off, or unreadable). Read on every refresh, never memoized. */
+export async function learnedLineFromEngine(engine: BrainEngine, sourceId: string): Promise<LearnedLine | null> {
+  try {
+    const { learnedPushLine } = await loadContextModule('src/core/learning/push.ts', () => import('../learning/push.ts'));
+    const line = await learnedPushLine(engine, sourceId);
+    return line ? { text: line.text, run_id: line.run_id } : null;
+  } catch { // silent-read-ok: the count line is optional; a failed read must never drop core memory, and the next refresh reads it again
+    return null;
+  }
+}
+
+/** The owner's at_risk block for a source, or null (off, nothing due, or unreadable). Read on every refresh, never memoized. */
+export async function atRiskLineFromEngine(engine: BrainEngine, sourceId: string): Promise<string | null> {
+  try {
+    const { atRiskOwnerSection } = await loadContextModule('src/core/household/at-risk.ts', () => import('../household/at-risk.ts'));
+    return (await atRiskOwnerSection(engine, sourceId))?.text ?? null;
+  } catch { // silent-read-ok: the at_risk block is optional; a failed read must never drop core memory, and the next session reads it again
     return null;
   }
 }
 
 /** The direct-engine refresh: identity first, then assembly only when it changed. The serve's coreOnly arm follows the same order. */
 export async function refreshCoreFromEngine(engine: BrainEngine, sourceId: string, memoIdentity: string | null): Promise<CoreRefresh> {
-  const identity = await coreTrustIdentity(engine);
+  const identity = await coreTrustIdentity(engine, sourceId);
+  if (identity === null) return null;
   const pressure = await readPressureGate(engine, true).catch(() => null);
-  if (identity !== null && identity === memoIdentity) return { kind: 'unchanged', identity, pressure };
+  const learned = await learnedLineFromEngine(engine, sourceId);
+  if (isV2CoreIdentity(identity) && identity === memoIdentity) return { kind: 'unchanged', identity, pressure, learned };
   const { loadCoreBlock } = await loadContextModule('src/core/core-memory.ts', () => import('../core-memory.ts'));
-  return { kind: 'fresh', value: { text: (await loadCoreBlock(engine, { sessionSourceId: sourceId, excludePrivate: true })).text, pressure }, identity };
+  return { kind: 'fresh', value: { text: (await loadCoreBlock(engine, { sessionSourceId: sourceId, excludePrivate: true })).text, pressure, learned }, identity };
 }
 
 /** The engine's token estimate for a message list (chars / 4 per message; content-less messages count 0, #2880). */
@@ -88,9 +139,13 @@ function realLater(ms: number, fn: () => void): void {
 export function createOpenClawCoreLane(opts: OpenClawCoreLaneOptions): OpenClawCoreLane {
   let memo: { at: number; identity: string; value: CoreFetch } | null = null;
   const warned = new Set<string>();
+  /** The run whose learned line each session already got: one line per run per session, compactions included. */
+  const learnedRun = new Map<string, string>();
+  const atRiskShown = new Set<string>();
   const lastTokens = new Map<string, number>();
 
   async function fetchCore(sessionId: string | null, memoIdentity: string | null): Promise<CoreRefresh> {
+    const wantAtRisk = !atRiskShown.has(sessionId ?? 'default');
     const work = opts.fetcher ? opts.fetcher(sessionId, memoIdentity).catch(() => null) : (async (): Promise<CoreRefresh> => {
       try {
         const { loadConfig } = await loadContextModule('src/core/config.ts', () => import('../config.ts'));
@@ -102,7 +157,7 @@ export function createOpenClawCoreLane(opts: OpenClawCoreLaneOptions): OpenClawC
           // bankOnly rides along for version skew: an older serve without the
           // coreOnly arm takes the no-op banking arm instead of assembling.
           const res = await ipc.requestContextPack(ipc.resolveSocketPath(cfg.database_path), {
-            secret, coreOnly: true, bankOnly: true,
+            secret, coreOnly: true, bankOnly: true, ...(wantAtRisk ? { atRisk: true } : {}),
             ...(memoIdentity ? { coreIdentity: memoIdentity } : {}),
             ...(sessionId ? { sessionId } : {}),
             ...(process.env.GBRAIN_SOURCE ? { sourceId: process.env.GBRAIN_SOURCE } : {}),
@@ -110,8 +165,15 @@ export function createOpenClawCoreLane(opts: OpenClawCoreLaneOptions): OpenClawC
           if (res === ipc.IPC_UNAVAILABLE || !('ok' in res) || !res.ok || !res.block) return null;
           const trust = res.block.coreTrust;
           const pressure = res.block.pressure ?? null;
-          if (trust?.unchanged) return memoIdentity && trust.identity === memoIdentity ? { kind: 'unchanged', identity: trust.identity, pressure } : null;
-          return { kind: 'fresh', value: { text: res.block.core?.text ?? '', pressure }, identity: trust?.identity ?? null };
+          const learned = res.block.learned ?? null;
+          const atRisk = res.block.atRisk ?? null;
+          if (trust?.unchanged) {
+            return memoIdentity && isV2CoreIdentity(trust.identity) && trust.identity === memoIdentity
+              ? { kind: 'unchanged', identity: trust.identity, pressure, learned, atRisk }
+              : null;
+          }
+          const identity = isV2CoreIdentity(trust?.identity) ? trust.identity : null;
+          return { kind: 'fresh', value: { text: res.block.core?.text ?? '', pressure, learned, atRisk }, identity };
         }
         const { getDirectPostgresEngine } = await loadContextModule('src/core/context/reflex.ts', () => import('./reflex.ts'));
         const pg = await getDirectPostgresEngine(cfg);
@@ -128,12 +190,15 @@ export function createOpenClawCoreLane(opts: OpenClawCoreLaneOptions): OpenClawC
   async function getCore(sessionId: string | null): Promise<CoreFetch> {
     const live = memo && Date.now() - memo.at < CORE_MEMO_TTL_MS ? memo : null;
     const refresh = await fetchCore(sessionId, live?.identity ?? null);
-    if (refresh === null || (refresh.kind === 'unchanged' && refresh.identity !== live?.identity)) {
+    if (
+      refresh === null ||
+      (refresh.kind === 'unchanged' && (!isV2CoreIdentity(refresh.identity) || refresh.identity !== live?.identity))
+    ) {
       memo = null;
       return { text: '', pressure: null };
     }
-    if (refresh.kind === 'unchanged') return { text: live!.value.text, pressure: refresh.pressure };
-    memo = refresh.identity === null ? null : { at: Date.now(), identity: refresh.identity, value: refresh.value };
+    if (refresh.kind === 'unchanged') return { text: live!.value.text, pressure: refresh.pressure, learned: refresh.learned ?? null, atRisk: refresh.atRisk ?? null };
+    memo = isV2CoreIdentity(refresh.identity) ? { at: Date.now(), identity: refresh.identity, value: refresh.value } : null;
     return refresh.value;
   }
 
@@ -147,6 +212,14 @@ export function createOpenClawCoreLane(opts: OpenClawCoreLaneOptions): OpenClawC
       const gate = core.pressure;
       const window = gate?.context_window ?? tokenBudget ?? 0;
       const key = sessionId ?? 'default';
+      if (core.learned && learnedRun.get(key) !== core.learned.run_id) {
+        learnedRun.set(key, core.learned.run_id);
+        out.push(core.learned.text);
+      }
+      if (core.atRisk && !atRiskShown.has(key)) {
+        atRiskShown.add(key);
+        out.push(core.atRisk);
+      }
       const rememberTool = [...(availableTools ?? [])].some((t) => /(^|[_.:-])remember$/.test(t));
       const growth = Math.max(0, estimatedTokens - (lastTokens.get(key) ?? estimatedTokens));
       lastTokens.set(key, estimatedTokens);

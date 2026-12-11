@@ -151,6 +151,7 @@ export const HANDLER_COVERAGE: Record<string, { covered: ContractCase } | { exem
   'doctor-refresh': { exempt: 'read-only doctor checks; records last known results in op_checkpoints (#7142)' },
   'patterns': { exempt: 'dream patterns phase over synthesis output, not connector pages' },
   'purge': { exempt: 'operator purge of deleted pages; covered by purge tests' },
+  'purge-approved': { exempt: 'the purge handler run for an approved restricted purge; covered by policy-carried-notes purge tests' },
   'recompute_emotional_weight': { exempt: 'writes pages.emotional_weight, a physical projection column outside the guard' },
   'reindex': { exempt: 'search reindex; projection tables only' },
   'repair-jsonb': { exempt: 'one-shot JSONB repair migration helper' },
@@ -161,6 +162,8 @@ export const HANDLER_COVERAGE: Record<string, { covered: ContractCase } | { exem
   'subagent_aggregator': { exempt: 'agent runtime aggregator' },
   'sync-retry-failed': { exempt: 'checkout sync retry; connector retries are covered by persistence-connector-retry tests' },
   'unify-types': { exempt: 'operator type unification migration' },
+  // Airteam fork.
+  'initiative_finish': { exempt: 'finishes one initiative in the configured initiatives source (Slack sync, merge plan); runs no connector-source maintenance; test/initiatives-merge.test.ts drives it' },
 };
 
 const USAGE = { input_tokens: 10, output_tokens: 10, cache_read_tokens: 0, cache_creation_tokens: 0 };
@@ -240,6 +243,9 @@ export async function setupContractBrain(engine: BrainEngine): Promise<ContractB
     // Facts extraction is on only for the facts-lane cases, so no other case's
     // publications queue facts-absorb work into a later case.
     await engine.setConfig('facts.extraction_enabled', 'false');
+    // The conversation archive reads the machine's own agent sessions (~/.codex, ~/.claude); on a
+    // developer machine it imported them as pages outside the case source and failed atom_dispatch.
+    await engine.setConfig('transcripts.archive.enabled', 'off');
     await engine.setConfig('models.chat', CHAT_MODEL);
     const embedding = { model: await engine.getConfig('embedding_model') ?? 'openai:text-embedding-3-large',
       dimensions: Number(await engine.getConfig('embedding_dimensions') ?? 1536) };
@@ -534,7 +540,7 @@ async function extractLoops(state: CaseState) {
 
 async function activeFacts(state: CaseState) {
   return state.brain.engine.executeRaw<{ id: number; fact: string; expired_at: string | null }>(
-    'SELECT id,fact,expired_at::text FROM facts WHERE source_id=$1 ORDER BY id', [state.sourceId]);
+    'SELECT id,fact,expired_at::text FROM facts WHERE source_id=$1 AND expired_at IS NULL ORDER BY id', [state.sourceId]);
 }
 
 async function outcomeRows(state: CaseState) {

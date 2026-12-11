@@ -22,7 +22,7 @@
  * vs user-account-mgmt — neither implies the other).
  */
 
-export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm';
+export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm' | 'files' | 'declare_end_user' | 'known_names';
 
 export const ALLOWED_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
   'read',
@@ -35,6 +35,9 @@ export const ALLOWED_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
   'skill_publisher',
   'skills_member_self',
   'memory_confirm',
+  'files',
+  'declare_end_user',
+  'known_names',
 ]);
 
 /**
@@ -44,6 +47,9 @@ export const ALLOWED_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
 export const ALLOWED_SCOPES_LIST: ReadonlyArray<Scope> = Object.freeze([
   'admin',
   'agent',
+  'declare_end_user',
+  'files',
+  'known_names',
   'memory_confirm',
   'read',
   'skill_editor',
@@ -160,7 +166,7 @@ export function scopesSupportedForDiscovery(opts: { enableDcr: boolean }): Scope
  * clients cannot raise a trust tier.
  */
 const IMPLIES: Record<Scope, ReadonlySet<Scope>> = {
-  admin: new Set(['admin', 'sources_admin', 'users_admin', 'write', 'read']),
+  admin: new Set(['admin', 'sources_admin', 'users_admin', 'write', 'read', 'files', 'known_names']),
   write: new Set(['write', 'read']),
   sources_admin: new Set(['sources_admin']),
   users_admin: new Set(['users_admin']),
@@ -170,6 +176,13 @@ const IMPLIES: Record<Scope, ReadonlySet<Scope>> = {
   skill_publisher: new Set(['skill_publisher']),
   skills_member_self: new Set(['skills_member_self']),
   memory_confirm: new Set(['memory_confirm']),
+  // Remote file transfer (ops/file-transfer.ts, file_list, file_url): moving file bytes in and out of storage, without
+  // the rest of admin. Implied by admin, so admin clients keep the file ops they had.
+  files: new Set(['files']),
+  // A trusted service may name the person a request's writes are for (X-Gbrain-End-User, persistence/attribution.ts).
+  // Attribution only, never access. A sibling: admin does not imply it, so only a credential granted it may declare.
+  declare_end_user: new Set(['declare_end_user']),
+  known_names: new Set(['known_names']),
 };
 
 /**

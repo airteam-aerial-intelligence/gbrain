@@ -119,6 +119,16 @@
     },
     {
       "handlers": [
+        "prmPatch(oidc, new URL ( ctx . resourceMetadataUrl ) . pathname)"
+      ],
+      "method": "use",
+      "path": null,
+      "when": [
+        "if oidc && oidc . config . advertise"
+      ]
+    },
+    {
+      "handlers": [
         "authRouter"
       ],
       "method": "use",
@@ -552,6 +562,45 @@
     {
       "handlers": [
         "requireAdmin",
+        "<inline>"
+      ],
+      "method": "get",
+      "path": "/admin/api/policy",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/accept",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/enforce",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
+        "express.json()",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/admin/api/policy/approve",
+      "when": []
+    },
+    {
+      "handlers": [
+        "requireAdmin",
         "express.json()",
         "<inline>"
       ],
@@ -619,7 +668,7 @@
     {
       "handlers": [
         "ipLimit",
-        "withBearerScopeHint(requireBearerAuth({ verifier : resourceVerifier , resourceMetadataUrl }), [ 'read' , 'write' ])",
+        "withBearerScopeHint(requireBearerAuth({ verifier : resourceVerifier , resourceMetadataUrl }), ctx . externalOidc ?. config . advertise ? ctx . externalOidc . config . scopes : [ 'read' , 'write' ])",
         "mcpForegroundMiddleware",
         "tokenLimit",
         "<inline>"
@@ -647,6 +696,16 @@
       ],
       "method": "post",
       "path": "/webhooks/github",
+      "when": []
+    },
+    {
+      "handlers": [
+        "limiter",
+        "express.raw({ type : '*/*' , limit : '256kb' })",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": "/integrations/slack/interactions",
       "when": []
     }
   ],

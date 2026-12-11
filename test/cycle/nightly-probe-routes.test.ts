@@ -65,9 +65,9 @@ describe('resolveNightlyProbeModelRoutes', () => {
     await withEnv(KEYLESS, async () => {
       const routes = await resolveNightlyProbeModelRoutes(stubBrain({
         ...REPORTED_TIERS,
-        'models.eval.longmemeval': 'claude-cli:claude-fable-5',
+        'models.eval.longmemeval': 'claude-cli:claude-opus-5',
       }));
-      expect(routes.reader).toEqual({ model: 'claude-cli:claude-fable-5', source: 'config_key' });
+      expect(routes.reader).toEqual({ model: 'claude-cli:claude-opus-5', source: 'config_key' });
       expect(routes.extractor.model).toBe('claude-cli:claude-sonnet-5');
     });
   });
@@ -77,25 +77,25 @@ describe('resolveNightlyProbeModelRoutes', () => {
       const routes = await resolveNightlyProbeModelRoutes(stubBrain({
         ...REPORTED_TIERS,
         'models.eval.cross_modal.slot_a': ' judge-alias ',
-        'models.aliases.judge-alias': 'claude-cli:claude-fable-5',
+        'models.aliases.judge-alias': 'claude-cli:claude-opus-5',
         'models.eval.cross_modal.slot_b': '   ',
       }));
-      expect(routes.slots).toEqual({ A: 'claude-cli:claude-fable-5' });
+      expect(routes.slots).toEqual({ A: 'claude-cli:claude-opus-5' });
     });
   });
 
   test('a built-in alias in a slot key expands like other models.* keys', async () => {
     await withEnv(KEYLESS, async () => {
       const routes = await resolveNightlyProbeModelRoutes(stubBrain({ 'models.eval.cross_modal.slot_c': 'sonnet' }));
-      expect(routes.slots).toEqual({ C: 'anthropic:claude-sonnet-4-6' });
+      expect(routes.slots).toEqual({ C: 'anthropic:claude-sonnet-5-5' });
     });
   });
 
   test('empty brain on an Anthropic-keyed install: the key-aware defaults, today\'s models', async () => {
     await withEnv({ ...KEYLESS, ANTHROPIC_API_KEY: 'sk-ant-fake' }, async () => {
       const routes = await resolveNightlyProbeModelRoutes(stubBrain({}));
-      expect(routes.reader).toEqual({ model: 'anthropic:claude-sonnet-4-6', source: 'tier_default' });
-      expect(routes.extractor).toEqual({ model: 'anthropic:claude-haiku-4-5-20251001', source: 'tier_default' });
+      expect(routes.reader).toEqual({ model: 'anthropic:claude-sonnet-5-5', source: 'tier_default' });
+      expect(routes.extractor).toEqual({ model: 'anthropic:claude-haiku-5-5', source: 'tier_default' });
       expect(routes.slots).toEqual({});
     });
   });

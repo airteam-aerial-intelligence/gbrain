@@ -60,9 +60,13 @@ import { persistenceOperations } from './ops/persistence.ts';
 import { searchOperations } from './ops/search.ts';
 import { searchExactOperations } from './ops/search-exact.ts';
 import { takesOperations } from './ops/takes.ts';
+import { takeProposalOperations } from './ops/take-proposals.ts';
+import { initiativeOperations } from './ops/initiatives.ts';
+import { notificationsOperations } from './ops/notifications.ts';
 import { tagsOperations } from './ops/tags.ts';
 import { linksOperations } from './ops/links.ts';
 import { timelineOperations } from './ops/timeline.ts';
+import { viewsOperations } from './ops/views.ts';
 
 // MANAGED_LINK_SOURCES moved to ops/links.ts with the add_link op; re-exported
 // so every existing importer of operations.ts is unchanged.
@@ -86,9 +90,11 @@ import { syncStatusOperations } from './ops/sync-status.ts';
 import { rawDataOperations } from './ops/raw-data.ts';
 import { chunksOperations } from './ops/chunks.ts';
 import { whoisOperations } from './ops/whois.ts';
+import { knownNamesOperations } from './ops/known-names.ts';
 import { ingestLogOperations } from './ops/ingest-log.ts';
 import { usageOperations } from './ops/usage.ts';
 import { filesOperations } from './ops/files.ts';
+import { fileTransferOperations } from './ops/file-transfer.ts';
 import { jobsOperations } from './ops/jobs.ts';
 import { orphansOperations } from './ops/orphans.ts';
 import { graphRankOperations } from './ops/graph-rank.ts';
@@ -118,6 +124,10 @@ import { imageOperations } from './ops/image.ts';
 import { schemaPacksOperations } from './ops/schema-packs.ts';
 import { skilloptOperations } from './ops/skillopt.ts';
 import { loopsOperations } from './ops/loops.ts';
+import { householdOperations } from './ops/household.ts';
+import { learnedOperations } from './ops/learned.ts';
+import { onboardingOperations } from './ops/onboarding.ts';
+import { proposeOperations } from './ops/propose.ts';
 import { questionsOperations } from './ops/questions.ts';
 import { chronicleOperations } from './ops/chronicle.ts';
 import { extractionOperations } from './ops/extraction.ts';
@@ -135,6 +145,10 @@ import { wakeshiftOperations } from './ops/wakeshift.ts';
 import { findPagesOperations } from './ops/find-pages.ts';
 import { storageManifestOperations } from './ops/storage-manifest.ts';
 import { secretsOperations } from './ops/secrets.ts';
+import { claimsOperations } from './ops/claims.ts';
+import { correctOperations } from './ops/correct.ts';
+import { policyOperations } from './ops/policy.ts';
+import { ledgerOperations } from './ops/ledger.ts';
 
 // parseTtlParam moved to ops/facts.ts with the facts cluster; the `remember`
 // verb (verbs.ts) loads it from THIS module at runtime — re-exported so every
@@ -166,6 +180,7 @@ export const operations: Operation[] = [
   ...linksOperations,
   // Timeline (add_timeline_entry, get_timeline) — ops/timeline.ts
   ...timelineOperations,
+  ...viewsOperations,
   // Admin (get_stats, get_health, run_doctor, get_versions, revert_version
   // + get_brain_identity) — ops/admin.ts; get_write_attribution — ops/attribution.ts; confirm_memory — ops/trust.ts
   ...adminOperations, ...attributionOperations, ...trustOperations,
@@ -178,13 +193,13 @@ export const operations: Operation[] = [
   // Raw data (put_raw_data, get_raw_data) — ops/raw-data.ts
   ...rawDataOperations,
   // Resolution & chunks (resolve_slugs, get_chunks) — ops/chunks.ts; whois — ops/whois.ts
-  ...chunksOperations, ...whoisOperations,
+  ...chunksOperations, ...whoisOperations, ...knownNamesOperations,
   // Ingest log (log_ingest, get_ingest_log) — ops/ingest-log.ts
   ...ingestLogOperations,
   // Usage accounting (get_usage, #4218) — ops/usage.ts
   ...usageOperations,
-  // Files (file_list, file_upload, file_url) — ops/files.ts
-  ...filesOperations, ...storageManifestOperations, ...secretsOperations,
+  // Files (file_list, file_upload, file_url) — ops/files.ts; remote transfer (file_upload_begin/part/commit/abort, file_get) — ops/file-transfer.ts
+  ...filesOperations, ...fileTransferOperations, ...storageManifestOperations, ...secretsOperations, ...claimsOperations, ...correctOperations, ...policyOperations, ...ledgerOperations,
   // Jobs (Minions: submit_job, get_job, list_jobs, cancel_job, retry_job,
   // get_job_progress, pause_job, resume_job, replay_job, send_job_message)
   // + v0.38 Slice 3 agent lane (submit_agent, get_agent_job) — ops/jobs.ts; Wakeshift watches (watch_job, watch_write_request, watch_cron, list_watches, unwatch, accept_wakeshift_terms) — ops/wakeshift.ts
@@ -196,7 +211,8 @@ export const operations: Operation[] = [
   ...calibrationOperations,
   // v0.28: Takes + think (takes_list, takes_search, think) + v0.30
   // calibration aggregates (takes_scorecard, takes_calibration) — ops/takes.ts
-  ...takesOperations,
+  ...takesOperations, ...takeProposalOperations, ...notificationsOperations, // + take-proposal review, notify sinks — ops/take-proposals.ts, ops/notifications.ts
+  ...initiativeOperations, // ideas + initiatives lifecycle — ops/initiatives.ts
   // v0.28: whoami + scoped sources management — ops/sources.ts
   ...sourcesOperations,
   // WP4 (T9): discovery + pull-based per-client surface unlock (D4/D5/D9) —
@@ -238,7 +254,8 @@ export const operations: Operation[] = [
   // v0.41.18.0 run_onboard + v0.41.20.0 run_skillopt — ops/skillopt.ts
   ...skilloptOperations,
   // v0.47: open-loop engine (who is waiting on you) — ops/loops.ts
-  ...loopsOperations, ...questionsOperations, ...noticesOperations, // + agent contract v1 A6 mute_notice — ops/notices.ts
+  ...loopsOperations, ...householdOperations, ...questionsOperations, ...noticesOperations, ...learnedOperations, // + agent contract v1 A6 mute_notice — ops/notices.ts; nightly learning — ops/learned.ts
+  ...onboardingOperations, ...proposeOperations, // onboarding PR 2: first-session suggestion status and stop — ops/onboarding.ts; lane 5 O2 job proposals — ops/propose.ts
 ];
 
 // Area taxonomy + output redaction: one finalize step shared with the CLI's

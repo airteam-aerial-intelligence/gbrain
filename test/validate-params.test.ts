@@ -305,7 +305,8 @@ describe('unknown_tool did-you-mean (leak-hardened)', () => {
   });
 
   test('localOnly op over HTTP uses the same builder (suggestion never names it)', async () => {
-    const out = await dispatchToolCall(stubEngine(null), 'file_list', {}, DISPATCH_OPTS);
+    // Airteam fork: file_list is remote-callable (files scope), so a still-localOnly op stands in for it.
+    const out = await dispatchToolCall(stubEngine(null), 'migrate_embeddings', {}, DISPATCH_OPTS);
     expect(out.isError).toBe(true);
     const envelope = body(out);
     expect(envelope.error).toBe('unknown_tool');
@@ -406,9 +407,12 @@ describe('schema invalid_params hints (agent contract B3)', () => {
   });
 
   test('a missing required param gets an example; verbs keep protocol_version', async () => {
-    const envelope = body(await dispatchToolCall(stubEngine('warn'), 'forget', {}, DISPATCH_OPTS));
-    expect(envelope).toMatchObject({ error: 'invalid_params', message: 'Missing required parameter: id', protocol_version: 1 });
-    expect(envelope.suggestion).toMatch(/^Pass `id` as a string.*Example: forget \{"id": "value"\}\.$/);
+    const synth = body(await dispatchToolCall(stubEngine('warn'), 'synthesize', {}, DISPATCH_OPTS));
+    expect(synth).toMatchObject({ error: 'invalid_params', message: 'Missing required parameter: question', protocol_version: 1 });
+    expect(synth.suggestion).toMatch(/^Pass `question` as a string.*Example: synthesize \{"question": "value"\}\.$/);
+    const forget = body(await dispatchToolCall(stubEngine('warn'), 'forget', {}, DISPATCH_OPTS));
+    expect(forget).toMatchObject({ error: 'invalid_params', message: 'Missing required parameter: fact_id (or id).', protocol_version: 1 });
+    expect(forget.suggestion).toMatch(/fact_id.*Example: forget \{"fact_id": "42"\}\./);
     const search = body(await dispatchToolCall(stubEngine('warn'), 'search', {}, DISPATCH_OPTS));
     expect(search.message).toBe('Missing required parameter: query');
     expect(search.suggestion).toMatch(/^Pass `query` as a string/);

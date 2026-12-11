@@ -16,6 +16,7 @@ import { renderAttachmentInspection, threadAttachmentReceipts } from './attachme
 import { emailCitation } from '../output/scaffold.ts';
 import { neutralizeOutsideText } from '../outside-content.ts';
 import { speakerOwnerFromTurns, type SpeakerOwnerStamp } from '../identity/speaker-owner.ts';
+import { BUILTIN_PATTERNS, cleanSpeaker, EMAIL_THREAD_SPEAKER_CLEAN } from '../conversation-parser/builtins.ts';
 import { DEFAULT_CONTACTS_DIR, type CalendarEventData, type ContactData, type GmailMessageMeta, type GmailThreadData } from './types.ts';
 
 // ── Noise + signature rules (recipes/email-to-brain.md, now code) ───────────
@@ -267,6 +268,11 @@ export interface RenderedPage {
   markdown: string;
 }
 
+function threadSender(m: GmailMessageMeta): string {
+  const from = (m.from || m.fromAddress).replace(/[\r\n]+/g, ' ');
+  return m.labelIds.includes('SENT') ? from : from.replace(/^[\s→]+/u, '');
+}
+
 /**
  * Render one Gmail thread as a page. Returns null for pure noise (every
  * message from a noise sender) — those threads never materialize.
@@ -315,7 +321,7 @@ export function renderThreadPage(thread: GmailThreadData, owner?: SpeakerOwnerSt
     ...(signature ? [`noise: signature-request`] : []),
   ];
   if (owner) {
-    const turns = thread.messages.map((m) => ({ label: m.from || m.fromAddress, owner: m.labelIds.includes('SENT') }));
+    const turns = thread.messages.map((m) => ({ label: cleanSpeaker(threadSender(m), EMAIL_THREAD_SPEAKER_CLEAN), owner: m.labelIds.includes('SENT') }));
     const marker = speakerOwnerFromTurns(turns, 'gmail_sent', owner.member);
     if (marker) fm.push(`speaker_owner: ${JSON.stringify(marker)}`);
   }
@@ -331,13 +337,15 @@ export function renderThreadPage(thread: GmailThreadData, owner?: SpeakerOwnerSt
     }) : 'Gmail message link unavailable.';
     const sent = m.labelIds.includes('SENT');
     body.push(
-      neutralizeOutsideText(`## ${sent ? '→ ' : ''}${m.from || m.fromAddress} · ${m.dateIso.slice(0, 16).replace('T', ' ')}`),
+      neutralizeOutsideText(`## ${sent ? '→ ' : ''}${threadSender(m)} · ${m.dateIso.slice(0, 16).replace('T', ' ')}`),
       '',
       cite,
       '',
     );
     if (m.to.length > 0) body.push(neutralizeOutsideText(`To: ${m.to.join(', ')}${m.cc.length > 0 ? ` · Cc: ${m.cc.join(', ')}` : ''}`), '');
-    body.push(neutralizeOutsideText(m.bodyText || '_empty message_'), '', renderAttachmentInspection(m.attachmentInspection), '');
+    const text = neutralizeOutsideText(m.bodyText || '_empty message_').split('\n')
+      .map((line) => (BUILTIN_PATTERNS.some((p) => p.regex.test(line)) ? `\\${line}` : line)).join('\n');
+    body.push(text, '', renderAttachmentInspection(m.attachmentInspection), '');
   }
 
   return { relPath: threadRelPath(thread), markdown: fm.join('\n') + body.join('\n') + '\n' };
@@ -366,7 +374,7 @@ export function calendarRelPath(ev: CalendarEventData): string {
 }
 
 /** Cancelled instances return null (and the caller reconciles deletions). */
-export function renderCalendarEventPage(ev: CalendarEventData): RenderedPage | null {
+export function renderCalendarEventPage(ev: CalendarEventData, opts?: { includeEventDate?: boolean }): RenderedPage | null {
   if (ev.status === 'cancelled') return null;
   const attendees = ev.attendees.filter((a) => a.email.length > 0);
   const fm: string[] = [
@@ -377,6 +385,7 @@ export function renderCalendarEventPage(ev: CalendarEventData): RenderedPage | n
     `account: ${yamlStr(ev.account)}`,
     `start: ${yamlStr(ev.startIso)}`,
     `end: ${yamlStr(ev.endIso)}`,
+    ...(opts?.includeEventDate !== false && /^\d{4}-\d{2}-\d{2}/.test(ev.startIso) ? [`event_date: ${yamlStr(ev.startIso.slice(0, 10))}`] : []),
     `all_day: ${ev.allDay}`,
     `organizer: ${yamlStr(ev.organizer ?? '')}`,
     `attendees: ${yamlList(attendees.map((a) => a.email))}`,
@@ -416,14 +425,15 @@ export function contactIdSlug(resourceName: string, dir: string = DEFAULT_CONTAC
 }
 
 export function personSlugFromContact(c: ContactData, disambiguate = false, dir: string = DEFAULT_CONTACTS_DIR): string | null {
-  const base = c.displayName ?? c.emails[0]?.split('@')[0] ?? null;
-  if (!base) return c.phones.length > 0 ? contactIdSlug(c.resourceName, dir) : null;
+  const base = c.displayName ?? c.emails[0]?.split('@')[0] ?? '';
   const slug = base
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
-  if (!slug) return null;
+  // #10450: a contact with no name, or one with no ASCII letters or digits (张三), keeps the stable id path whenever it
+  // has an email or phone; the page still carries its own display name.
+  if (!slug) return c.emails.length > 0 || c.phones.length > 0 ? contactIdSlug(c.resourceName, dir) : null;
   // Two different contacts named "John Smith" must not fight over one page —
   // the caller requests disambiguation when the base slug is already owned
   // by a DIFFERENT google_contact_id.

@@ -37,10 +37,6 @@ writes_to:
   - meetings/
   - people/
   - companies/
-upstream:
-  - meeting-ingestion@fc834ee
-  - meeting-gold-standard@fc834ee
-  - chronology-guard@fc834ee
 when_to_use: "Use when the user asks: \"meeting transcript\", \"process this meeting\", \"meeting notes\", \"meeting recorder\", \"ingest this recording\"."
 ---
 
@@ -119,15 +115,13 @@ source_url: "..."              # link back to the source platform, if any
   summarization). Both layers confabulate. Verify before writing anything
   from it into the brain.
 
-Retain the raw transcript when the source provides one: file it as a sidecar
-page with `type: source` at `sources/meetings/YYYY-MM-DD-{slug}-transcript`
-(the default pack files raw evidence as `source` under `sources/`; never
-invent `meeting-transcript`, and don't write the `transcript` alias) or keep
-the source file reachable, and link it from the meeting page. The transcript is the canonical
-evidence for every quote and claim check downstream. Put
-`facts_backstop: false` in the sidecar's frontmatter: automatic fact
-extraction would otherwise mine the raw transcript, garbles and banter
-included, beside the verified meeting page (Phase 5).
+Retain the raw transcript as a sidecar `type: source` page at
+`sources/meetings/YYYY-MM-DD-{slug}-transcript` (never invent
+`meeting-transcript` or the `transcript` alias) linked from the meeting page;
+it is canonical evidence for downstream quotes and claim checks. Put
+`facts_backstop: false` in the sidecar's frontmatter (plus `subtype: transcript`)
+so fact extraction skips raw banter while deterministic `attended` links still
+resolve (backfill: `gbrain repair backfill-attended`).
 
 **Redact before you retain.** A raw transcript routinely captures pasted
 secrets and PII (a read-aloud API key, a screen-shared token, a private phone
@@ -289,6 +283,15 @@ next cycle extracts it (`gbrain dream --phase chronicle` runs it now, paid), and
 `life/events/` pages; edit the meeting page and extraction updates its events.
 See `docs/guides/life-chronicle.md`.
 
+Both extractions (events above, facts below) are paid model calls that
+send the page to the model provider. Before the first meeting page you save
+in a session, tell the user what saving will start and ask. If they decline,
+keep `facts_backstop: false` on every save of that page, the final one
+included. Event extraction has no per-page switch: tell the user it is a
+brain-wide setting (`gbrain config set auto_chronicle false`) and don't
+save the page until they have turned it off or agreed to it; don't change
+that setting yourself.
+
 Facts (what `recall` returns) are also extracted from saved pages in the
 background, on by default, one paid chat call each time a page's body changes.
 Extraction files each fact on the entity page it names, so it reaches people
@@ -297,8 +300,9 @@ filed from an earlier version of the page. That is why the template drafts
 the meeting page with `facts_backstop: false` (the receipt reads
 `facts_backstop: { skipped: "opted_out" }`): nothing is extracted while the
 page is still being corrected. When the verification checklist passes, save
-the page once more without that line; the receipt then reads
-`facts_backstop: { queued: true }`. Everything on the verified page is
+the page once more without that line, unless the user declined extraction
+(then keep it on this save too); the receipt then reads
+`facts_backstop: { queued: true }`, or `{ skipped: "opted_out" }` when they declined. Everything on the verified page is
 extraction input, so an uncertain note kept under the downgrade protocol
 becomes a lower-confidence fact. The transcript sidecar keeps its
 `facts_backstop: false`. Don't call `extract_facts` for the meeting or its
@@ -476,9 +480,11 @@ Phase 4. An unflagged anonymous label means speaker resolution was skipped.
 
 **V5 — Fabricated-attendee sanity checks.**
 Recorders confidently invent names and emails for unlabeled speakers.
-- An attendee name that appears NOWHERE in the transcript or roster evidence
-  did not survive the evidence — treat it as a guess. Identify the real person
-  from in-call tells (companies, shared history) or remove the name.
+- An attendee name found NOWHERE in the transcript or calendar/invite
+  metadata is a guess (the recorder's list is not support): ask the user or
+  remove it, even on an exact `gbrain whois` match, which proves the name, not
+  attendance. Resolve a supported attendee only by an exact `gbrain whois`
+  match ([identity rule](../conventions/brain-first.md#identity-exact-match)).
 - An attendee email whose domain doesn't match the person's claimed org is a
   fabrication suspect (recorders commonly grab the host's domain). Verify the
   real address or clear the field.
@@ -526,7 +532,8 @@ failure axes, and V1–V5 never look at order. Verify the narrated sequence:
 
 **The loop:** fix → re-check → fix, until every item passes (or V6 is
 explicitly waived). Then save the meeting page without the draft
-`facts_backstop: false` line (Phase 5), and report.
+`facts_backstop: false` line (Phase 5), unless the user declined extraction,
+and report.
 
 ## Sensitive meetings
 

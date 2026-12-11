@@ -13,24 +13,34 @@ const load_brain_membership = () => import('./ops/brain-membership.ts') as Promi
 const load_calibration = () => import('./ops/calibration.ts') as Promise<Record<string, unknown>>;
 const load_chronicle = () => import('./ops/chronicle.ts') as Promise<Record<string, unknown>>;
 const load_chunks = () => import('./ops/chunks.ts') as Promise<Record<string, unknown>>;
+const load_claims = () => import('./ops/claims.ts') as Promise<Record<string, unknown>>;
 const load_code_intel = () => import('./ops/code-intel.ts') as Promise<Record<string, unknown>>;
 const load_connectors = () => import('./ops/connectors.ts') as Promise<Record<string, unknown>>;
+const load_correct = () => import('./ops/correct.ts') as Promise<Record<string, unknown>>;
 const load_embedding_migration = () => import('./ops/embedding-migration.ts') as Promise<Record<string, unknown>>;
 const load_entity_identity = () => import('./ops/entity-identity.ts') as Promise<Record<string, unknown>>;
 const load_extraction = () => import('./ops/extraction.ts') as Promise<Record<string, unknown>>;
 const load_facts = () => import('./ops/facts.ts') as Promise<Record<string, unknown>>;
 const load_feedback = () => import('./ops/feedback.ts') as Promise<Record<string, unknown>>;
+const load_file_transfer = () => import('./ops/file-transfer.ts') as Promise<Record<string, unknown>>;
 const load_files = () => import('./ops/files.ts') as Promise<Record<string, unknown>>;
 const load_find_pages = () => import('./ops/find-pages.ts') as Promise<Record<string, unknown>>;
 const load_graph_rank = () => import('./ops/graph-rank.ts') as Promise<Record<string, unknown>>;
+const load_household = () => import('./ops/household.ts') as Promise<Record<string, unknown>>;
 const load_image = () => import('./ops/image.ts') as Promise<Record<string, unknown>>;
 const load_ingest_log = () => import('./ops/ingest-log.ts') as Promise<Record<string, unknown>>;
+const load_initiatives = () => import('./ops/initiatives.ts') as Promise<Record<string, unknown>>;
 const load_insights = () => import('./ops/insights.ts') as Promise<Record<string, unknown>>;
 const load_jobs = () => import('./ops/jobs.ts') as Promise<Record<string, unknown>>;
+const load_known_names = () => import('./ops/known-names.ts') as Promise<Record<string, unknown>>;
+const load_learned = () => import('./ops/learned.ts') as Promise<Record<string, unknown>>;
+const load_ledger = () => import('./ops/ledger.ts') as Promise<Record<string, unknown>>;
 const load_links = () => import('./ops/links.ts') as Promise<Record<string, unknown>>;
 const load_loops = () => import('./ops/loops.ts') as Promise<Record<string, unknown>>;
 const load_memory_settings = () => import('./ops/memory-settings.ts') as Promise<Record<string, unknown>>;
 const load_notices = () => import('./ops/notices.ts') as Promise<Record<string, unknown>>;
+const load_notifications = () => import('./ops/notifications.ts') as Promise<Record<string, unknown>>;
+const load_onboarding = () => import('./ops/onboarding.ts') as Promise<Record<string, unknown>>;
 const load_orphans = () => import('./ops/orphans.ts') as Promise<Record<string, unknown>>;
 const load_page_append = () => import('./ops/page-append.ts') as Promise<Record<string, unknown>>;
 const load_page_batch = () => import('./ops/page-batch.ts') as Promise<Record<string, unknown>>;
@@ -38,6 +48,8 @@ const load_page_edit = () => import('./ops/page-edit.ts') as Promise<Record<stri
 const load_page_upload = () => import('./ops/page-upload.ts') as Promise<Record<string, unknown>>;
 const load_pages = () => import('./ops/pages.ts') as Promise<Record<string, unknown>>;
 const load_persistence = () => import('./ops/persistence.ts') as Promise<Record<string, unknown>>;
+const load_policy = () => import('./ops/policy.ts') as Promise<Record<string, unknown>>;
+const load_propose = () => import('./ops/propose.ts') as Promise<Record<string, unknown>>;
 const load_purge = () => import('./ops/purge.ts') as Promise<Record<string, unknown>>;
 const load_qm_memory = () => import('./ops/qm-memory.ts') as Promise<Record<string, unknown>>;
 const load_questions = () => import('./ops/questions.ts') as Promise<Record<string, unknown>>;
@@ -54,11 +66,13 @@ const load_sources = () => import('./ops/sources.ts') as Promise<Record<string, 
 const load_storage_manifest = () => import('./ops/storage-manifest.ts') as Promise<Record<string, unknown>>;
 const load_sync_status = () => import('./ops/sync-status.ts') as Promise<Record<string, unknown>>;
 const load_tags = () => import('./ops/tags.ts') as Promise<Record<string, unknown>>;
+const load_take_proposals = () => import('./ops/take-proposals.ts') as Promise<Record<string, unknown>>;
 const load_takes = () => import('./ops/takes.ts') as Promise<Record<string, unknown>>;
 const load_timeline = () => import('./ops/timeline.ts') as Promise<Record<string, unknown>>;
 const load_transcripts = () => import('./ops/transcripts.ts') as Promise<Record<string, unknown>>;
 const load_trust = () => import('./ops/trust.ts') as Promise<Record<string, unknown>>;
 const load_usage = () => import('./ops/usage.ts') as Promise<Record<string, unknown>>;
+const load_views = () => import('./ops/views.ts') as Promise<Record<string, unknown>>;
 const load_wakeshift = () => import('./ops/wakeshift.ts') as Promise<Record<string, unknown>>;
 const load_whois = () => import('./ops/whois.ts') as Promise<Record<string, unknown>>;
 const load_verbs = () => import('./verbs.ts') as Promise<Record<string, unknown>>;
@@ -111,6 +125,8 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "wanted_pages": [load_links, "linksOperations"],
   "add_timeline_entry": [load_timeline, "timelineOperations"],
   "get_timeline": [load_timeline, "timelineOperations"],
+  "find_conflicts": [load_views, "viewsOperations"],
+  "entity_timeline": [load_views, "viewsOperations"],
   "get_stats": [load_admin, "adminOperations"],
   "get_health": [load_admin, "adminOperations"],
   "run_doctor": [load_admin, "adminOperations"],
@@ -145,6 +161,7 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "resolve_slugs": [load_chunks, "chunksOperations"],
   "get_chunks": [load_chunks, "chunksOperations"],
   "whois": [load_whois, "whoisOperations"],
+  "known_names": [load_known_names, "knownNamesOperations"],
   "log_ingest": [load_ingest_log, "ingestLogOperations"],
   "get_ingest_log": [load_ingest_log, "ingestLogOperations"],
   "get_usage": [load_usage, "usageOperations"],
@@ -153,12 +170,28 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "file_url": [load_files, "filesOperations"],
   "file_register": [load_files, "filesOperations"],
   "file_verify": [load_files, "filesOperations"],
+  "file_upload_begin": [load_file_transfer, "fileTransferOperations"],
+  "file_upload_part": [load_file_transfer, "fileTransferOperations"],
+  "file_upload_commit": [load_file_transfer, "fileTransferOperations"],
+  "file_upload_abort": [load_file_transfer, "fileTransferOperations"],
+  "file_get": [load_file_transfer, "fileTransferOperations"],
   "storage_find": [load_storage_manifest, "storageManifestOperations"],
   "storage_get": [load_storage_manifest, "storageManifestOperations"],
   "storage_list": [load_storage_manifest, "storageManifestOperations"],
   "storage_register": [load_storage_manifest, "storageManifestOperations"],
   "storage_update": [load_storage_manifest, "storageManifestOperations"],
   "reveal_secret": [load_secrets, "secretsOperations"],
+  "check_claims": [load_claims, "claimsOperations"],
+  "correct": [load_correct, "correctOperations"],
+  "policy_check": [load_policy, "policyOperations"],
+  "agent_policy": [load_policy, "policyOperations"],
+  "policy_snapshot": [load_policy, "policyOperations"],
+  "capabilities": [load_policy, "policyOperations"],
+  "log_action": [load_ledger, "ledgerOperations"],
+  "ledger": [load_ledger, "ledgerOperations"],
+  "get_action": [load_ledger, "ledgerOperations"],
+  "ledger_entries": [load_ledger, "ledgerOperations"],
+  "policy_reserve": [load_ledger, "ledgerOperations"],
   "submit_job": [load_jobs, "jobsOperations"],
   "get_job": [load_jobs, "jobsOperations"],
   "wait_job": [load_jobs, "jobsOperations"],
@@ -193,6 +226,22 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "takes_supersede": [load_takes, "takesOperations"],
   "takes_remove": [load_takes, "takesOperations"],
   "takes_rebuild": [load_takes, "takesOperations"],
+  "takes_proposals_list": [load_take_proposals, "takeProposalOperations"],
+  "takes_proposal_get": [load_take_proposals, "takeProposalOperations"],
+  "takes_proposal_accept": [load_take_proposals, "takeProposalOperations"],
+  "takes_proposal_reject": [load_take_proposals, "takeProposalOperations"],
+  "notify_status": [load_notifications, "notificationsOperations"],
+  "notify_backfill": [load_notifications, "notificationsOperations"],
+  "notify_drain": [load_notifications, "notificationsOperations"],
+  "notify_retry": [load_notifications, "notificationsOperations"],
+  "initiatives_list": [load_initiatives, "initiativeOperations"],
+  "initiative_status": [load_initiatives, "initiativeOperations"],
+  "initiative_start": [load_initiatives, "initiativeOperations"],
+  "initiative_bind_slack": [load_initiatives, "initiativeOperations"],
+  "finish_initiative": [load_initiatives, "initiativeOperations"],
+  "initiative_merge_apply": [load_initiatives, "initiativeOperations"],
+  "idea_submit": [load_initiatives, "initiativeOperations"],
+  "idea_resolve": [load_initiatives, "initiativeOperations"],
   "whoami": [load_sources, "sourcesOperations"],
   "sources_add": [load_sources, "sourcesOperations"],
   "sources_list": [load_sources, "sourcesOperations"],
@@ -263,10 +312,22 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "loops_close": [load_loops, "loopsOperations"],
   "loops_mute": [load_loops, "loopsOperations"],
   "loops_unmute": [load_loops, "loopsOperations"],
+  "household_due": [load_household, "householdOperations"],
+  "household_add": [load_household, "householdOperations"],
+  "household_mark": [load_household, "householdOperations"],
+  "household_replace": [load_household, "householdOperations"],
+  "at_risk": [load_household, "householdOperations"],
   "questions_pin": [load_questions, "questionsOperations"],
   "questions_list": [load_questions, "questionsOperations"],
   "questions_status": [load_questions, "questionsOperations"],
   "questions_refresh": [load_questions, "questionsOperations"],
   "questions_unpin": [load_questions, "questionsOperations"],
   "mute_notice": [load_notices, "noticesOperations"],
+  "learned": [load_learned, "learnedOperations"],
+  "learned_keep": [load_learned, "learnedOperations"],
+  "learned_undo": [load_learned, "learnedOperations"],
+  "onboarding_status": [load_onboarding, "onboardingOperations"],
+  "onboarding_off": [load_onboarding, "onboardingOperations"],
+  "propose_jobs": [load_propose, "proposeOperations"],
+  "propose_decide": [load_propose, "proposeOperations"],
 };

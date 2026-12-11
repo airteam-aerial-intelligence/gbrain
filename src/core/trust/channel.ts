@@ -113,6 +113,12 @@ const str = (value: unknown) => (typeof value === 'string' ? value.trim() : '');
  * (before `dream_generated`) carry only this, so it is an agent_written signal on its own.
  */
 export const EXTRACT_ATOMS_EXTRACTOR_PREFIX = 'extract_atoms';
+/**
+ * #11067: the `synthesized_by` prefix synthesize_concepts stamps on every concept page it writes
+ * (e.g. `synthesize_concepts-v0.41`). Legacy concept pages written before #7914 carry no
+ * `trust_tier` marker, so this prefix is an agent_written signal on its own.
+ */
+export const SYNTHESIZE_CONCEPTS_PREFIX = 'synthesize_concepts';
 
 /** The tier a single channel stamp names (`source_kind`, `ingested_via`, `captured_via`), or undefined. */
 function stampTier(value: unknown): TrustTier | undefined {
@@ -145,7 +151,8 @@ export function frontmatterTrustCaps(frontmatter: Record<string, unknown> | null
     caps.push('external_untrusted');
   }
   if (str(fm.provenance) === 'auto-extracted' || fm.dream_generated === true || str(fm.dream_generated) === 'true'
-    || str(fm.extracted_by).startsWith(EXTRACT_ATOMS_EXTRACTOR_PREFIX)) caps.push('agent_written');
+    || str(fm.extracted_by).startsWith(EXTRACT_ATOMS_EXTRACTOR_PREFIX)
+    || str(fm.synthesized_by).startsWith(SYNTHESIZE_CONCEPTS_PREFIX)) caps.push('agent_written');
   return caps;
 }
 
@@ -170,7 +177,8 @@ export function frontmatterTrustCapsSql(fm: string): string[] {
     `CASE WHEN ${text('source_url')} IS NOT NULL AND (${text('clipped_at')} IS NOT NULL OR ${text('clipper')} IS NOT NULL
       OR ${text('captured_via')} = 'clipper' OR ${text('type')} = 'clipping') THEN ${TRUST_TIER_RANK.external_untrusted} END`,
     `CASE WHEN ${text('provenance')} = 'auto-extracted' OR ${fm}->'dream_generated' = 'true'::jsonb OR ${text('dream_generated')} = 'true'
-      OR ${text('extracted_by')} LIKE '${EXTRACT_ATOMS_EXTRACTOR_PREFIX.replace(/_/g, '\\_')}%' THEN ${TRUST_TIER_RANK.agent_written} END`,
+      OR ${text('extracted_by')} LIKE '${EXTRACT_ATOMS_EXTRACTOR_PREFIX.replace(/_/g, '\\_')}%'
+      OR ${text('synthesized_by')} LIKE '${SYNTHESIZE_CONCEPTS_PREFIX.replace(/_/g, '\\_')}%' THEN ${TRUST_TIER_RANK.agent_written} END`,
   ];
 }
 
@@ -247,9 +255,11 @@ export async function ownerGateInput(engine: Pick<BrainEngine, 'executeRaw'>, ro
  * The write-gate input of an unmanaged owner file import (direct sync / import of a source's files): the source default
  * lowered by markers. `sourceUri` (the file's source path) lets an owner allow rule scoped by URI prefix apply.
  */
-export async function ownerSourceGateInput(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string, frontmatter: Record<string, unknown> | null | undefined, sourceUri?: string | null) {
-  const [source] = await engine.executeRaw<{ config: Record<string, unknown> | string | null }>('SELECT config FROM sources WHERE id = $1', [sourceId]);
-  const config = typeof source?.config === 'string' ? JSON.parse(source.config) as Record<string, unknown> : source?.config ?? null;
+export async function ownerSourceGateInput(engine: Pick<BrainEngine, 'readSourceRow'>, sourceId: string, frontmatter: Record<string, unknown> | null | undefined, sourceUri?: string | null) {
+  // `readSourceRow` selects the columns master's statement read (config included), so a brain older than the contextual-retrieval and trust-override columns still imports.
+  const source = await engine.readSourceRow(sourceId);
+  const raw = source?.config as Record<string, unknown> | string | null | undefined;
+  const config = typeof raw === 'string' ? JSON.parse(raw) as Record<string, unknown> : raw ?? null;
   const trust = ownerPageTrust({ frontmatter, sourceConfig: config, channel: 'import' });
   return { tier: trust.tier, origin: { channel: 'import', ...(sourceUri ? { source_uri: sourceUri } : {}) }, requestId: null };
 }

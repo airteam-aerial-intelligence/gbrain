@@ -30,6 +30,19 @@ impl Brain {
         })
     }
 
+    /// `readExtractionLagCounts({ sourceId?, versionTs, attendance, held?, guests?,
+    /// wantedProducers? })`: resolves `{ total, stale, attendance_blocked, held }`.
+    #[napi]
+    pub fn read_extraction_lag_counts<'env>(
+        &self,
+        env: &'env Env,
+        options: Option<Value>,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            s.read_extraction_lag_counts(&arg(options, "readExtractionLagCounts options")?)
+        })
+    }
+
     /// `listStalePagesForExtraction({ batchSize, afterPageId?, sourceId?, versionTs?, held?,
     /// wantedProducers? })`: `StalePageRow`s by id, `updated_at` as an ISO string.
     #[napi]
@@ -55,6 +68,22 @@ impl Brain {
             let refs: Vec<gbrain_store::extraction::ExtractedRef> =
                 required(refs, "markPagesExtractedBatch refs")?;
             s.mark_pages_extracted_batch(&refs, &default_extracted_at)
+        })
+    }
+
+    /// `readPageComparisonColumns(refs)`: resolves `{ source_id, slug, links_extracted_at,
+    /// links_attendance_blocked_revision, embedding_signature }` for each page the refs name.
+    /// Read only; used by the shadow write comparison, not a BrainEngine member.
+    #[napi]
+    pub fn read_page_comparison_columns<'env>(
+        &self,
+        env: &'env Env,
+        refs: Value,
+    ) -> napi::Result<Object<'env>> {
+        self.run(env, move |s| {
+            let refs: Vec<gbrain_store::extraction::ComparisonRef> =
+                required(refs, "readPageComparisonColumns refs")?;
+            s.read_page_comparison_columns(&refs)
         })
     }
 

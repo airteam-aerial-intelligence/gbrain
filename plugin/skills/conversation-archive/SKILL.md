@@ -1,6 +1,7 @@
 ---
 name: conversation-archive
 version: 1.0.0
+audience: owner
 description: >
   Import AI-assistant chat exports (ChatGPT, Claude, Perplexity) and agent
   session transcripts into the brain as one dated page per conversation under
@@ -23,7 +24,6 @@ mutating: true
 writes_pages: true
 writes_to:
   - conversations/
-upstream: conversation-history+transcript-save@fc834ee
 when_to_use: "Use when the user asks: \"chatgpt export\", \"claude export\", \"perplexity export\", \"conversation history\", \"import my conversations\"."
 ---
 
@@ -75,14 +75,16 @@ formats:
 gbrain transcripts ingest ~/Downloads/conversations.json   # unzip first
 gbrain transcripts ingest                                  # discover harness logs
 gbrain transcripts ingest --max-bytes 4gb <store>          # oversized store (omit = per-format caps)
+gbrain transcripts ingest converted.json --format claude-export --provider muse-example
 gbrain transcripts status                                  # found vs imported gaps
 gbrain transcripts archive run                             # one page per conversation per local day (on by default on a personal brain, run by maintenance; `archive off` stops it)
 ```
 
-`--max-bytes` note: the cap is part of the `--since last` checkpoint
-fingerprint — running with a different cap (or dropping it) starts a fresh
-watermark scope, so a capped run's skipped tail is never mistaken for
-already-scanned.
+Use `--provider` for converted logs: it labels the origin under
+`conversations/<provider>/`, without changing the parser or renaming old
+pages. Use 1–40 characters: lowercase letters or digits, with single
+hyphens between them. Changing or dropping the provider or byte cap starts a
+separate `--since last` checkpoint.
 
 Native-vs-manual delta to know: the native lane redacts SECRETS by FORMAT
 (vendor key prefixes, JWTs, cloud/API key shapes, `Bearer` headers,
@@ -250,16 +252,20 @@ gbrain extract-conversation-facts --types conversation --max-cost-usd 5
 ```
 
 This is the shipped batch extractor (`gbrain extract-conversation-facts
---help` for workers, per-page `--slug`, resumability). Entity pages,
+--help` for workers, per-page `--slug`, resumability, and `--include-cron [jobs]`).
+Archived OpenClaw scheduled-job (cron) day pages stay archived but are skipped by
+default (`facts.extract_cron_jobs`, default `none`) while deterministic
+agent-noise scrubbing is active (`facts.agent_noise_scrubber`, default `on`;
+setting it to `off` or `shadow` also bypasses the default cron skip unless
+`--include-cron` is explicitly passed). Entity pages,
 backlinks, and deeper enrichment route through the existing
 [ingest](../ingest/SKILL.md) / [enrich](../enrich/SKILL.md) skills — do not
 re-implement them here.
 
-## Three Invariants (root-caused upstream — do not reintroduce)
+## Three Invariants (do not reintroduce)
 
-An upstream deployment of this pipeline silently lost days of transcripts.
-The root cause was three stacked bugs; the fixes are structural. Preserve
-them in any archiver you build with this skill:
+Breaking any of these silently loses transcripts; the fixes are structural.
+Preserve them in any archiver you build with this skill:
 
 1. **Capture cadence must outrun store eviction.** Session stores rotate
    content out of their retained window. Content written early in a long
@@ -329,7 +335,8 @@ every time.
   refusal carries the current tail sha in its fix: re-read, then append again.
 - To fix a line you saw in a window read, call `edit_page` with `within` set to
   the window's `edit_target` range. That tells repeated lines ("ok", "thanks")
-  apart without matching the rest of the page.
+  apart without matching the rest of the page. For heading-scoped updates on a
+  page, read with `get_page` `section:` and write back with `edit_page` `section:`.
 - An append bigger than one request goes through an upload session with mode
   `append`; `gbrain append` does this by itself.
 
@@ -419,8 +426,8 @@ Follow the [agent operator protocol](../conventions/agent-operator-protocol.md) 
 ## Dedup (sharp boundaries)
 
 - **[chat-connectors](../chat-connectors/SKILL.md)** — the LIVE, account-connected
-  lane: connect a ChatGPT/Claude account and sync new conversations
-  automatically (cookie/OAuth, incremental watermark, scheduled). This skill owns
+  lane: syncs new conversations from a connected ChatGPT/Claude account (that
+  skill covers how an account connects and what is stored). This skill owns
   the EXPORT-FILE lane (a downloaded `conversations.json`) and ALL retrieval/
   tracing. Route "connect my chatgpt / keep my conversations synced" there;
   route "I downloaded my export" / "when did I first discuss X" here. Perplexity
@@ -477,8 +484,6 @@ This skill guarantees:
 - Tracing answers cite dated slugs and verbatim quotes; negative answers
   ("never discussed") come only after synonym retries and a facts-arm check.
 - Output written under the directories listed in `writes_to:`.
-- Privacy contract preserved: no real names in examples or reports, no
-  fork-specific filesystem path literals, no upstream-fork references.
+- Examples and reports use placeholder names and paths.
 
-The full behavior contract is documented in the body sections above; this
-section exists for the conformance test.
+The full behavior contract is documented in the body sections above.

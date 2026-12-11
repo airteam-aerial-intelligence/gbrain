@@ -2,9 +2,10 @@
  * chat-usage.ts — durable per-call chat usage accounting (#4218, reviving the
  * #3392 shape).
  *
- * gateway.chat() calls `recordChatUsage` at its SUCCESS boundary (both the
- * production provider path and the test-transport path) with the answering
- * model + token usage. This module:
+ * Every provider call made through `invokeAI` (chat, expansion, embedding,
+ * rerank, multimodal, decide, transcription, subagent) is seen by the usage
+ * observer (usage-observability.ts), which calls `recordProviderCall` — the
+ * ONE writer of chat_usage_log rows. This module:
  *
  *   - attributes a best-effort PHASE via AsyncLocalStorage (`withChatPhase`):
  *     the minion worker wraps handler execution in `job:<name>`; `think`
@@ -13,20 +14,29 @@
  *     `expansion` (#7176); other direct CLI / op callers record with phase
  *     NULL unless they opt in. Attribution is advisory — a missing phase never
  *     blocks the record.
- *   - prices the call from CANONICAL_PRICING (`estimateChatCostUsd`),
+ *   - prices chat calls from CANONICAL_PRICING (`estimateChatCostUsd`),
  *     including cache_read/cache_write tokens at the provider's cache rates
  *     when the table carries them (Anthropic), falling back to the input
- *     rate otherwise. Unknown models record cost_usd = NULL (never a fake 0).
+ *     rate otherwise; the engine sink applies the operator's
+ *     `pricing.overrides` on top, as the budget meter does. Unknown models
+ *     record cost_usd = NULL (never a fake 0).
  *   - forwards the record to the registered sink FIRE-AND-FORGET. Accounting
  *     is strictly fail-open: a sink error (missing table pre-migration,
- *     closed engine, disk pressure) must never break a chat call.
+ *     closed engine, disk pressure) must never break a provider call.
  *
- * Coverage contract (surfaced verbatim by the `get_usage` op): only
- * gateway.chat() and gateway.expand() calls are logged. The subagent raw-SDK path, embeddings
- * (embedding-pricing.ts owns those), and calls made before the sink was
- * registered or before migration v140 are NOT covered. Failed chat calls are
- * not logged either — the budget tracker (budget-tracker.ts) remains the
- * pessimistic in-flight spend gate; this table is the after-the-fact ledger.
+ * `recordChatUsage` (gateway.chat()/expand() success boundary) now only feeds
+ * the in-process call meters; it no longer writes rows, so a chat call is
+ * never counted twice.
+ *
+ * Coverage contract (surfaced by the `get_usage` op): every provider call in
+ * a process whose sink is registered, with its outcome (failed calls record
+ * 0 tokens and cost NULL). Calls made before the sink was registered or
+ * before migration v140 are NOT covered. The attribution columns have no
+ * numbered migration: the idempotent schema bootstrap
+ * (src/core/engine-sql/bootstrap.ts) adds them on every initSchema; a brain
+ * not yet re-initialized falls back to the original 8-column INSERT.
+ * The budget tracker (budget-tracker.ts) remains the pessimistic in-flight
+ * spend gate; this table is the after-the-fact ledger.
  *
  * No engine import here (the sink is injected) — this module stays a leaf so
  * the gateway can import it statically without deepening any cycle.
@@ -34,9 +44,10 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalLookup, priceAtPromptSize } from '../model-pricing.ts';
-import { priceFor, type PricingOverrides } from '../budget/reservation-cost.ts';
+import { overrideFor, priceFor, type PricingOverrides } from '../budget/reservation-cost.ts';
 import { embeddedEngineInScope } from '../engine-scope.ts';
 import { engineKey } from '../engine-key.ts';
+import { installUsageObservability } from './usage-observability.ts';
 
 export interface ChatUsageRecord {
   /** "provider:modelId" of the model that actually answered. */
@@ -51,7 +62,27 @@ export interface ChatUsageRecord {
   cache_write_tokens: number;
   /** USD, priced from CANONICAL_PRICING. NULL when the model has no pricing. */
   cost_usd: number | null;
+  /** Attribution (bootstrap-added columns; see schema.sql). Absent/null = unknown. */
+  kind?: string | null;
+  operation?: string | null;
+  job_id?: number | null;
+  job_name?: string | null;
+  op?: string | null;
+  caller?: string | null;
+  cli_command?: string | null;
+  latency_ms?: number | null;
+  outcome?: string | null;
+  /** 'mcp' | 'http' | 'cli' | ... from the enclosing AI attribution. */
+  transport?: string | null;
+  /** Error class on a failed call (constructor name or `http_<status>`), never its message. */
+  error_class?: string | null;
 }
+
+/** Columns the bootstrap adds; a brain missing any of them gets the legacy INSERT. */
+const ATTRIBUTION_COLUMNS = [
+  'kind', 'operation', 'job_id', 'job_name', 'op', 'caller', 'cli_command',
+  'latency_ms', 'outcome', 'transport', 'error_class',
+] as const;
 
 export type ChatUsageSink = (record: ChatUsageRecord) => void | Promise<void>;
 
@@ -121,12 +152,14 @@ function sinkInScope(): ChatUsageSink | null {
 
 /** Gives an engine opened from settings its own sink, off the process stack. Returns the handle its close calls. */
 export function registerEngineChatUsageSink(engine: object, sink: ChatUsageSink): () => void {
+  installUsageObservability();
   _engineSinks.set(engineKey(engine), sink);
   return () => { _engineSinks.delete(engineKey(engine)); };
 }
 
 /** Register a usage sink, for `engine` when given. Returns an idempotent deregister handle. */
 export function registerChatUsageSink(sink: ChatUsageSink, engine?: object): () => void {
+  installUsageObservability();
   const entry: SinkEntry = { sink, engine };
   _sinks.push(entry);
   return () => {
@@ -144,6 +177,7 @@ export function __chatUsageSinkCountForTests(): number {
  * installs `sink` as the only entry (null = clear).
  */
 export function setChatUsageSink(sink: ChatUsageSink | null): void {
+  if (sink) installUsageObservability();
   _sinks = sink ? [{ sink }] : [];
 }
 
@@ -178,18 +212,38 @@ export function estimateChatCostUsd(
 }
 
 /**
- * Called by gateway.chat() at its success boundary. Never throws; the sink
- * runs fire-and-forget with errors swallowed. `usage` is the gateway's
- * `ChatResult.usage` (AI SDK convention): `input_tokens` is the TOTAL input,
- * and the cache read/write counts are subsets of it, so the call is priced as
- * (input - cache) at the input rate plus each cache bucket at its own rate,
- * never the cache tokens a second time on top of the total.
+ * The one writer of chat_usage_log rows: called by the usage observer for
+ * every provider call. Resolves the sink in the caller's scope synchronously,
+ * then writes fire-and-forget. Never throws.
+ */
+export function recordProviderCall(record: ChatUsageRecord): void {
+  try {
+    const sink = sinkInScope();
+    if (!sink) return;
+    void Promise.resolve(sink(record)).catch(() => {
+      /* fail-open: accounting must never break a provider call */
+    });
+  } catch {
+    /* fail-open */
+  }
+}
+
+/**
+ * Called by gateway.chat() / expand() at their success boundary. Feeds the
+ * enclosing call meter only (rows come from `recordProviderCall`). Never
+ * throws. `usage` is the gateway's `ChatResult.usage` (AI SDK convention):
+ * `input_tokens` is the TOTAL input, and the cache read/write counts are
+ * subsets of it, so the call is priced as (input - cache) at the input rate
+ * plus each cache bucket at its own rate, never the cache tokens a second
+ * time on top of the total.
  */
 export function recordChatUsage(input: {
   model: string;
   provider?: string | null;
   /** An operation's own phase (`expansion`), over the ambient one. */
   phase?: string;
+  /** The call's known cost (a batch answer, billed at the batch rate), over the table price. */
+  cost_usd?: number;
   usage: {
     input_tokens: number;
     output_tokens: number;
@@ -198,66 +252,133 @@ export function recordChatUsage(input: {
   };
 }): void {
   const meter = __chatMeterStore.getStore();
-  if (meter) meter.calls++;
-  const sink = sinkInScope();
-  const pricedMeter = meter && meter.cost_usd !== undefined ? meter : null;
-  if (!sink && !pricedMeter) return;
+  if (!meter) return;
+  meter.calls++;
+  if (meter.cost_usd === undefined) return;
   try {
     const { input_tokens, output_tokens, cache_read_tokens = 0, cache_write_tokens = 0 } = input.usage;
     const uncached = Math.max(0, input_tokens - cache_read_tokens - cache_write_tokens);
-    const cost_usd = estimateChatCostUsd(input.model, { ...input.usage, input_tokens: uncached });
-    if (pricedMeter) {
-      const price = priceFor(input.model, 'chat', pricedMeter.pricing_overrides);
-      const meterCost = price === null ? null
-        : price.source === 'table' && cost_usd !== null ? cost_usd
-        : (input_tokens * price.pricing.input + output_tokens * price.pricing.output) / 1_000_000;
-      if (meterCost === null) pricedMeter.unpriced_calls = (pricedMeter.unpriced_calls ?? 0) + 1;
-      else pricedMeter.cost_usd = (pricedMeter.cost_usd ?? 0) + meterCost;
-    }
-    if (!sink) return;
-    const record: ChatUsageRecord = {
-      model: input.model,
-      provider: input.provider ?? null,
-      phase: input.phase ?? currentChatPhase(),
-      input_tokens: Math.max(0, Math.round(input.usage.input_tokens || 0)),
-      output_tokens: Math.max(0, Math.round(input.usage.output_tokens || 0)),
-      cache_read_tokens: Math.max(0, Math.round(input.usage.cache_read_tokens || 0)),
-      cache_write_tokens: Math.max(0, Math.round(input.usage.cache_write_tokens || 0)),
-      cost_usd,
-    };
-    void Promise.resolve(sink(record)).catch(() => {
-      /* fail-open: accounting must never break a chat call */
-    });
+    // Airteam fork: rows come from recordProviderCall; this feeds the meter only. A known call cost (batch rate) wins.
+    const cost_usd = input.cost_usd ?? estimateChatCostUsd(input.model, { ...input.usage, input_tokens: uncached });
+    const price = priceFor(input.model, 'chat', meter.pricing_overrides);
+    const meterCost = input.cost_usd !== undefined ? input.cost_usd : price === null ? null
+      : price.source === 'table' && cost_usd !== null ? cost_usd
+      : (input_tokens * price.pricing.input + output_tokens * price.pricing.output) / 1_000_000;
+    if (meterCost === null) meter.unpriced_calls = (meter.unpriced_calls ?? 0) + 1;
+    else meter.cost_usd = (meter.cost_usd ?? 0) + meterCost;
   } catch {
     /* fail-open */
   }
 }
+
+/** How long a sink reuses the `pricing.overrides` it read before reading config again. */
+export const CHAT_USAGE_OVERRIDES_TTL_MS = 60_000;
+/** How long an engine's close waits for ledger rows still being written; a stalled write never holds the close past it. */
+export const CHAT_USAGE_DRAIN_TIMEOUT_MS = 5_000;
 
 /**
  * Standard sink: INSERT into chat_usage_log via the engine's executeRaw.
  * Positional parameters only — no JSONB, no string-built SQL. Registered by
  * the engine factory (last engine created wins; multi-brain processes log
  * against the most recently created engine — documented best-effort).
+ *
+ * #10424: a model the operator priced with `pricing.overrides` is priced
+ * here the way the budget meter prices it (`priceFor`: the override wins,
+ * input and output tokens at its rates), so `get_usage` reports the spend
+ * the meter caps. The sink reads the overrides at most once per
+ * CHAT_USAGE_OVERRIDES_TTL_MS, never once per row; a failed read keeps the
+ * table price (or NULL) the record arrived with, and the next row reads again.
+ * Because a row waits for that read before its INSERT, the engine's close
+ * awaits `drain()` so a row recorded just before it still lands, for at most
+ * CHAT_USAGE_DRAIN_TIMEOUT_MS: a stalled write never holds the close.
  */
 export function makeEngineChatUsageSink(engine: {
   executeRaw: (sql: string, params?: unknown[]) => Promise<unknown>;
-}): ChatUsageSink {
-  return async (r: ChatUsageRecord): Promise<void> => {
-    await engine.executeRaw(
-      `INSERT INTO chat_usage_log
-         (model, provider, phase, input_tokens, output_tokens,
-          cache_read_tokens, cache_write_tokens, cost_usd)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-      [
-        r.model,
-        r.provider,
-        r.phase,
-        r.input_tokens,
-        r.output_tokens,
-        r.cache_read_tokens,
-        r.cache_write_tokens,
-        r.cost_usd,
-      ],
-    );
+  getConfig?: (key: string) => Promise<string | null>;
+}): ChatUsageSink & { drain(timeoutMs?: number): Promise<void> } {
+  let cached: { overrides: Promise<PricingOverrides | undefined>; readAt: number } | null = null;
+  const pricingOverrides = (): Promise<PricingOverrides | undefined> => {
+    const getConfig = engine.getConfig;
+    if (!getConfig) return Promise.resolve(undefined);
+    const now = Date.now();
+    if (!cached || now - cached.readAt >= CHAT_USAGE_OVERRIDES_TTL_MS) {
+      const entry = {
+        readAt: now,
+        overrides: Promise.all([getConfig.call(engine, 'pricing.overrides'), import('../budget/budget-tracker.ts')])
+          .then(([raw, { parsePricingOverrides }]) => parsePricingOverrides(raw))
+          // silent-read-ok: a failed read prices nothing from overrides and is not cached, so the next row reads again
+          .catch(() => { if (cached === entry) cached = null; return undefined; }),
+      };
+      cached = entry;
+    }
+    return cached.overrides;
   };
+  const pending = new Set<Promise<void>>();
+  const write = async (record: ChatUsageRecord): Promise<void> => {
+    const override = overrideFor(record.model, await pricingOverrides());
+    const r = override
+      ? { ...record, cost_usd: (record.input_tokens * override.input + record.output_tokens * override.output) / 1_000_000 }
+      : record;
+    const base = [
+      r.model,
+      r.provider,
+      r.phase,
+      r.input_tokens,
+      r.output_tokens,
+      r.cache_read_tokens,
+      r.cache_write_tokens,
+      r.cost_usd,
+    ];
+    try {
+      await engine.executeRaw(
+        `INSERT INTO chat_usage_log
+           (model, provider, phase, input_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens, cost_usd,
+            kind, operation, job_id, job_name, op, caller, cli_command,
+            latency_ms, outcome, transport, error_class)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`,
+        [
+          ...base,
+          r.kind ?? null,
+          r.operation ?? null,
+          r.job_id ?? null,
+          r.job_name ?? null,
+          r.op ?? null,
+          r.caller ?? null,
+          r.cli_command ?? null,
+          r.latency_ms ?? null,
+          r.outcome ?? null,
+          r.transport ?? null,
+          r.error_class ?? null,
+        ],
+      );
+    } catch (err) {
+      // A brain whose schema bootstrap has not added the attribution columns
+      // yet (older binary initialized it, no initSchema since): fall back once
+      // to the original 8-column INSERT. Lazy import keeps this module a leaf.
+      const { isMissingSchemaObject } = await import('../utils.ts');
+      if (!isMissingSchemaObject(err, 'column', ATTRIBUTION_COLUMNS)) throw err;
+      await engine.executeRaw(
+        `INSERT INTO chat_usage_log
+           (model, provider, phase, input_tokens, output_tokens,
+            cache_read_tokens, cache_write_tokens, cost_usd)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        base,
+      );
+    }
+  };
+  const sink = (record: ChatUsageRecord): Promise<void> => {
+    const write$ = write(record);
+    pending.add(write$);
+    const settle = () => { pending.delete(write$); };
+    write$.then(settle, settle);
+    return write$;
+  };
+  const drain = async (timeoutMs = CHAT_USAGE_DRAIN_TIMEOUT_MS): Promise<void> => {
+    if (!pending.size) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<void>((done) => { timer = setTimeout(done, timeoutMs); timer.unref?.(); });
+    try { await Promise.race([Promise.allSettled([...pending]), deadline]); } finally { clearTimeout(timer); }
+  };
+  return Object.assign(sink, { drain });
 }

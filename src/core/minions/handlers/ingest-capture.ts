@@ -41,15 +41,19 @@ import { importFromContent } from '../../import-file.ts';
 import { maintenanceTransaction } from '../../persistence/attribution.ts';
 import { managedPersistenceEnabled } from '../../persistence/ownership.ts';
 import { privateRequestRefusal } from '../../persistence/visibility-request.ts';
+import { readersNoncanonicalRefusal } from '../../persistence/readers-request.ts';
 import { parseMarkdown } from '../../markdown.ts';
 import { OperationError, opError, type OperationContext } from '../../ops/contract.ts';
 import { submitPageMutation } from '../../persistence/page-mutations.ts';
 import { authorizePageVisibility, defaultSourceMemberWriter, excludesPrivateWrites, remoteLabelsChecked } from '../../persistence/page-visibility.ts';
 import type { Principal, WriteAuthority } from '../../persistence/model.ts';
 import { assertMemberPageWriter, assertScopePageWriter } from '../../access/member-facts.ts';
-import { validateSlug } from '../../utils.ts';
+import { validateSlug, normalizeSlug } from '../../utils.ts';
 import { REVISION_BACKFILL_PENDING, RevisionBackfillPendingError } from '../../page-state/types.ts';
 import { appliedCaptureRequestPrefix, readAppliedCapture, recordAppliedCapture, saveAppliedCapture } from '../../ingestion/applied-captures.ts';
+import { readConfinedSnapshot, resolveConfiguredSnapshotDir, SNAPSHOT_SHA256_RE } from '../../ingestion/snapshot-store.ts';
+import { defaultDocumentConverterRegistry } from '../../converters/registry.ts';
+import { MIME_CSV, MIME_DOCX, MIME_PPTX, MIME_SVG, MIME_TSV, MIME_XLSX, parseZipMaxRatioConfig, readOptionalEngineConfig } from '../../converters/types.ts';
 
 export interface IngestCaptureResult {
   slug: string;
@@ -164,7 +168,114 @@ export async function assertWebhookWriterMayReplace(engine: BrainEngine, writer:
   return stored?.revision ?? null;
 }
 
-export function makeIngestCaptureHandler(engine: BrainEngine) {
+const CONVERTIBLE_DOCUMENT_CONTENT_TYPES: ReadonlySet<string> = new Set([
+  MIME_DOCX,
+  MIME_XLSX,
+  MIME_PPTX,
+  MIME_CSV,
+  MIME_TSV,
+  MIME_SVG,
+]);
+
+const FORBIDDEN_URI_POINTER_RE = /^\s*(?:file|https?|data):/i;
+
+function isConvertibleSnapshotEvent(event: IngestionEvent): boolean {
+  return CONVERTIBLE_DOCUMENT_CONTENT_TYPES.has(event.content_type);
+}
+
+function assertIngestCapturePayload(event: IngestionEvent, isTombstone: boolean): { snapshotSha256?: string } {
+  if (isTombstone) {
+    if (event.untrusted_payload !== false) {
+      throw new Error(
+        'ingest_capture: refusing tombstone without an explicit trusted marker — ' +
+          'deletes are only honored from trusted local emitters that set ' +
+          'untrusted_payload: false on the event',
+      );
+    }
+    return {};
+  }
+
+  if (isConvertibleSnapshotEvent(event)) {
+    // Trust boundary (Astra P0 #2): convertible documents in ingest_capture MUST
+    // come from a trusted local emitter via an opaque SHA-256 snapshot ref inside
+    // the host-configured private .snapshots/ directory — NEVER arbitrary paths,
+    // file://, http(s)://, or untrusted data: URIs.
+    if (event.untrusted_payload !== false) {
+      throw opError(
+        'permission_denied',
+        `ingest_capture: refusing snapshot conversion for content_type '${event.content_type}' without explicit trusted marker (untrusted_payload: false).`,
+        'Drop the document into the local inbox folder or run gbrain capture --file locally.',
+      );
+    }
+    if (FORBIDDEN_URI_POINTER_RE.test(event.content)) {
+      throw opError(
+        'document_unsupported',
+        `ingest_capture: refusing URI pointer (file:, http(s):, or data:) for content_type '${event.content_type}'.`,
+        'Emit a private inbox snapshot reference instead of a URI or arbitrary filesystem path.',
+      );
+    }
+    const rawSha = event.metadata?.snapshot_sha256;
+    if (typeof rawSha !== 'string' || !SNAPSHOT_SHA256_RE.test(rawSha.trim().toLowerCase())) {
+      throw opError(
+        'document_unsupported',
+        `ingest_capture: refusing arbitrary path or missing snapshot_sha256 for content_type '${event.content_type}'.`,
+        'Drop the file into InboxFolderSource so it writes a private content-addressed snapshot under .snapshots/.',
+      );
+    }
+    return { snapshotSha256: rawSha.trim().toLowerCase() };
+  }
+
+  const isText =
+    event.content_type === 'text/markdown' ||
+    event.content_type === 'text/plain' ||
+    event.content_type === 'text/html' ||
+    event.content_type === 'application/json' ||
+    event.content_type === 'unknown';
+  if (!isText) {
+    throw new Error(
+      `ingest_capture: content_type '${event.content_type}' requires a content-type ` +
+        `processor that is not yet installed. Install a processor skillpack ` +
+        `(e.g. gbrain-audio-transcribe, gbrain-image-ocr) or pre-extract the ` +
+        `content to text/markdown before emitting.`,
+    );
+  }
+
+  if (event.metadata?.is_text === false) {
+    throw new Error(
+      `ingest_capture: refusing non-text payload (metadata.is_text is false) for ` +
+        `content_type '${event.content_type}'. Pre-extract text before emitting.`,
+    );
+  }
+
+  if (
+    event.content_type === 'unknown' &&
+    (event.source_kind === 'inbox-folder' ||
+      event.content === event.source_uri ||
+      FORBIDDEN_URI_POINTER_RE.test(event.content))
+  ) {
+    throw new Error(
+      `ingest_capture: refusing unrecognized path-pointer payload for content_type 'unknown'. ` +
+        `Pre-extract text before emitting.`,
+    );
+  }
+
+  if (event.content.includes('\0')) {
+    throw new Error(
+      `ingest_capture: refusing binary payload for content_type '${event.content_type}' ` +
+        `(contains NUL byte). Pre-extract text before emitting.`,
+    );
+  }
+  return {};
+}
+
+export interface IngestCaptureHandlerOptions {
+  /** Trusted host-configured private .snapshots/ directory (NEVER read from job.data/event). */
+  readonly snapshotDir?: string;
+  /** Maximum readable snapshot size in bytes (defaults to DEFAULT_SNAPSHOT_MAX_BYTES = 32 MiB). */
+  readonly maxSnapshotBytes?: number;
+}
+
+export function makeIngestCaptureHandler(engine: BrainEngine, handlerOpts: IngestCaptureHandlerOptions = {}) {
   return async function ingestCaptureHandler(job: MinionJobContext): Promise<IngestCaptureResult> {
     const data = job.data as { event?: unknown; slug?: unknown; sourceId?: unknown; writer?: unknown };
     const event = data.event as IngestionEvent | undefined;
@@ -183,48 +294,10 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
     // through put_page will use this flag.
     const untrustedPayload = event.untrusted_payload === true;
 
-    // For text-typed events, content is the inline markdown/text. For
-    // binary types (image/audio/video/pdf), content is a path-or-URI that
-    // the content-type processor pipeline transforms. The v1 wave lands
-    // the text path; processors arrive in subsequent commits.
-    const isText =
-      event.content_type === 'text/markdown' ||
-      event.content_type === 'text/plain' ||
-      event.content_type === 'text/html' ||
-      event.content_type === 'application/json' ||
-      event.content_type === 'unknown';
-
     // #3756: tombstones carry no importable content — they name a page to
     // delete. Content-type gating below is an import concern; skip it.
     const isTombstone = event.kind === 'tombstone';
-
-    if (isTombstone && event.untrusted_payload !== false) {
-      // Trusted-source gate: an untrusted channel (webhook payload, URL
-      // fetcher) must never be able to delete pages. FAIL-CLOSED: deletes
-      // require the EXPLICIT trusted marker (untrusted_payload: false) —
-      // rejecting only `=== true` left an omitted flag treated as trusted,
-      // so any emitter that forgot the field could tombstone pages. Fail
-      // the job loud so the attempt is visible in the jobs ledger, not
-      // silently dropped.
-      throw new Error(
-        'ingest_capture: refusing tombstone without an explicit trusted marker — ' +
-          'deletes are only honored from trusted local emitters that set ' +
-          'untrusted_payload: false on the event',
-      );
-    }
-
-    if (!isText && !isTombstone) {
-      // Binary content without a processor would land as a path-string
-      // page, which isn't useful. Surface as job-level error so the
-      // operator sees the gap in `gbrain doctor` and can decide whether
-      // to install the appropriate skillpack-distributed processor.
-      throw new Error(
-        `ingest_capture: content_type '${event.content_type}' requires a content-type ` +
-          `processor that is not yet installed. Install a processor skillpack ` +
-          `(e.g. gbrain-audio-transcribe, gbrain-image-ocr) or pre-extract the ` +
-          `content to text/markdown before emitting.`,
-      );
-    }
+    const payloadPlan = assertIngestCapturePayload(event, isTombstone);
 
     // noEmbed defaults to true. Mirrors the sync handler's pattern:
     // embed runs as a separate Minion job (autopilot's embed phase OR an
@@ -298,13 +371,31 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
     // nothing, so it never reverts a newer edit. Tombstones and jobs queued without a key keep their old behavior.
     const appliedKey = !isTombstone && job.idempotency_key ? job.idempotency_key : null;
     const managedOutcome = (outcome: { noop?: boolean; chunks?: number }) => captured(outcome.noop ? 'skipped' : 'imported', Number(outcome.chunks ?? 0));
-    const journal = managed ? { sourceIds: [...new Set([sourceId ?? 'default', 'default'])], slug: slug.toLowerCase(), result: managedOutcome } : undefined;
+    const journal = managed ? { sourceIds: [...new Set([sourceId ?? 'default', 'default'])], slug: normalizeSlug(slug), result: managedOutcome } : undefined;
     const applied = appliedKey ? await readAppliedCapture<IngestCaptureResult>(engine, appliedKey, journal) : null;
     if (applied) return applied;
 
+    // Resolve confined private snapshot AFTER readAppliedCapture so 90-day replay
+    // idempotency survives snapshot GC, and pass ONE identical serialized UTF-8
+    // Markdown string to visibility/readers, writeGate, CAS, and both writers.
+    let effectiveContent = event.content;
+    if (!isTombstone && payloadPlan.snapshotSha256) {
+      const snapshotDir = await resolveConfiguredSnapshotDir(engine, handlerOpts.snapshotDir);
+      const snapshotBytes = await readConfinedSnapshot(snapshotDir, payloadPlan.snapshotSha256, handlerOpts.maxSnapshotBytes);
+      const maxZipRatio = parseZipMaxRatioConfig(await readOptionalEngineConfig(engine, 'ingestion.zip_max_ratio'));
+      const origFilename = typeof event.metadata?.original_filename === 'string' ? event.metadata.original_filename : undefined;
+      const mimeHint = typeof event.metadata?.mime_hint === 'string' ? event.metadata.mime_hint : event.content_type;
+      const { serialized } = await defaultDocumentConverterRegistry.convertAndSerialize(
+        snapshotBytes,
+        { ...(origFilename ? { filename: origFilename } : {}), mimetype: mimeHint },
+        { maxCompressionRatio: maxZipRatio },
+      );
+      effectiveContent = serialized.markdown;
+    }
+
     const webhookWrite = untrustedPayload && event.source_kind === 'webhook' && !isTombstone;
     if (sourceFallback) refuseWebhookFallback(webhookWrite, slug, sourceFallback);
-    const checkWriter = (sid: string) => webhookWrite ? assertWebhookWriterMayReplace(engine, data.writer, sid, slug, event.content) : Promise.resolve(undefined);
+    const checkWriter = (sid: string) => webhookWrite ? assertWebhookWriterMayReplace(engine, data.writer, sid, slug, effectiveContent) : Promise.resolve(undefined);
     let checkedRevision = await checkWriter(sourceId ?? 'default');
     const door = (operation: 'put_page' | 'delete_page', sid: string, params: Record<string, unknown>) => submitPageMutation(
       { engine, config: { engine: engine.kind } as OperationContext['config'], remote: false, dryRun: false, sourceId: sid, logger: { info() {}, warn() {}, error() {} } },
@@ -373,7 +464,7 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
         await checkWriter(sid);
         appliedSince = appliedKey ? await readAppliedCapture<IngestCaptureResult>(engine, appliedKey, journal) : null;
         if (appliedSince) return {};
-        return door('put_page', sid, { content: event.content, content_origin: 'tool_output', source_kind: event.source_kind, source_uri: event.source_uri,
+        return door('put_page', sid, { content: effectiveContent, content_origin: 'tool_output', source_kind: event.source_kind, source_uri: event.source_uri,
           ingested_via: 'ingest_capture', ...(snapshot ? { expected_revision: snapshot.revision } : {}), ...(request ? { request_id: request } : {}),
           // #2044/#4548: as `remote: untrustedPayload` does unmanaged, an untrusted body keeps the non-world facts rows and takes rows its sender could not see.
           ...(untrustedPayload ? { keep_hidden_rows: true } : {}) });
@@ -408,7 +499,7 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
     // whole write rolls back (null) and the stored result is returned. The FK retry's first transaction rolls its record back too.
     const importAs = async (sid: string | undefined) => {
       try {
-        return await importFromContent(engine, slug, event.content, { ...importOpts, sourceId: sid, ...(checkedRevision !== undefined ? { expectedBaseRevision: checkedRevision } : {}), ...(appliedKey ? { beforeCommit: async (tx: BrainEngine) => {
+        return await importFromContent(engine, slug, effectiveContent, { ...importOpts, sourceId: sid, ...(checkedRevision !== undefined ? { expectedBaseRevision: checkedRevision } : {}), ...(appliedKey ? { beforeCommit: async (tx: BrainEngine) => {
           if (!await recordAppliedCapture(tx, appliedKey, sid ?? 'default', slug, captured('imported', 0))) throw new CaptureAlreadyApplied();
         } } : {}) });
       } catch (err) {
@@ -431,16 +522,18 @@ export function makeIngestCaptureHandler(engine: BrainEngine) {
       }
     }
     if (result === null) return (await readAppliedCapture<IngestCaptureResult>(engine, appliedKey!))!;
-    const refused = result.refusal?.code === 'visibility_noncanonical';
+    const refused = result.refusal?.code === 'visibility_noncanonical' || result.refusal?.code === 'readers_noncanonical';
     if (sourceFallback) {
       console.error(
         `[WARN] ingest_capture: requested source '${sourceFallback.requested}' unavailable ` +
         `(${sourceFallback.reason}); ${refused ? 'refused' : 'wrote'} under default`,
       );
     }
-    // #7880: nothing was stored; the job refuses visibility_not_applied without a retry, as the door's put_page refuses it on a managed brain.
+    // #7880: nothing was stored; the job refuses without a retry (visibility_not_applied, or readers_noncanonical for a readers key page access does not read), as the door's put_page refuses it on a managed brain.
     if (refused) {
-      throw privateRequestRefusal({ slug: result.slug, source_id: sourceFallback ? 'default' : sourceId ?? 'default' }, parseMarkdown(event.content, `${result.slug}.md`).frontmatter);
+      const refusedAs = { slug: result.slug, source_id: sourceFallback ? 'default' : sourceId ?? 'default' };
+      if (result.refusal?.code === 'readers_noncanonical') throw readersNoncanonicalRefusal(refusedAs, [], false);
+      throw privateRequestRefusal(refusedAs, parseMarkdown(effectiveContent, `${result.slug}.md`).frontmatter);
     }
 
     // The final result replaces the provisional one; an import that wrote nothing (no transaction ran) inserts the row here.

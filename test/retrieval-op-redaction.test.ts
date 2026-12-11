@@ -89,6 +89,14 @@ beforeAll(async () => {
   await engine.upsertEventProjection({ depthSlug: 'people/alice-example', eventSlug: 'notes/n1', date: TODAY, summary: planted('event'), sourceId: SRC });
   const page = await engine.getPage('notes/n1', { sourceId: SRC });
   await engine.addTakesBatch([{ page_id: (page as { id: number }).id, row_num: 1, claim: planted('take'), kind: 'view', holder: 'world', weight: 0.8 }] as never);
+  // Airteam fork surfaces: an initiative page (initiatives_list / initiative_status) and a take proposal (id 1).
+  await engine.putPage('initiatives/sweep', {
+    type: 'initiative', title: planted('initiative'), compiled_truth: planted('initiative body'),
+    frontmatter: { status: 'active', finish_note: planted('finish note') },
+  }, { sourceId: SRC });
+  await engine.executeRaw(
+    `INSERT INTO take_proposals (source_id, page_slug, content_hash, prompt_version, proposal_run_id, claim_text, kind, holder, weight, model_id)
+     VALUES ($1, 'notes/n1', 'sweep', 'sweep', 'sweep', $2, 'view', 'world', 0.7, 'sweep')`, [SRC, planted('proposal')]);
   for (const slug of ['people/alice-example', 'notes/n1', 'misc/orphan', 'stubs/s1']) {
     const p = await engine.getPage(slug, { sourceId: SRC });
     await installFixtureChunks(engine, slug, [{ chunk_index: 0, chunk_text: p!.compiled_truth, chunk_source: 'compiled_truth', token_count: 8 }], { sourceId: SRC });
@@ -133,6 +141,11 @@ type Row = { args: Record<string, unknown>; content?: false; remote?: false } | 
 const SWEEP: Record<string, Row> = {
   // retrieval — read
   entity: { args: { name: 'people/alice-example' } },
+  // Airteam fork reads (fixture: initiatives/sweep and take proposal 1).
+  initiatives_list: { args: {} },
+  initiative_status: { args: { slug: 'initiatives/sweep' } },
+  takes_proposals_list: { args: {} },
+  takes_proposal_get: { args: { id: 1 } },
   synthesize: { skip: 'LLM-backed; keyless test env returns no composition. Wrapper coverage is the registration test below.' },
   list_pages: { args: { limit: 100 } },
   find_pages: { args: { pattern: '*', limit: 100 } },
@@ -143,6 +156,7 @@ const SWEEP: Record<string, Row> = {
   query: { args: { query: 'PLANTMARK note body', limit: 20 } },
   search_exact: { args: { phrase: 'PLANTMARK' } },
   whois: { args: { query: planted('person') } },
+  known_names: { args: {} },
   assemble_evidence: { args: { hits: [{ source_id: SRC, slug: 'notes/n1', chunk_id: 0 }], return_unit: 'page' } },
   search_by_image: { skip: 'needs image-embedding infra; cross-modal suites own it. Wrapper coverage is the registration test below.' },
   get_links: { args: { slug: 'notes/n1' } },
@@ -150,6 +164,8 @@ const SWEEP: Record<string, Row> = {
   traverse_graph: { args: { slug: 'notes/n1', depth: 2 } },
   rank_entities: { args: {} },
   get_timeline: { args: { slug: 'people/alice-example' } },
+  entity_timeline: { args: { slug: 'people/alice-example' } },
+  find_conflicts: { args: { slug: 'people/alice-example' }, content: false },
   advisor: { skip: 'aggregate advisory over the installed skill stack; advisor suites own it' },
   get_ingest_log: { args: { limit: 50 } },
   find_orphans: { args: {} },
@@ -177,6 +193,7 @@ const SWEEP: Record<string, Row> = {
   find_contradictions: { args: {}, content: false },
   find_experts: { args: { topic: 'PLANTMARK', limit: 10 } },
   find_trajectory: { args: { entity_slug: 'people/alice-example' } },
+  learned: { args: { since: '2000-01-01' }, content: false },
   code_callers: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   code_callees: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   code_def: { skip: 'code-index fixture pipeline; code-intel suites own it' },
@@ -184,6 +201,9 @@ const SWEEP: Record<string, Row> = {
   code_blast: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   code_flow: { skip: 'code-index fixture pipeline; code-intel suites own it' },
   open_loops: { args: {}, content: false },
+  check_claims: { args: { text: 'PLANTMARK has 3 widgets.' }, content: false },
+  household_due: { args: {}, content: false },
+  at_risk: { args: {}, content: false },
   // retrieval — write/admin/agent (add_timeline_entry echoes the stored entry in its receipt)
   add_timeline_entry: { args: { slug: 'notes/n1', date: TODAY, summary: planted('new timeline'), request_id: randomUUID() } },
   ontology_propose: { skip: 'write op; returns the merged ontology row, covered by the wrapper registration test' },
@@ -203,6 +223,9 @@ const SWEEP: Record<string, Row> = {
   takes_scorecard: { args: {} },
   takes_calibration: { args: {} },
   whoami: { args: {} },
+  capabilities: { args: {} },
+  onboarding_status: { args: {} },
+  propose_jobs: { args: { days: 7 } },
   sources_list: { args: {} },
   sources_status: { args: { id: SRC } },
   sources_resolve_path: { skip: 'needs a Git checkout of the source; returns paths, slugs, states and counts, never page text; test/sources-resolve-path.test.ts owns it' },

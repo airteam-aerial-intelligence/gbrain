@@ -391,7 +391,11 @@ export async function spliceSegmentedBody(engine: BrainEngine, input: SegmentedS
       body_bytes: page.bodyBytes + delta, truth_bytes: page.truthBytes + truthDelta, body_lines: page.bodyLines + lines,
       segment_count: seq, segmenter_version: SEGMENTER_VERSION,
       truth_lead: lead('truth', page.truthLead), timeline_lead: lead('timeline', page.timelineLead),
-      body_flags: { ...flags, has_protected: flags.has_protected === true || out.some(item => (item.row.protectedRegions as StoredRegion[]).length > 0) },
+      body_flags: {
+        ...flags,
+        has_protected: flags.has_protected === true || out.some(item => (item.row.protectedRegions as StoredRegion[]).length > 0),
+        ...(flags.outline_commonmark === true || input.full ? { outline_commonmark: true } : {}),
+      },
     };
     const chunkable = await occurrencesWithoutChunks(engine, page.id, page.generation, changed);
     const chunks = await stageOccurrenceChunks(engine, { pageId: page.id, sourceId: input.sourceId, slug: input.slug, generation, occurrences: chunkable,
@@ -403,7 +407,7 @@ export async function spliceSegmentedBody(engine: BrainEngine, input: SegmentedS
     await engine.setBodyStagingState(stagingId, 'prepared');
     return { rescanned: false, prepared: { stagingId, expectedGeneration: page.generation, newGeneration: generation, createRows: null, createChunks: null,
       closeOccurrences, retireChunkOccurrences, unchunked: input.chunking.quarantined ? 0 : chunkable.length - chunks.occurrences, priorStale: !page.sealed, body,
-      bodyUnchanged: changed.length === 0 && retireChunkOccurrences.length === 0, rows: { texts: fresh.length, manifest: changed.length, chunks: chunks.rows },
+      bodyUnchanged: changed.length === 0 && retireChunkOccurrences.length === 0, textUnchanged: changed.length === 0 && closeOccurrences.length === 0, rows: { texts: fresh.length, manifest: changed.length, chunks: chunks.rows },
       stagedChunkIndexes: chunks.indexes } };
   } catch (error) {
     await engine.setBodyStagingState(stagingId, 'aborted').catch(() => undefined);

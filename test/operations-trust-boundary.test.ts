@@ -98,6 +98,8 @@ describe('operations contract — every op has scope + correct mutability shape'
       'sources_admin',
       'users_admin',
       'agent',
+      // Airteam fork: remote file transfer, granted on its own (admin implies it).
+      'files',
     ]);
     // Remote-gated exception (#2598, same allowlist as test/oauth.test.ts):
     // `think` is read-scoped for OAuth/MCP because its handler forces
@@ -138,6 +140,8 @@ describe('operations contract — every op has scope + correct mutability shape'
       'sources_admin',
       'users_admin',
       'agent',
+      // Airteam fork: remote file transfer, granted on its own (admin implies it).
+      'files',
     ]);
     for (const op of operations) {
       expect(
@@ -225,6 +229,14 @@ describe('mcpOperations filter — localOnly ops are excluded from the HTTP-expo
     // literal in the same commit.
     const LOCAL_ONLY_SNAPSHOT = [
       'chronicle_backfill',
+      // Suspended remote code reads (#5052): hidden from remote MCP catalogs
+      // while remaining available to trusted local CLI callers.
+      'code_blast',
+      'code_callees',
+      'code_callers',
+      'code_def',
+      'code_flow',
+      'code_refs',
       'code_traversal_cache_clear',
       // v0.46.31.0 chat-connectors wave: both drive local connector CLIs +
       // filesystem state; remote callers get them via the CLI only.
@@ -234,15 +246,20 @@ describe('mcpOperations filter — localOnly ops are excluded from the HTTP-expo
       'entity_identity_link',
       'entity_identity_unlink',
       'extraction_review',
-      'file_list',
       'file_register',
       'file_upload',
-      'file_url',
       'file_verify',
       'get_recent_transcripts',
       'get_skill_retention',
+      // GST-3825 H1: recomputes household readers on the brain host only (gbrain household replace).
+      'household_replace',
       'import_skill_proposal',
       'migrate_embeddings',
+      // Airteam fork: the notification outbox is operated from the brain host only.
+      'notify_backfill',
+      'notify_drain',
+      'notify_retry',
+      'notify_status',
       'prune_skill_revisions',
       'purge_deleted_pages',
       'retain_skill_revision',

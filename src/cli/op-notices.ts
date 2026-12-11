@@ -12,14 +12,14 @@
  * until the count worsens or a new source or kind appears.
  */
 import { createHash } from 'node:crypto';
-import { cliRenderContext, renderAction, renderNotice, type Action, type Notice } from '../core/agent-output.ts';
+import { cliRenderContext, renderAction, renderNotice, type Action, type Notice, type RenderedNotice } from '../core/agent-output.ts';
 import { renderCliNotices } from '../core/agent-markers.ts';
-import { isInteractive } from '../core/interaction.ts';
+import { isHumanStderr } from '../core/interaction.ts';
 import { admitAcrossCliCalls, processNoticeLedger, mutedNoticeCodes } from '../core/notice-ledger.ts';
 import { takeChatFallbackHopNotices } from '../core/ai/fallback-hop-queue.ts';
 import { getCliOptions } from '../core/cli-options.ts';
 import { loadConfig } from '../core/config.ts';
-import type { RetrievalCoverage } from '../core/search/retrieval-coverage.ts';
+import { isPendingProjectionCappedZero, type RetrievalCoverage } from '../core/search/retrieval-coverage.ts';
 import { degradedStampFor, degradedStampLine, type DegradedStamp } from '../core/degraded-stamp.ts';
 
 let pending: Notice[] = [];
@@ -75,6 +75,17 @@ export function withRoutedDegradedStamp(op: string, result: unknown, meta: Recor
   return withDegradedStamp(result, json, (meta?.degraded as DegradedStamp | undefined) ?? degradedStampFor(op, result, meta, []));
 }
 
+/** G8: a read the live serve answered gets its degraded stamp and notices where a cold run puts them (applyCliOpNotices). */
+export function withDelegatedMeta(op: string, result: unknown, meta: Record<string, unknown>, json: boolean): { result: unknown; stderr?: string } {
+  const stamped = withRoutedDegradedStamp(op, result, meta, json);
+  const rendered = Array.isArray(meta.gbrain_notices) ? meta.gbrain_notices as RenderedNotice[] : [];
+  if (rendered.length === 0) return stamped;
+  const isObject = typeof stamped.result === 'object' && stamped.result !== null && !Array.isArray(stamped.result);
+  if (json && isObject) return { ...stamped, result: { ...(stamped.result as Record<string, unknown>), notices: rendered } };
+  const stderr = (stamped.stderr ?? '') + (renderCliNotices(rendered, { json: false, tty: isHumanStderr(), stdoutIsData: true }).stderr ?? '');
+  return stderr ? { result: stamped.result, stderr } : { result: stamped.result };
+}
+
 /**
  * Drain the captured notices into the result (`--json` objects) and/or a stderr string. With `call` (the op and its
  * retrieval meta), the degraded stamp is derived from the result and every captured notice, before dedupe.
@@ -97,7 +108,7 @@ function applyAdmittedNotices(result: unknown, json: boolean, captured: Notice[]
   if (rendered.length === 0) return { result };
   const isObject = typeof result === 'object' && result !== null && !Array.isArray(result);
   if (json && isObject) return { result: { ...(result as Record<string, unknown>), notices: rendered } };
-  const out = renderCliNotices(rendered, { json: false, tty: isInteractive(), stdoutIsData: true });
+  const out = renderCliNotices(rendered, { json: false, tty: isHumanStderr(), stdoutIsData: true });
   return { result, stderr: out.stderr };
 }
 
@@ -119,7 +130,7 @@ const INCOMPLETE_STAGES: ReadonlySet<string> = new Set(['vector_candidates_incom
 export function retrievalIncompleteLine(meta: Record<string, unknown> | null | undefined): string {
   const coverage = meta?.coverage as RetrievalCoverage | undefined;
   const total = coverage?.pending_projection, could = coverage?.could_affect?.pending_projection;
-  const counted = typeof total === 'number' && typeof could === 'number';
+  const counted = typeof total === 'number' && typeof could === 'number' && !isPendingProjectionCappedZero(coverage);
   const stages = (Array.isArray(meta?.degraded) ? [...new Set((meta.degraded as Array<{ stage?: string }>).map(d => d?.stage))] : [])
     .filter((s): s is string => typeof s === 'string' && INCOMPLETE_STAGES.has(s))
     .filter(s => s !== 'projection_pending' || !counted || (could > 0 && admitAcrossCliCalls(`${cliBrainKey()}|projection_pending`, total)));
