@@ -118,6 +118,9 @@ const NOT_READ_BEHAVIOR = new Set([
   'GBRAIN_SHADOW_CHILD', 'GBRAIN_SHADOW_SESSION',
   // Shadow capture's kill switch only stops recording; an answer never changes.
   'GBRAIN_SHADOW_CAPTURE',
+  // Airteam fork: write-side settings (remote upload cap, secret refusal on write), outbound notification sinks and the
+  // Slack interaction signing secret of serve --http; none changes a read's answer or where its text goes.
+  'GBRAIN_NOTIFY_SINKS', 'GBRAIN_REMOTE_UPLOAD_MAX_BYTES', 'GBRAIN_SECRETS_ON_WRITE', 'GBRAIN_SLACK_SIGNING_SECRET',
   // Read only by the nightly shadow replay, which refuses by name when it is set (the Postgres arm is not in this release).
   'GBRAIN_SHADOW_REPLAY_POSTGRES_URL',
   // Read only by `gbrain engine shadow seed` (a local CLI command, never a socket read) to set the seed's time budget.

@@ -71,7 +71,7 @@ describe('gbrain models — nightly quality probe routes', () => {
     const home = emptyHome();
     const report = JSON.parse(await captureModels(new StubConfigEngine({
       ...REPORTED_TIERS,
-      'models.eval.cross_modal.slot_b': 'claude-cli:claude-fable-5',
+      'models.eval.cross_modal.slot_b': 'claude-cli:claude-opus-5',
     }), ['--json'], home));
 
     const lmeRow = report.per_task.find((r: { key: string }) => r.key === 'models.eval.longmemeval');
@@ -81,7 +81,7 @@ describe('gbrain models — nightly quality probe routes', () => {
     expect(report.nightly_probe.extractor).toEqual({ model: 'claude-cli:claude-sonnet-5', source: 'config: models.tier.utility' });
     expect(report.nightly_probe.slots).toEqual([
       { id: 'A', model: 'claude-cli:claude-opus-5-5', source: 'substitute for google:gemini-4-neon (no usable provider)' },
-      { id: 'B', model: 'claude-cli:claude-fable-5', source: 'config: models.eval.cross_modal.slot_b' },
+      { id: 'B', model: 'claude-cli:claude-opus-5', source: 'config: models.eval.cross_modal.slot_b' },
       { id: 'C', model: 'claude-cli:claude-opus-5-5', source: 'substitute for deepseek:deepseek-v4-pro (no usable provider)' },
     ]);
     expect(report.nightly_probe.environment_note).toBe(environmentNote(home));
@@ -92,10 +92,10 @@ describe('gbrain models — nightly quality probe routes', () => {
     configureBrainGateway();
     const report = JSON.parse(await captureModels(new StubConfigEngine({
       ...REPORTED_TIERS,
-      'models.eval.longmemeval': 'claude-cli:claude-fable-5',
+      'models.eval.longmemeval': 'claude-cli:claude-opus-5',
     }), ['--json']));
 
-    expect(report.nightly_probe.reader).toEqual({ model: 'claude-cli:claude-fable-5', source: 'config: models.eval.longmemeval' });
+    expect(report.nightly_probe.reader).toEqual({ model: 'claude-cli:claude-opus-5', source: 'config: models.eval.longmemeval' });
     expect(report.nightly_probe.slots[1]).toEqual({ id: 'B', model: 'anthropic:claude-opus-5-5', source: 'panel default' });
   });
 

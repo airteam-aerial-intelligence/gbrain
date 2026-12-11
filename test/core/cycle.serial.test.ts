@@ -492,7 +492,8 @@ describe('runCycle — yieldBetweenPhases hook', () => {
     // GBRA-216: 31 (added `claim_conflicts` after edge_contradictions).
     // GBRA-438: 32 (added `bookkeeping_gc` after purge).
     // Nightly learning PR 1: 33 (added `learning_derive` after schema-suggest, before purge). #9906: 34 (+synthesize_people).
-    expect(hookCalls).toBe(34);
+    // Airteam fork: 35 (+ideas, the initiatives ideas phase).
+    expect(hookCalls).toBe(35);
   });
 
   test('hook exceptions do not abort the cycle', async () => {

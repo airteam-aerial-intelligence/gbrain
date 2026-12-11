@@ -65,9 +65,9 @@ describe('resolveNightlyProbeModelRoutes', () => {
     await withEnv(KEYLESS, async () => {
       const routes = await resolveNightlyProbeModelRoutes(stubBrain({
         ...REPORTED_TIERS,
-        'models.eval.longmemeval': 'claude-cli:claude-fable-5',
+        'models.eval.longmemeval': 'claude-cli:claude-opus-5',
       }));
-      expect(routes.reader).toEqual({ model: 'claude-cli:claude-fable-5', source: 'config_key' });
+      expect(routes.reader).toEqual({ model: 'claude-cli:claude-opus-5', source: 'config_key' });
       expect(routes.extractor.model).toBe('claude-cli:claude-sonnet-5');
     });
   });
@@ -77,10 +77,10 @@ describe('resolveNightlyProbeModelRoutes', () => {
       const routes = await resolveNightlyProbeModelRoutes(stubBrain({
         ...REPORTED_TIERS,
         'models.eval.cross_modal.slot_a': ' judge-alias ',
-        'models.aliases.judge-alias': 'claude-cli:claude-fable-5',
+        'models.aliases.judge-alias': 'claude-cli:claude-opus-5',
         'models.eval.cross_modal.slot_b': '   ',
       }));
-      expect(routes.slots).toEqual({ A: 'claude-cli:claude-fable-5' });
+      expect(routes.slots).toEqual({ A: 'claude-cli:claude-opus-5' });
     });
   });
 

@@ -20,7 +20,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { observeAIInvocations, type AIInvocation, type AIInvocationEvent, type AIInvocationUsage } from './invocation-guard.ts';
+import { currentAIAttribution, observeAIInvocations, type AIInvocation, type AIInvocationEvent, type AIInvocationUsage } from './invocation-guard.ts';
 import { currentChatPhase, estimateChatCostUsd, recordProviderCall, type ChatUsageRecord } from './chat-usage.ts';
 import { canonicalPricingKey, priceFor, type BudgetKind } from '../budget/reservation-cost.ts';
 import { isStdoutLoggingRedirected } from '../console-prefix.ts';
@@ -272,14 +272,38 @@ export function usageRowOf(event: AIInvocationEvent, cost: number | null): ChatU
 function observeUsage(event: AIInvocationEvent): void {
   let cost: number | null = null;
   try { cost = priceCall(event.call.model, event.call.kind, event.usage); } catch { /* fail-open */ }
-  // A refused call never reached the provider: it is logged, not counted or recorded.
-  if (event.outcome !== 'refused') {
+  // A refused call never reached the provider: it is logged, not counted or recorded. A batch submission's usage is
+  // the worst-case bound the spend meter holds, not what was answered: it is logged, and each answered request is
+  // counted and recorded at the batch price when the batch settles (recordSettledBatchAnswer).
+  if (event.outcome !== 'refused' && event.call.route !== 'batch') {
     try { addToScopes(event, cost); } catch { /* fail-open */ }
   }
   try { emitUsageLine(llmCallLine(event, cost)); } catch { /* fail-open */ }
-  if (event.outcome !== 'refused') {
+  if (event.outcome !== 'refused' && event.call.route !== 'batch') {
     try { recordProviderCall(usageRowOf(event, cost)); } catch { /* fail-open */ }
   }
+}
+
+/**
+ * One answered request of a settled Anthropic batch, at its known batch-rate cost: counted in the enclosing usage
+ * scopes, logged as a `gbrain.llm_call` line and recorded as one chat_usage_log row, attributed like any provider call
+ * (the settling caller's attribution, with the batch's phase). `usage.inputTokens` is the uncached input. Never throws.
+ */
+export function recordSettledBatchAnswer(input: {
+  model: string; phase: string | null; cost_usd: number;
+  usage: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
+}): void {
+  try {
+    installUsageObservability();
+    const attribution = { ...(currentAIAttribution() ?? {}), ...(input.phase ? { phase: input.phase } : {}) };
+    const event: AIInvocationEvent = {
+      call: { operation: 'model_batch.answer', kind: 'chat', model: input.model, route: 'batch' },
+      outcome: 'ok', usage: input.usage, startedAt: Date.now(), ms: 0, attribution,
+    };
+    try { addToScopes(event, input.cost_usd); } catch { /* fail-open */ }
+    try { emitUsageLine(llmCallLine(event, input.cost_usd)); } catch { /* fail-open */ }
+    try { recordProviderCall(usageRowOf(event, input.cost_usd)); } catch { /* fail-open */ }
+  } catch { /* fail-open: accounting must never break settlement */ }
 }
 
 let installed = false;

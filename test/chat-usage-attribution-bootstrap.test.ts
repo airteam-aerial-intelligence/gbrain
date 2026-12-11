@@ -24,13 +24,22 @@ const BASE: ChatUsageRecord = {
 describe('chat_usage_log attribution — bootstrap only (no numbered migration)', () => {
   let engine: PGLiteEngine;
 
+  // A snapshot-loaded engine's initSchema() returns before the forward-reference bootstrap, which is the only upgrade
+  // path for these columns: run this file cold. Saved and restored in hooks (check:test-env-opt-ins).
+  let savedSnapshot: string | undefined;
   beforeAll(async () => {
+    savedSnapshot = process.env.GBRAIN_PGLITE_SNAPSHOT;
+    delete process.env.GBRAIN_PGLITE_SNAPSHOT;
     engine = new PGLiteEngine();
     await engine.connect({});
     await engine.initSchema();
   }, 60_000);
 
-  afterAll(async () => { await engine.disconnect(); });
+  afterAll(async () => {
+    await engine.disconnect();
+    if (savedSnapshot === undefined) delete process.env.GBRAIN_PGLITE_SNAPSHOT;
+    else process.env.GBRAIN_PGLITE_SNAPSHOT = savedSnapshot;
+  });
 
   const columns = async () => (await engine.executeRaw<{ column_name: string; data_type: string }>(
     `SELECT column_name, data_type FROM information_schema.columns WHERE table_name = 'chat_usage_log'`))

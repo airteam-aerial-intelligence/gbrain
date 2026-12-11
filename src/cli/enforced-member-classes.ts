@@ -34,6 +34,13 @@ const WRITE_OPS = [
 
 /** Operations the mode refuses: admin and local-only surfaces, label and batch writes, and reads without a leak test. */
 const REFUSED_OPS = [
+  // Airteam fork operations, refused until each has a no-trace test like the reads and writes above: remote file
+  // transfer, take-proposal review, notification outbox, initiatives and ideas.
+  'file_upload_begin', 'file_upload_part', 'file_upload_commit', 'file_upload_abort', 'file_get',
+  'takes_proposals_list', 'takes_proposal_get', 'takes_proposal_accept', 'takes_proposal_reject',
+  'notify_status', 'notify_backfill', 'notify_drain', 'notify_retry',
+  'initiatives_list', 'initiative_status', 'initiative_start', 'initiative_bind_slack', 'finish_initiative',
+  'initiative_merge_apply', 'idea_submit', 'idea_resolve',
   // reads not yet covered by a no-trace test (each can move to READ_OPS with one)
   'assemble_evidence', 'check_claims', 'chronicle_day', 'chronicle_last_seen', 'chronicle_on_this_day', 'chronicle_since', 'context_pack',
   'delta', 'entity_identity_list', 'known_names', 'extraction_pending', 'fetch', 'find_contradictions', 'find_conflicts', 'entity_timeline', 'find_trajectory',

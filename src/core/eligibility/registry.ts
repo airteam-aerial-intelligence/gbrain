@@ -64,7 +64,8 @@ export const OP_READ_TRUST: Readonly<Record<string, ReadTrustHandling>> = {
   propose_jobs: 'labeled',
   // Held at the unlisted default (refused under a token floor) pending a trust-posture call: it returns config-derived
   // settings and rule text, no stored memory text, so text_free would describe it but would admit floored connections.
-  get_memory_settings: 'labeled',
+  get_memory_settings: 'labeled',  // Airteam fork reads: proposed takes and initiative/idea pages are stored memory text with no per-row floor.
+  takes_proposals_list: 'labeled', takes_proposal_get: 'labeled', initiatives_list: 'labeled', initiative_status: 'labeled',
 };
 
 /** The class an op resolves to; an unlisted read op is held to the strictest (`labeled`) rule. */

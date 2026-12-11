@@ -27,6 +27,8 @@ import { mergedProviderEnv } from '../ai/provider-env.ts';
  * cannot skip this decision.
  */
 export const READ_BEHAVIOR_ENV: readonly string[] = [
+  // Airteam fork: GBRAIN_USAGE_LOG picks where a read's provider-call usage lines go (stderr, stdout or off).
+  'GBRAIN_USAGE_LOG',
   'GBRAIN_SEARCH_EXCLUDE', 'GBRAIN_SEARCH_SALVAGE', 'GBRAIN_SEARCH_DEBUG', 'GBRAIN_SOURCE_BOOST', 'GBRAIN_RECENCY_DECAY',
   'GBRAIN_FTS_LANGUAGE', 'GBRAIN_HNSW_ITERATIVE_SCAN', 'GBRAIN_VECTOR_LEGACY_GUARD', 'GBRAIN_PROJECTION_READINESS_CACHE',
   'GBRAIN_REMOTE_PRIVATE_PAGES', 'GBRAIN_RLS_SCOPE_BINDING', 'GBRAIN_STALENESS_CEILING_HOURS', 'GBRAIN_SERVE_DEGRADED',

@@ -22,6 +22,7 @@ import type { BrainEngine } from '../../engine.ts';
 import { batchLaneEligibility, chatOnBatchLane, type ChatOpts, type ChatResult } from '../gateway.ts';
 import { invokeAI, isAIInvocationPolicyError } from '../invocation-guard.ts';
 import { recordChatUsage } from '../chat-usage.ts';
+import { recordSettledBatchAnswer } from '../usage-observability.ts';
 import { settle as settleSpendHold } from '../../minions/budget-meter.ts';
 import { resolveChatContextTokens } from '../model-resolver.ts';
 import { priceFor, type PricingOverrides } from '../../budget/reservation-cost.ts';
@@ -517,6 +518,8 @@ async function collectResults(engine: BrainEngine, batch: BatchRow, transport: A
     const read = n('cache_read_input_tokens'), write = n('cache_creation_input_tokens');
     recordChatUsage({ model: batch.model, provider: 'anthropic', phase: batch.phase, cost_usd: usd,
       usage: { input_tokens: n('input_tokens') + read + write, output_tokens: n('output_tokens'), cache_read_tokens: read, cache_write_tokens: write } });
+    recordSettledBatchAnswer({ model: batch.model, phase: batch.phase, cost_usd: usd,
+      usage: { inputTokens: n('input_tokens'), outputTokens: n('output_tokens'), cacheReadTokens: read, cacheWriteTokens: write } });
   }
   await settleSpendHolds(engine, batch, settled);
   return true;
