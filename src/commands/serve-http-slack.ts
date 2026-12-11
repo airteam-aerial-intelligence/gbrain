@@ -13,7 +13,9 @@ import { receiveSlackInteraction, SLACK_INTERACTIONS_PATH } from '../core/notifi
 
 export function mountSlackInteractions(app: Express, ctx: Pick<ServeHttpContext, 'engine'>): void {
   const limiter = rateLimit({ windowMs: 60_000, limit: 120, standardHeaders: true, legacyHeaders: false });
-  app.post(SLACK_INTERACTIONS_PATH, limiter, express.raw({ type: '*/*', limit: '256kb' }), async (req: Request, res: Response) => {
+  // A local literal (typed to the shared constant) so the route golden's AST reader resolves the path.
+  const interactionsPath: typeof SLACK_INTERACTIONS_PATH = '/integrations/slack/interactions';
+  app.post(interactionsPath, limiter, express.raw({ type: '*/*', limit: '256kb' }), async (req: Request, res: Response) => {
     const signature = req.header('X-Slack-Signature');
     const timestamp = req.header('X-Slack-Request-Timestamp');
     if (!signature || !timestamp) { res.status(401).json({ error: 'missing_signature' }); return; }
