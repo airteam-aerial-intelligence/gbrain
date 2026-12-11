@@ -88,7 +88,9 @@ describe('request_tools catalog (no args)', () => {
     expect(names).toContain('put_page');
     expect(names).toContain('request_tools');
     // localOnly ops are hidden on network transports (D7)…
-    expect(names).not.toContain('file_list');
+    // (Airteam fork: file_list is remote-callable under the files scope, so a still-localOnly op stands in for it.)
+    expect(names).not.toContain('migrate_embeddings');
+    expect(names).not.toContain('notify_drain');
     expect(names).not.toContain('sync_brain');
     // …and publish-gated ops are hidden while their gate is off (default).
     expect(names).not.toContain('list_skills');
@@ -375,7 +377,7 @@ describe('request_tools {tools: [...]} descriptor fetch (D5)', () => {
     const body = parsed(res);
     expect(Array.isArray(body.tools)).toBe(true);
     const names = body.tools.map((t: { name: string }) => t.name);
-    // Visible + deduped: put_page (write scope), file_list (localOnly), and
+    // Visible + deduped: put_page (write scope), file_list (files scope; airteam fork), and
     // the unknown name are all silently omitted.
     expect(names).toEqual(['get_page']);
     expect(body.tools[0].inputSchema.type).toBe('object');

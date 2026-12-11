@@ -21,6 +21,7 @@ import type { QualityProbeFailure } from '../src/core/audit-quality-probe.ts';
 import { estimateChatCostUsd, recordChatUsage, registerChatUsageSink, withChatPhase } from '../src/core/ai/chat-usage.ts';
 import { DEFAULT_SLOTS } from '../src/core/cross-modal-eval/runner.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { invokeAI } from '../src/core/ai/invocation-guard.ts';
 
 // ---------------------------------------------------------------------------
 // Hermetic audit dir per test
@@ -767,19 +768,23 @@ describe('runNightlyQualityProbe: metered chat spend (#5506)', () => {
   });
 
   test('#10425: both stages record under phase:nightly_quality_probe; calls outside the run and an enclosing phase keep theirs', async () => {
+    // Airteam fork: chat_usage_log rows come only from observed provider calls (recordProviderCall via the usage
+    // observer), so each stage makes one, and the row takes the phase in force when the call ran.
+    const providerCall = (model: string) => invokeAI({ operation: 'nightly_probe.test', kind: 'chat', model }, async () => null,
+      () => ({ inputTokens: usage.input_tokens, outputTokens: usage.output_tokens }));
     const phases: Array<[string, string | null]> = [];
     const unregister = registerChatUsageSink(record => { phases.push([record.model, record.phase]); });
     try {
       await withEnv({ GBRAIN_AUDIT_DIR: auditTmp }, async () => {
         const deps = (now: Date) => makeDeps({
           now: () => now,
-          runLongMemEval: async () => { recordChatUsage({ model: 'acme:reader', usage }); },
+          runLongMemEval: async () => { await providerCall('acme:reader'); },
           runCrossModalBatch: async () => {
-            recordChatUsage({ model: 'acme:judge', usage });
+            await providerCall('acme:judge');
             return { exitCode: 0, summary: { pass_count: 10, fail_count: 0, inconclusive_count: 0, error_count: 0, est_cost_usd: 0, verdict: 'pass' } };
           },
         });
-        recordChatUsage({ model: 'acme:direct', usage });
+        await providerCall('acme:direct');
         expect((await runNightlyQualityProbe(deps(new Date()))).outcome).toBe('pass');
         const nextNight = new Date(Date.now() + 25 * 60 * 60 * 1000);
         expect((await withChatPhase('job:example', () => runNightlyQualityProbe(deps(nextNight)))).outcome).toBe('pass');

@@ -305,7 +305,8 @@ describe('unknown_tool did-you-mean (leak-hardened)', () => {
   });
 
   test('localOnly op over HTTP uses the same builder (suggestion never names it)', async () => {
-    const out = await dispatchToolCall(stubEngine(null), 'file_list', {}, DISPATCH_OPTS);
+    // Airteam fork: file_list is remote-callable (files scope), so a still-localOnly op stands in for it.
+    const out = await dispatchToolCall(stubEngine(null), 'migrate_embeddings', {}, DISPATCH_OPTS);
     expect(out.isError).toBe(true);
     const envelope = body(out);
     expect(envelope.error).toBe('unknown_tool');

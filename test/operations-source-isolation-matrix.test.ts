@@ -205,6 +205,11 @@ const MATRIX: Row[] = [
   { name: 'rank_entities', mode: 'isolated', args: {} },
   { name: 'wanted_pages', mode: 'isolated', args: {} },
   { name: 'takes_list', mode: 'isolated', args: { limit: 50 } },
+  // Airteam fork reads.
+  { name: 'takes_proposals_list', mode: 'isolated', args: { status: 'all', limit: 50 } },
+  { name: 'takes_proposal_get', mode: 'isolated', args: { id: 2 } },
+  { name: 'initiatives_list', mode: 'isolated', args: {} },
+  { name: 'initiative_status', mode: 'isolated', args: { slug: 'initiatives/beta-init' } },
   { name: 'takes_search', mode: 'isolated', args: { query: 'BETAMARKER', limit: 20 } },
   { name: 'get_recent_salience', mode: 'isolated', args: { limit: 50 } },
   { name: 'find_anomalies', mode: 'isolated', args: {} },
@@ -338,6 +343,18 @@ beforeAll(async () => {
       }], { sourceId: src });
     }
   }
+  // Airteam fork surfaces: one take proposal per source (alpha id 1, beta id 2) and an initiative in srcbeta, the
+  // configured initiatives source, so an srcalpha caller is refused and a local control sees it.
+  for (const [src, mark] of [['srcalpha', 'ALPHAMARK'], ['srcbeta', 'BETAMARKER']] as const) {
+    await engine.executeRaw(
+      `INSERT INTO take_proposals (source_id, page_slug, content_hash, prompt_version, proposal_run_id, claim_text, kind, holder, weight, model_id)
+       VALUES ($1, $2, 'matrix', 'matrix', 'matrix', $3, 'take', 'world', 0.7, 'matrix')`,
+      [src, src === 'srcbeta' ? 'notes/beta-note' : 'notes/alpha-note', `${mark} proposed claim`]);
+  }
+  await engine.setConfig('initiatives.source', 'srcbeta');
+  await engine.putPage('initiatives/beta-init', {
+    type: 'initiative', title: 'BETAMARKER initiative', compiled_truth: 'BETAMARKER requirements', frontmatter: { status: 'active' },
+  }, { sourceId: 'srcbeta' });
   // Contradictions probe report (both-endpoints-beta finding).
   await (engine as any).writeContradictionsRun({
     run_id: 'matrix-run-1', judge_model: 'test', prompt_version: 'v1',

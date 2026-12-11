@@ -89,6 +89,14 @@ beforeAll(async () => {
   await engine.upsertEventProjection({ depthSlug: 'people/alice-example', eventSlug: 'notes/n1', date: TODAY, summary: planted('event'), sourceId: SRC });
   const page = await engine.getPage('notes/n1', { sourceId: SRC });
   await engine.addTakesBatch([{ page_id: (page as { id: number }).id, row_num: 1, claim: planted('take'), kind: 'view', holder: 'world', weight: 0.8 }] as never);
+  // Airteam fork surfaces: an initiative page (initiatives_list / initiative_status) and a take proposal (id 1).
+  await engine.putPage('initiatives/sweep', {
+    type: 'initiative', title: planted('initiative'), compiled_truth: planted('initiative body'),
+    frontmatter: { status: 'active', finish_note: planted('finish note') },
+  }, { sourceId: SRC });
+  await engine.executeRaw(
+    `INSERT INTO take_proposals (source_id, page_slug, content_hash, prompt_version, proposal_run_id, claim_text, kind, holder, weight, model_id)
+     VALUES ($1, 'notes/n1', 'sweep', 'sweep', 'sweep', $2, 'view', 'world', 0.7, 'sweep')`, [SRC, planted('proposal')]);
   for (const slug of ['people/alice-example', 'notes/n1', 'misc/orphan', 'stubs/s1']) {
     const p = await engine.getPage(slug, { sourceId: SRC });
     await installFixtureChunks(engine, slug, [{ chunk_index: 0, chunk_text: p!.compiled_truth, chunk_source: 'compiled_truth', token_count: 8 }], { sourceId: SRC });
@@ -133,6 +141,11 @@ type Row = { args: Record<string, unknown>; content?: false; remote?: false } | 
 const SWEEP: Record<string, Row> = {
   // retrieval — read
   entity: { args: { name: 'people/alice-example' } },
+  // Airteam fork reads (fixture: initiatives/sweep and take proposal 1).
+  initiatives_list: { args: {} },
+  initiative_status: { args: { slug: 'initiatives/sweep' } },
+  takes_proposals_list: { args: {} },
+  takes_proposal_get: { args: { id: 1 } },
   synthesize: { skip: 'LLM-backed; keyless test env returns no composition. Wrapper coverage is the registration test below.' },
   list_pages: { args: { limit: 100 } },
   find_pages: { args: { pattern: '*', limit: 100 } },

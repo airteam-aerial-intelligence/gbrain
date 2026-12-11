@@ -109,7 +109,9 @@ describe('locateMutablePackFile — bundled guard', () => {
     // investor, engineer, everything) are read-only too.
     expect(BUNDLED_PACK_NAMES.has('gbrain-investor')).toBe(true);
     expect(BUNDLED_PACK_NAMES.has('company-brain')).toBe(true);
-    expect(BUNDLED_PACK_NAMES.size).toBe(8);
+    // Airteam fork: gbrain-initiatives (initiative and idea page types) is bundled and read-only too.
+    expect(BUNDLED_PACK_NAMES.has('gbrain-initiatives')).toBe(true);
+    expect(BUNDLED_PACK_NAMES.size).toBe(9);
   });
 
   it('rejects gbrain-base-v2 with PACK_READONLY (bundled guard)', () => {

@@ -55,7 +55,10 @@ async function initiativeSlug(ctx: OperationContext, cfg: InitiativesConfig, ref
 
 const initiatives_list: Operation = {
   name: 'initiatives_list',
-  outputRedaction: 'no_stored_text',
+  // Returns stored text (titles, notes, facts): the retrieval wrapper redacts credentials in it.
+  outputRedaction: 'retrieval',
+  mutating: false,
+  idempotent: true,
   description: 'List ideas or initiatives with status (filter by status). Ideas: open/accepted/planned/implemented/obsolete/rejected/withdrawn, each with its resolution (who set it, when, why); initiatives: active/done/cancelled.',
   params: {
     kind: { type: 'string', enum: ['initiative', 'idea'], description: 'What to list (default initiative).' },
@@ -84,7 +87,10 @@ const initiatives_list: Operation = {
 
 const initiative_status: Operation = {
   name: 'initiative_status',
-  outputRedaction: 'no_stored_text',
+  // Returns stored text (titles, notes, facts): the retrieval wrapper redacts credentials in it.
+  outputRedaction: 'retrieval',
+  mutating: false,
+  idempotent: true,
   description: 'One initiative: status, recent facts collected (Slack, meetings, remember) with provenance, ideas it implements, targets, Slack channels, merge state and the finish job (finish_job: queued, active, completed or failed).',
   params: {
     slug: { type: 'string', required: true, description: 'Initiative slug or name.' },
@@ -280,6 +286,7 @@ const finish_initiative: Operation = {
   },
   scope: 'write',
   mutating: true,
+  idempotent: false,
   area: 'initiatives',
   handler: async (ctx, p) => {
     const cfg = await scopedConfig(ctx, 'finish_initiative');
@@ -302,6 +309,7 @@ const initiative_merge_apply: Operation = {
   },
   scope: 'write',
   mutating: true,
+  idempotent: false,
   area: 'initiatives',
   handler: async (ctx, p) => {
     const cfg = await scopedConfig(ctx, 'initiative_merge_apply');
@@ -327,6 +335,7 @@ const idea_submit: Operation = {
   },
   scope: 'write',
   mutating: true,
+  idempotent: false,
   area: 'initiatives',
   handler: async (ctx, p) => {
     const cfg = await scopedConfig(ctx, 'idea_submit');
@@ -365,6 +374,7 @@ const idea_resolve: Operation = {
   },
   scope: 'write',
   mutating: true,
+  idempotent: false,
   area: 'initiatives',
   handler: async (ctx, p) => {
     const cfg = await scopedConfig(ctx, 'idea_resolve');

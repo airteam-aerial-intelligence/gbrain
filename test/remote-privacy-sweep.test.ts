@@ -509,6 +509,27 @@ const EXPECTED_OUTCOME: Record<string, Outcome> = {
   send_job_message: 'error',
   submit_agent: 'error',
   get_agent_job: 'error',
+  // Airteam fork: remote file transfer, take-proposal review, initiatives and ideas. Every case is still
+  // sentinel-checked; ops that need an id, path or name refuse the empty params.
+  file_list: 'ok',
+  file_get: 'error',
+  file_url: 'error',
+  file_upload_begin: 'error',
+  file_upload_part: 'error',
+  file_upload_commit: 'error',
+  file_upload_abort: 'error',
+  takes_proposals_list: 'ok',
+  takes_proposal_get: 'error',
+  takes_proposal_accept: 'error',
+  takes_proposal_reject: 'error',
+  initiatives_list: 'ok',
+  initiative_status: 'error',
+  initiative_start: 'error',
+  initiative_bind_slack: 'error',
+  finish_initiative: 'error',
+  initiative_merge_apply: 'error',
+  idea_submit: 'error',
+  idea_resolve: 'error',
 };
 
 // Destructive mutating ops run LAST within phase W so an early

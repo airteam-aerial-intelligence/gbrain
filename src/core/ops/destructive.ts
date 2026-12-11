@@ -48,6 +48,28 @@
  * identical to their entry here (pinned by test/mcp-tool-defs.test.ts).
  */
 export const OP_DESTRUCTIVE: Readonly<Record<string, boolean>> = {
+  // --- Airteam fork operations ---
+  // Remote file transfer: staging is additive; a commit stores the object (overwriting a same-path file, like
+  // file_upload); an abort deletes the staged bytes.
+  file_upload_begin: false,
+  file_upload_part: false,
+  file_upload_commit: true,
+  file_upload_abort: true,
+  // Take proposals: accepting adds a take (like takes_add); rejecting closes the proposal.
+  takes_proposal_accept: false,
+  takes_proposal_reject: true,
+  // Notifications: queueing is additive; a drain sends messages to outside sinks, which cannot be recalled.
+  notify_backfill: false,
+  notify_drain: true,
+  notify_retry: false,
+  // Initiatives and ideas: creating is additive; unbinding a channel, finishing, applying a merge (which replaces
+  // and withdraws facts) and resolving an idea close or remove state.
+  initiative_start: false,
+  initiative_bind_slack: true,
+  finish_initiative: true,
+  initiative_merge_apply: true,
+  idea_submit: false,
+  idea_resolve: true,
   // --- Destructive: deletes, purges, tombstone removal, fact withdrawals/expirations ---
   delete_page: true,
   purge_deleted_pages: true,

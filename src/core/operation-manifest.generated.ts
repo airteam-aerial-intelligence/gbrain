@@ -4186,7 +4186,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "mutating": false,
     "idempotent": true,
     "outputRedaction": "no_stored_text",
-    "description": "Return a URL for a stored file: on S3-compatible and Supabase storage a signed download link valid for one hour. Use when a user needs to open or download an attachment listed by file_list. Needs files (or admin) scope. On storage_error: list the files again with file_list.",
+    "description": "Return a URL for a stored file: on S3-compatible and Supabase storage a signed download link valid for one hour. Use when a user needs to open or download an attachment listed by file_list. Needs files scope (admin includes it). On storage_error: list the files again with file_list.",
     "params": {
       "storage_path": {
         "type": "string",
@@ -4320,7 +4320,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "files",
     "area": "files",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "file_upload_part",
@@ -4348,7 +4349,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "files",
     "area": "files",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "file_upload_commit",
@@ -4366,7 +4368,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "files",
     "area": "files",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "file_upload_abort",
@@ -4383,7 +4386,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "files",
     "area": "files",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "file_get",
@@ -6739,7 +6743,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "id"
       ]
     },
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "takes_proposal_reject",
@@ -6770,7 +6775,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
         "id"
       ]
     },
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "notify_status",
@@ -6823,7 +6829,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "cliHints": {
       "name": "notify-backfill"
     },
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "notify_drain",
@@ -6841,7 +6848,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "cliHints": {
       "name": "notify-drain"
     },
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "notify_retry",
@@ -6864,11 +6872,14 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "cliHints": {
       "name": "notify-retry"
     },
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "initiatives_list",
-    "outputRedaction": "no_stored_text",
+    "outputRedaction": "retrieval",
+    "mutating": false,
+    "idempotent": true,
     "description": "List ideas or initiatives with status (filter by status). Ideas: open/accepted/planned/implemented/obsolete/rejected/withdrawn, each with its resolution (who set it, when, why); initiatives: active/done/cancelled.",
     "params": {
       "kind": {
@@ -6890,11 +6901,14 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "read",
     "area": "initiatives",
-    "effect": "read"
+    "effect": "read",
+    "destructive": false
   },
   {
     "name": "initiative_status",
-    "outputRedaction": "no_stored_text",
+    "outputRedaction": "retrieval",
+    "mutating": false,
+    "idempotent": true,
     "description": "One initiative: status, recent facts collected (Slack, meetings, remember) with provenance, ideas it implements, targets, Slack channels, merge state and the finish job (finish_job: queued, active, completed or failed).",
     "params": {
       "slug": {
@@ -6909,7 +6923,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "read",
     "area": "initiatives",
-    "effect": "read"
+    "effect": "read",
+    "destructive": false
   },
   {
     "name": "initiative_start",
@@ -6961,7 +6976,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "scope": "write",
     "mutating": true,
     "area": "initiatives",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "initiative_bind_slack",
@@ -6987,7 +7003,8 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "scope": "write",
     "mutating": true,
     "area": "initiatives",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "finish_initiative",
@@ -7019,8 +7036,10 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "write",
     "mutating": true,
+    "idempotent": false,
     "area": "initiatives",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "initiative_merge_apply",
@@ -7046,8 +7065,10 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "write",
     "mutating": true,
+    "idempotent": false,
     "area": "initiatives",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "idea_submit",
@@ -7089,8 +7110,10 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "write",
     "mutating": true,
+    "idempotent": false,
     "area": "initiatives",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": false
   },
   {
     "name": "idea_resolve",
@@ -7125,15 +7148,17 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     },
     "scope": "write",
     "mutating": true,
+    "idempotent": false,
     "area": "initiatives",
-    "effect": "brain"
+    "effect": "brain",
+    "destructive": true
   },
   {
     "name": "whoami",
     "mutating": false,
     "idempotent": true,
     "outputRedaction": "no_stored_text",
-    "description": "Your identity: transport, scopes and, over OAuth, client, source_id and federated_read; end_user when the request declared one (X-Gbrain-End-User).",
+    "description": "Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user.",
     "params": {},
     "scope": "read",
     "cliHints": {

@@ -162,6 +162,8 @@ export const HANDLER_COVERAGE: Record<string, { covered: ContractCase } | { exem
   'subagent_aggregator': { exempt: 'agent runtime aggregator' },
   'sync-retry-failed': { exempt: 'checkout sync retry; connector retries are covered by persistence-connector-retry tests' },
   'unify-types': { exempt: 'operator type unification migration' },
+  // Airteam fork.
+  'initiative_finish': { exempt: 'finishes one initiative in the configured initiatives source (Slack sync, merge plan); runs no connector-source maintenance; test/initiatives-merge.test.ts drives it' },
 };
 
 const USAGE = { input_tokens: 10, output_tokens: 10, cache_read_tokens: 0, cache_creation_tokens: 0 };

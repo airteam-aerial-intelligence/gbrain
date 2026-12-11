@@ -59,6 +59,13 @@ export const SLUG_PARAMS: Readonly<Record<string, readonly string[]>> = {
   questions_pin: ['scope.entity', 'scope.slug_prefix'],
   // household records (GST-3825 H1)
   household_mark: ['slug'],
+  // Airteam fork. Reads: the proposal page filter and the initiative slug (a bare tail resolves under the initiatives
+  // prefix). Writes are listed for the registry check and passed as sent: file_upload_begin validates its page slug
+  // (validatePageSlug); the initiative and idea writes resolve their page by exact slug under the configured prefix.
+  takes_proposals_list: ['page_slug'], initiative_status: ['slug'],
+  file_upload_begin: ['page_slug'],
+  initiative_start: ['slug'], initiative_bind_slack: ['slug'], finish_initiative: ['slug'],
+  initiative_merge_apply: ['slug'], idea_resolve: ['slug'],
 };
 
 /** Params whose name or description says "slug" but whose value is not a page slug, so they are left as sent. */

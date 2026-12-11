@@ -98,6 +98,8 @@ describe('operations contract — every op has scope + correct mutability shape'
       'sources_admin',
       'users_admin',
       'agent',
+      // Airteam fork: remote file transfer, granted on its own (admin implies it).
+      'files',
     ]);
     // Remote-gated exception (#2598, same allowlist as test/oauth.test.ts):
     // `think` is read-scoped for OAuth/MCP because its handler forces
@@ -138,6 +140,8 @@ describe('operations contract — every op has scope + correct mutability shape'
       'sources_admin',
       'users_admin',
       'agent',
+      // Airteam fork: remote file transfer, granted on its own (admin implies it).
+      'files',
     ]);
     for (const op of operations) {
       expect(
@@ -251,6 +255,11 @@ describe('mcpOperations filter — localOnly ops are excluded from the HTTP-expo
       'household_replace',
       'import_skill_proposal',
       'migrate_embeddings',
+      // Airteam fork: the notification outbox is operated from the brain host only.
+      'notify_backfill',
+      'notify_drain',
+      'notify_retry',
+      'notify_status',
       'prune_skill_revisions',
       'purge_deleted_pages',
       'retain_skill_revision',

@@ -234,7 +234,9 @@ describe('E: universal grace-evict listener (D8b)', () => {
 
 describe('B: executeJob skip-failJob on infrastructure abort (D8a)', () => {
   test('executeJob detects the infrastructure abort reason and returns early', () => {
-    const executeJobBody = extractFunctionBody(workerSource, 'private async executeJob(');
+    // Airteam fork: executeJob wraps the job in its usage scope and delegates the run to executeJobBody.
+    expect(extractFunctionBody(workerSource, 'private async executeJob(')).toMatch(/this\.executeJobBody\(job, lockToken, abort, lockTimer, run\)/);
+    const executeJobBody = extractFunctionBody(workerSource, 'private async executeJobBody(');
     // The skip-failJob branch checks abort.signal.reason against
     // INFRASTRUCTURE_ABORT_REASONS and returns BEFORE the failJob call
     // path. Pin both the constant reference AND the early-return shape.
@@ -250,7 +252,9 @@ describe('B: executeJob skip-failJob on infrastructure abort (D8a)', () => {
   });
 
   test('executeJob still calls failJob for non-infrastructure errors', () => {
-    const executeJobBody = extractFunctionBody(workerSource, 'private async executeJob(');
+    // Airteam fork: executeJob wraps the job in its usage scope and delegates the run to executeJobBody.
+    expect(extractFunctionBody(workerSource, 'private async executeJob(')).toMatch(/this\.executeJobBody\(job, lockToken, abort, lockTimer, run\)/);
+    const executeJobBody = extractFunctionBody(workerSource, 'private async executeJobBody(');
     // Regression guard for the negative side: a future refactor that
     // accidentally removes failJob entirely would make handler defects
     // silently disappear. Pin that failJob remains in the catch path.

@@ -37,7 +37,7 @@ const whoami: Operation = {
   mutating: false,
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  description: 'Your identity: transport, scopes and, over OAuth, client, source_id and federated_read; end_user when the request declared one (X-Gbrain-End-User).',
+  description: 'Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user.',
   params: {},
   scope: 'read',
   handler: async (ctx) => {

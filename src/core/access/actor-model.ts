@@ -40,6 +40,10 @@ export const ACTOR_DEFERRED_OPS: ReadonlySet<string> = new Set([
   'household_add', 'household_mark',
   'log_action', 'policy_reserve',
   'correct',
+  // Airteam fork: take-proposal decisions write or settle takes; initiative and idea ops write initiative and idea
+  // pages every reader sees. An attested call is refused until each has its own reviewed decision.
+  'takes_proposal_accept', 'takes_proposal_reject',
+  'initiative_start', 'initiative_bind_slack', 'finish_initiative', 'initiative_merge_apply', 'idea_submit', 'idea_resolve',
 ]);
 
 /** Canonical person ids: 1-256 visible ASCII characters (QM's credential broker rule), no case folding. */
