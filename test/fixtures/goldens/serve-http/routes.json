@@ -697,6 +697,17 @@
       "method": "post",
       "path": "/webhooks/github",
       "when": []
+    },
+    {
+      "handlers": [
+        "SLACK_INTERACTIONS_PATH",
+        "limiter",
+        "express.raw({ type : '*/*' , limit : '256kb' })",
+        "<inline>"
+      ],
+      "method": "post",
+      "path": null,
+      "when": []
     }
   ],
   "normalizer": "serve-http-routes-v1"

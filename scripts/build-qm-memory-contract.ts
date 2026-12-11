@@ -54,7 +54,9 @@ const V1_DEFERRED_OPS: readonly string[] = ['capture', 'extract_facts', 'list_wr
  * Operations deferred after v5 was published (GBRA-504 promote_guest_note, nightly learning keep and undo, GST-3825 household_add and household_mark, GST-3824 log_action and policy_reserve, GST-3827 correct). A published version never changes, so v1 to
  * v5 leave them out and every later version lists them; an attested call is refused them either way.
  */
-const DEFERRED_AFTER_V5: ReadonlySet<string> = new Set(['promote_guest_note', 'learned_keep', 'learned_undo', 'household_add', 'household_mark', 'log_action', 'policy_reserve', 'correct']);
+const DEFERRED_AFTER_V5: ReadonlySet<string> = new Set(['promote_guest_note', 'learned_keep', 'learned_undo', 'household_add', 'household_mark', 'log_action', 'policy_reserve', 'correct',
+  // Airteam fork: take-proposal decisions and the initiative and idea writes.
+  'takes_proposal_accept', 'takes_proposal_reject', 'initiative_start', 'initiative_bind_slack', 'finish_initiative', 'initiative_merge_apply', 'idea_submit', 'idea_resolve']);
 /** Tool text v3 to v5 published before it changed, frozen: GST-3256 added phone numbers to whois; GST-3338 said query's autocut is off by default; GST-3786 said get_page grep's a|b matches either side; GST-4959 tightened tool/param copy for schema budget; GST-4960 trimmed context_pack text and widened entities to array or CSV. */
 const V5_SOURCE_IDS_DESC = 'Narrow to these sources (omit or [] for all you can read).';
 export const V5_TOOL_TEXT: Record<string, { description?: string; params: Record<string, string> }> = {

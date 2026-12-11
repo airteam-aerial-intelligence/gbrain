@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 375670,
-    "stdoutSha256": "e50338267a8f1238ba4a30d696d31ca33018f90d20859b100cf2365e3673fb58",
+    "stdoutBytes": 375627,
+    "stdoutSha256": "1ebe3f43b54675b1b3d34e3f7007b9d0be6290a050421c3d01c66a3f05206d3e",
     "toolNames": [
       "remember",
       "entity",
@@ -4704,7 +4704,7 @@
         "scope": "admin"
       },
       {
-        "description": "Return a URL for a stored file: on S3-compatible and Supabase storage a signed download link valid for one hour. Use when a user needs to open or download an attachment listed by file_list. Needs files (or admin) scope. On storage_error: list the files again with file_list.",
+        "description": "Return a URL for a stored file: on S3-compatible and Supabase storage a signed download link valid for one hour. Use when a user needs to open or download an attachment listed by file_list. Needs files scope (admin includes it). On storage_error: list the files again with file_list.",
         "idempotent": true,
         "local_only": false,
         "mutating": false,
@@ -7602,7 +7602,7 @@
       },
       {
         "description": "List ideas or initiatives with status (filter by status). Ideas: open/accepted/planned/implemented/obsolete/rejected/withdrawn, each with its resolution (who set it, when, why); initiatives: active/done/cancelled.",
-        "idempotent": false,
+        "idempotent": true,
         "local_only": false,
         "mutating": false,
         "name": "initiatives_list",
@@ -7638,7 +7638,7 @@
       },
       {
         "description": "One initiative: status, recent facts collected (Slack, meetings, remember) with provenance, ideas it implements, targets, Slack channels, merge state and the finish job (finish_job: queued, active, completed or failed).",
-        "idempotent": false,
+        "idempotent": true,
         "local_only": false,
         "mutating": false,
         "name": "initiative_status",
@@ -7952,7 +7952,7 @@
         "scope": "write"
       },
       {
-        "description": "Your identity: transport, scopes and, over OAuth, client, source_id and federated_read; end_user when the request declared one (X-Gbrain-End-User).",
+        "description": "Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user.",
         "idempotent": true,
         "local_only": false,
         "mutating": false,

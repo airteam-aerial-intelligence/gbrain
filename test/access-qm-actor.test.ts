@@ -527,6 +527,11 @@ for (const kind of testBackends()) {
         ['log_action', { verb: 'buy', summary: 'x', currency: 'USD', spent: 1, estimated: true }], ['policy_reserve', { verb: 'buy', amount: 1, currency: 'USD', request_id: 'r1' }],
         // GST-3827 C2: a correction writes a standing rule and changes a fact for the owner.
         ['correct', { rule: 'Alice Example prefers short replies.' }],
+        // Airteam fork: take-proposal decisions settle takes; initiative and idea writes are pages every reader sees.
+        ['takes_proposal_accept', { id: 1 }], ['takes_proposal_reject', { id: 1 }],
+        ['initiative_start', { title: 'x', body: 'x' }], ['initiative_bind_slack', { slug: 'initiatives/x', channel: 'x' }],
+        ['finish_initiative', { slug: 'initiatives/x', outcome: 'cancelled' }], ['initiative_merge_apply', { slug: 'initiatives/x' }],
+        ['idea_submit', { text: 'x' }], ['idea_resolve', { slug: 'ideas/x', status: 'rejected' }],
       ];
       expect(new Set(deferredCalls.map(([op]) => op))).toEqual(new Set(ACTOR_DEFERRED_OPS));
       for (const [op, params] of deferredCalls) {

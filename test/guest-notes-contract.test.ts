@@ -135,6 +135,9 @@ const CLASSIFIED: Record<string, Args | { skip: string }> = {
   storage_find: { query: SENTINEL }, storage_list: {}, storage_get: { id: SENTINEL },
   check_claims: { text: 'The ' + SENTINEL + ' offsite has 3 people.' },
   known_names: { types: ['note'] },
+  takes_proposals_list: {}, takes_proposal_get: { id: 1 },
+  initiatives_list: {}, initiative_status: { slug: GUEST },
+  notify_status: {}, notify_backfill: {}, notify_drain: {}, notify_retry: {},
 };
 /** Reads whose owner answer must contain the guest page's text, so the contract is exercised, not vacuous. */
 const MUST_REACH = ['get_page', 'list_pages', 'find_pages', 'search', 'query', 'search_exact', 'get_chunks', 'fetch', 'get_versions', 'chronicle_day'];

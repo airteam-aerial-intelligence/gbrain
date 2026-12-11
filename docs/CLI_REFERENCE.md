@@ -410,7 +410,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain wakeshift` | — | Run `gbrain wakeshift --help`. |
 | `gbrain wanted` | `--count-only`, `--limit`, `--offset`, `--source-id` | Link targets that have no page yet, most-referenced first: each was written as a link but its page does not exist, so no edge exists. |
 | `gbrain watch` | — | Push-based context: pipe conversation turns in, volunteered brain pages stream out (#2095) |
-| `gbrain whoami` | — | Your identity: transport, scopes and, over OAuth, client, source_id and federated_read; end_user when the request declared one (X-Gbrain-End-User). |
+| `gbrain whoami` | — | Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user. |
 | `gbrain whois` | `--query`, `--source-id`, `--types` | Exact identity lookup: entity pages whose email, phone, title or declared alias equals an email address, phone number or name, ignoring case, accents and quotes; phones compare in one canonical form (+, country code, digits). |
 | `gbrain whoknows` | — | Run `gbrain whoknows --help`. |
 | `gbrain write-conflicts` | `--cursor`, `--limit`, `--source-id` | Pages whose writes keep ending in a source_changed conflict, grouped by slug. |

@@ -804,6 +804,15 @@
           ],
           "method": "post",
           "path": "/webhooks/github"
+        },
+        {
+          "handlers": [
+            "rateLimit",
+            "rawParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/integrations/slack/interactions"
         }
       ],
       "enableDcr": [
@@ -1651,6 +1660,15 @@
           ],
           "method": "post",
           "path": "/webhooks/github"
+        },
+        {
+          "handlers": [
+            "rateLimit",
+            "rawParser",
+            "<anonymous>"
+          ],
+          "method": "post",
+          "path": "/integrations/slack/interactions"
         }
       ]
     }
