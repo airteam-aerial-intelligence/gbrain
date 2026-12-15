@@ -13,7 +13,7 @@ Postgres-backed server.
 
 Every push to `master` runs `.github/workflows/airteam-deploy.yml`:
 
-1. tag = `v<VERSION>-airteam.<workflow run number>`
+1. tag = `v<VERSION>-airteam-ci.<workflow run number>`
 2. build `deploy/Dockerfile`, push `ghcr.io/<owner>/gbrain:<tag>` and `:latest`
 3. set `images[].newTag` in `k8s/kustomization.yaml` to the tag, commit
    `chore(deploy): gbrain <tag> [skip ci]` and push it to `master`
