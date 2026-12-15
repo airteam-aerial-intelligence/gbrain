@@ -22,14 +22,9 @@ WORKDIR /app
 COPY . .
 RUN bun install --frozen-lockfile --production
 
-# Patch: gbrain allows only voyage-multimodal-3 for image embeddings, but
-# some Voyage-compatible endpoints (e.g. MongoDB Atlas' model API) serve
-# only voyage-multimodal-3.5 (same API, 1024 dims). Fails the build if the
-# source line changes, so an upstream bump re-checks this.
-RUN grep -q "multimodal_models: \['voyage-multimodal-3'\]," src/core/ai/recipes/voyage.ts \
-    && sed -i "s/multimodal_models: \['voyage-multimodal-3'\],/multimodal_models: ['voyage-multimodal-3', 'voyage-multimodal-3.5'],/" src/core/ai/recipes/voyage.ts \
-    && grep -q "'voyage-multimodal-3.5'\]," src/core/ai/recipes/voyage.ts \
-    && ln -s /app/src/cli.ts /usr/local/bin/gbrain \
+# `gbrain` on PATH (voyage-multimodal-3.5 is accepted in source since the
+# voyage-multimodal-3-5 merge; the former sed patch is gone).
+RUN ln -s /app/src/cli.ts /usr/local/bin/gbrain \
     && chmod +x /app/src/cli.ts
 
 COPY deploy/entrypoint.sh /usr/local/bin/gbrain-entrypoint.sh

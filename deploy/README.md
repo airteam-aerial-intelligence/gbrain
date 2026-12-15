@@ -11,15 +11,15 @@ Postgres-backed server.
 
 ## Release flow
 
-Every push to the `airteam` branch runs `.github/workflows/airteam-deploy.yml`:
+Every push to `master` runs `.github/workflows/airteam-deploy.yml`:
 
 1. tag = `v<VERSION>-airteam.<workflow run number>`
 2. build `deploy/Dockerfile`, push `ghcr.io/<owner>/gbrain:<tag>` and `:latest`
 3. set `images[].newTag` in `k8s/kustomization.yaml` to the tag, commit
-   `chore(deploy): gbrain <tag> [skip ci]` and push it to `airteam`
+   `chore(deploy): gbrain <tag> [skip ci]` and push it to `master`
 
 A GitOps controller (e.g. an Argo CD Application with `path: deploy/k8s`,
-`targetRevision: airteam`) then rolls it out. Rollback = revert the commit.
+`targetRevision: master`) then rolls it out. Rollback = revert the commit.
 Do not edit `newTag` by hand.
 
 ## Using the base
