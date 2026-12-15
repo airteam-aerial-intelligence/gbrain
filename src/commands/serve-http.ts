@@ -33,6 +33,7 @@ import { createRequireAdmin, mountAdminApi, mountAdminLogin } from './serve-http
 import { mountSpa } from './serve-http-spa.ts';
 import { mountMcp } from './serve-http-mcp.ts';
 import { createWebhookLimiters, mountWebhooks } from './serve-http-webhooks.ts';
+import { mountSlackInteractions } from './serve-http-slack.ts';
 import type { BrainEngine } from '../core/engine.ts';
 import { operations, type Operation } from '../core/operations.ts';
 import {
@@ -42,7 +43,7 @@ import {
 import { canonicalOAuthResource } from '../core/oauth-grants.ts';
 import type { McpSurface } from '../mcp/surface.ts';
 import { bindResolveIpcForServe } from '../mcp/resolve-ipc-binding.ts';
-import { createPersistenceIpcProvider, residentPersistenceConfig } from '../core/persistence/provider.ts';
+import { servePersistenceIpcProvider, residentPersistenceConfig } from '../core/persistence/provider.ts';
 import { resolveMcpStdioSourceScope } from '../mcp/server.ts';
 import { type GBrainConfig } from '../core/config.ts';
 import { loadServeConfigs } from '../mcp/serve-config.ts';
@@ -53,8 +54,10 @@ import { isUndefinedColumnError } from '../core/utils.ts';
 import { registerCleanup } from '../core/process-cleanup.ts';
 import { VERSION } from '../version.ts';
 import { NoticeLedger } from '../core/notice-ledger.ts';
+import { createSessionAdvisoryDedup, type SessionAdvisoryDedup } from '../core/persistence/page-advisories.ts';
 import { createReadinessCache, type ReadinessCache } from '../core/readiness.ts';
 import { withLocalScope } from '../core/engine-scope-store.ts';
+import { createExternalOidc, withExternalOidc, type ExternalOidc } from './serve-http-oidc.ts';
 
 export { extractGitHubItemRef, githubKindCoversRepo, selectGitHubItemSources } from './serve-http-webhooks.ts';
 export { HEALTH_TIMEOUT_MS, probeHealth, probeLiveness, type ProbeHealthResult } from './serve-http-metrics.ts';
@@ -470,6 +473,7 @@ export async function embeddingWidthStartupWarning(engine: BrainEngine): Promise
 export interface ServeHttpContext {
   engine: BrainEngine;
   noticeLedger?: NoticeLedger; // A6: notice dedupe/coaching budget keyed by principal + session (HTTP is stateless)
+  advisoryDedup?: SessionAdvisoryDedup;
   readinessCache?: ReadinessCache; // A7/F1/F2: probed readiness (60 s, single-flight) for initialize tails and gbrain://capabilities
   config: GBrainConfig | (Partial<GBrainConfig> & { engine: 'pglite' });
   sql: SqlQuery;
@@ -488,6 +492,8 @@ export interface ServeHttpContext {
   oauthProvider: GBrainOAuthProvider;
   /** Access-token verifier that also rejects tokens bound to a different resource. */
   resourceVerifier: OAuthTokenVerifier;
+  /** External OIDC issuer (GBRAIN_OIDC_CONFIG), null when off; serve-http-oidc.ts. */
+  externalOidc?: ExternalOidc | null;
   bootstrapHash: string;
   /** Admin cookie sessions: sessionId -> expiresAt. */
   adminSessions: Map<string, number>;
@@ -701,6 +707,9 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
     }
   }
 
+  // External OIDC: off unless GBRAIN_OIDC_CONFIG is set; misconfiguration refuses to start (serve-http-oidc.ts).
+  const externalOidc = await createExternalOidc(sql, mcpResourceUrl, process.env);
+
   // Sweep expired tokens on startup (non-blocking)
   try {
     const swept = await oauthProvider.sweepExpiredTokens();
@@ -787,7 +796,7 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   // The SDK validates expiry/scopes but leaves audience enforcement to us.
   // Legacy grants without a resource retain their existing compatibility; an
   // origin-bound token minted before #5222 passes the same canonicalizer.
-  const resourceVerifier = {
+  const resourceVerifier = withExternalOidc({
     async verifyAccessToken(token: string) {
       const auth = await oauthProvider.verifyAccessToken(token);
       if (auth.resource) {
@@ -799,7 +808,7 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
       }
       return auth;
     },
-  };
+  }, externalOidc, oauthProvider);
 
   // F9: cookie `secure` flag honors both the request's TLS state (req.secure
   // is set when express trust-proxy lands an X-Forwarded-Proto: https) AND
@@ -821,8 +830,8 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   const requireAdmin = createRequireAdmin(adminSessions);
   const { ingestRateLimiter, githubWebhookLimiter } = createWebhookLimiters();
   const ctx: ServeHttpContext = {
-    noticeLedger: new NoticeLedger(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase,
-    issuerUrl, mcpResourceUrl, resourceMetadataUrl, oauthProvider, resourceVerifier,
+    noticeLedger: new NoticeLedger(), advisoryDedup: createSessionAdvisoryDedup(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase,
+    issuerUrl, mcpResourceUrl, resourceMetadataUrl, oauthProvider, resourceVerifier, externalOidc,
     bootstrapHash, adminSessions, adminCookie,
     magicLinkNonces: new Map<string, number>(),
     consumedNonces: new Set<string>(),
@@ -840,6 +849,7 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   await mountSpa(app, ctx);
   mountMcp(app, ctx);
   mountWebhooks(app, ctx);
+  mountSlackInteractions(app, ctx);
 
   return { bind, config, sql, issuerUrl, skillStatus, bootstrapToken, bootstrapFromEnv, suppressBootstrapPrint };
 }
@@ -894,7 +904,7 @@ ${bootstrapFromEnv
     const ipcBinding = await bindResolveIpcForServe(
       engine,
       (await resolveMcpStdioSourceScope(engine)).sourceId,
-      await createPersistenceIpcProvider(engine, residentPersistenceConfig(config) ?? config),
+      await servePersistenceIpcProvider(engine, residentPersistenceConfig(config) ?? config),
     );
     if (ipcBinding.socketPath) {
       console.error(`  Resolve IPC: ${ipcBinding.socketPath}`);
@@ -923,7 +933,11 @@ ${bootstrapFromEnv
     // #6858 ask 6: on-commit sync of this host's managed checkouts while `sync.on_commit` is on (serve-head-watcher.ts).
     const { startServeHeadWatcher } = await import('../core/serve-head-watcher.ts');
     const headWatcher = startServeHeadWatcher(engine, { log: (line) => console.error(line), resident: 'serve-http' });
+    // Outbound notification sinks (notify.sinks): delivers the outbox; idle while no sink is configured.
+    const { startNotificationDispatcher } = await import('../core/notifications/dispatcher.ts');
+    const notifier = startNotificationDispatcher(engine, { config: config as GBrainConfig, log: (line) => console.error(line) });
     const deregisterEngineCleanup = registerCleanup('pglite-engine-disconnect', async () => {
+      await notifier.stop();
       await headWatcher.stop();
       movementWatch.stop();
       await factsDrain.stop();
@@ -932,6 +946,7 @@ ${bootstrapFromEnv
     try {
       await waitForHttpServerLifecycle(httpServer);
     } finally {
+      await notifier.stop();
       await headWatcher.stop();
       movementWatch.stop();
       await factsDrain.stop();

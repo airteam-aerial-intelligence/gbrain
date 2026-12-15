@@ -8,11 +8,12 @@
  *
  *  - Claude Code: its own entries in the user settings file, marked
  *    `skill-resolver-v1`: UserPromptSubmit (`hook user-prompt`) and
- *    SessionStart (`hook session-start`, which only resets a session's
- *    dedupe state after a compaction).
+ *    SessionStart (`hook session-start`, matcher-less so it fires on every
+ *    source: it resets a session's dedupe state after a compaction and
+ *    prints the pins and session_start block, hook-lane.ts).
  *  - Codex: its own UserPromptSubmit group in CODEX_HOME/hooks.json
  *    (`hook user-prompt --harness codex`) and its own SessionStart group
- *    (`hook session-start --harness codex`, the same compaction reset:
+ *    (`hook session-start --harness codex`, the same reset and block:
  *    Codex sends SessionStart with source "compact" after it compacts),
  *    each trusted by its hash in config.toml beside it, like the turn-rule
  *    lane.
@@ -57,7 +58,7 @@ const codexPaths = (p: ResolverHookPaths) => ({ hooks: p.codexHooks ?? codexHook
 /** $HERMES_HOME (else ~/.hermes): where SOUL.md, config.yaml and skills/ live. */
 export const hermesHomeDir = (): string => dirname((brainFirstTarget('hermes') as { path: string }).path);
 const hermesHome = (p: ResolverHookPaths) => p.hermesHome ?? hermesHomeDir();
-const laneEnv = (home: string | undefined) => ({ ...(home ? { GBRAIN_HOME: home } : {}), GBRAIN_HOOK_LANE: SKILL_RESOLVER_LANE });
+const laneEnv = (home: string | undefined) => ({ ...(home ? { GBRAIN_HOME: home } : {}), GBRAIN_HOOK_LANE: SKILL_RESOLVER_LANE, GSKILLS_CORE_ROUTER: '1' });
 
 /** Every entry of this lane in a Claude Code settings file, by event. */
 function claudeOurs(path: string): Array<{ event: string; entry: Record<string, unknown> }> {
@@ -73,7 +74,7 @@ function codexOurs(p: { hooks: string }) {
 }
 
 export function codexResolverGroup(bin: string, home: string | undefined, launcher: string, event: CodexEvent = 'UserPromptSubmit'): CodexHookGroup {
-  return codexSetupHookGroup(bin, event, home ? { GBRAIN_HOME: home } : {}, SKILL_RESOLVER_LANE, launcher);
+  return codexSetupHookGroup(bin, event, { ...(home ? { GBRAIN_HOME: home } : {}), GSKILLS_CORE_ROUTER: '1' }, SKILL_RESOLVER_LANE, launcher);
 }
 
 const codexTrusted = (p: { hooks: string; config: string }, g: { event: CodexEvent; index: number }) => codexHookGroupRuns(p.hooks, p.config, g);

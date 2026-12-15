@@ -20,7 +20,7 @@ import { withRefreshingLock, LockUnavailableError, LockStolenError, syncLockId }
 import { readSyncAnchor } from '../../core/sync-anchor.ts';
 import { assertNotOwnedRoot } from '../../core/owned-folder/paths.ts';
 import { recordUpstreamObservation } from '../../core/sync-upstream.ts';
-import { assertSyncApplicable } from '../../core/sync-applicability.ts';
+import { assertManagedRepoPathApplicable, assertSyncApplicable } from '../../core/sync-applicability.ts';
 import { performPlainDirectorySync, plainDirectorySyncRoot } from './plain-directory.ts';
 import { noteIdentityDowngrades } from '../../core/sync-identity-downgrades.ts';
 import { SyncLockBusyError, formatLockBusyMessage, buildPartialResult } from '../../core/sync-lock.ts';
@@ -31,13 +31,57 @@ import { performSyncInner } from './incremental.ts';
 import { syncIdentityDecisions } from '../../core/entities/identity-decisions.ts';
 import { isConnectorSourceKind } from '../../core/persistence/connector-kinds.ts';
 import { ignoredPrivacyLabelRunNotice } from '../../core/search/ignored-privacy-labels.ts';
+import { extractIncrementalF6ForSync, isF6IncrementalEnabled, withF6SyncCommittedTracker, type ExpectedPageRevision } from '../../core/facts/f6-incremental.ts';
 
 export async function performSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResult> {
+  return performSyncWithRecursionFlag(engine, opts, false);
+}
+
+async function performSyncWithRecursionFlag(engine: BrainEngine, opts: SyncOpts, fromLockRecursion: boolean): Promise<SyncResult> {
   const since = opts.dryRun ? null : await syncStartedAt(engine);
-  const result = await routeSync(engine, opts);
-  if (!opts.dryRun && result.status !== 'dry_run') await syncIdentityDecisions(engine, opts.sourceId ?? 'default', serr, result.status === 'first_sync' ? 'all' : await changedSlugs(engine, opts.sourceId ?? 'default', result, since));
+  const trackF6 = !fromLockRecursion && !opts.dryRun && isF6IncrementalEnabled();
+  let result: SyncResult;
+  let f6Committed: Map<string, ExpectedPageRevision> | undefined;
+  if (trackF6) {
+    const tracked = await withF6SyncCommittedTracker(() => routeSync(engine, opts));
+    result = tracked.value;
+    f6Committed = tracked.committed;
+  } else {
+    result = await routeSync(engine, opts);
+  }
+  const sourceId = opts.sourceId ?? 'default';
+  if (!opts.dryRun && result.status !== 'dry_run') await syncIdentityDecisions(engine, sourceId, serr, result.status === 'first_sync' ? 'all' : await changedSlugs(engine, sourceId, result, since));
+  const effectiveNoExtract = Boolean(opts.noExtract || result.inherited_options?.includes('noExtract') || currentCompanyBrainSync(sourceId));
+  const effectiveNoEmbed = Boolean(opts.noEmbed || result.inherited_options?.includes('noEmbed'));
+  if (
+    trackF6
+    && !effectiveNoExtract
+    && result.status !== 'dry_run'
+    && result.status !== 'up_to_date'
+    && result.status !== 'blocked_by_failures'
+  ) {
+    try {
+      if (!(await getCompanyBrainProfile(engine, sourceId))) {
+        await extractIncrementalF6ForSync(engine, {
+          sourceId,
+          pagesAffected: result.pagesAffected ?? [],
+          committedPages: f6Committed,
+          since,
+          changedCount: (result.added ?? 0) + (result.modified ?? 0) + (result.renamed ?? 0),
+          firstSync: result.status === 'first_sync',
+          noExtract: effectiveNoExtract,
+          noEmbed: effectiveNoEmbed,
+          dryRun: opts.dryRun,
+          deadlineAtMs: opts.deadlineAtMs,
+          signal: opts.signal,
+        });
+      }
+    } catch (err) { // capability-refusal-ok: incremental F6 extraction is strictly fail-open so sync never fails
+      serr(`[f6-incremental] post-sync skipped (${sourceId}): ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
   if (!since || result.privacy_label_notice || result.status === 'up_to_date' || result.status === 'dry_run') return result;
-  const notice = await ignoredPrivacyLabelRunNotice(engine, opts.sourceId ?? 'default', result.pagesAffected?.length ? { slugs: result.pagesAffected } : { since }, 'sync');
+  const notice = await ignoredPrivacyLabelRunNotice(engine, sourceId, result.pagesAffected?.length ? { slugs: result.pagesAffected } : { since }, 'sync');
   return notice ? { ...result, privacy_label_notice: notice } : result;
 }
 
@@ -93,11 +137,14 @@ async function routeSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResul
   }
   if (opts.signal?.aborted) return finish(await interruptedBeforeWork());
   if (opts.repoPath) assertNotOwnedRoot(opts.repoPath, 'gbrain sync refuses the root');
+  if (managed && opts.repoPath) await assertManagedRepoPathApplicable(engine, opts);
   const plainRoot = await plainDirectorySyncRoot(engine, opts, managed);
   if (plainRoot) assertNotOwnedRoot(plainRoot, 'gbrain sync refuses the root');
-  if (plainRoot) return finish(await performPlainDirectorySync(engine, opts, plainRoot, managed), true);
+  // #8362: a plain-directory import takes the same source lease as a Git sync (a dry run only reads, so it takes none).
+  if (plainRoot && (opts.dryRun || managed)) return finish(opts.dryRun ? await performPlainDirectorySync(engine, opts, plainRoot, managed)
+    : await performManagedPlainDirectorySync(engine, opts, plainRoot), true);
   if (managed) return performManagedBranch(engine, opts);
-  const filesystemRoot = opts.repoPath || await readSyncAnchor(engine, opts.sourceId, 'repo_path');
+  const filesystemRoot = plainRoot || opts.repoPath || await readSyncAnchor(engine, opts.sourceId, 'repo_path');
   if (filesystemRoot) assertNotOwnedRoot(filesystemRoot, 'gbrain sync refuses the root');
   if (filesystemRoot && !hasSourceFilesystemLock(filesystemRoot)) {
     let entered = false;
@@ -105,7 +152,7 @@ async function routeSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResul
     try {
       return finish(await withSourceFilesystemLock(engine, filesystemRoot, async () => {
         entered = true;
-        return result = await performSync(engine, opts);
+        return result = await performSyncWithRecursionFlag(engine, opts, true);
       }, { signal: opts.signal }));
     } catch (err) {
       if (err instanceof LockStolenError) throw err;
@@ -120,8 +167,9 @@ async function routeSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResul
   }
   // Per-source leases protect the commit/bookmark window. A caller may
   // skip this lease only when its broader scope already serializes the work.
+  const work = (options: SyncOpts) => plainRoot ? performPlainDirectorySync(engine, options, plainRoot, false) : performSyncInner(engine, options);
   if (opts.skipLock) {
-    return finish(await performSyncInner(engine, opts), true);
+    return finish(await work(opts), true);
   }
 
   const lockKey = opts.lockId ?? syncLockId(opts.sourceId ?? 'default');
@@ -129,15 +177,45 @@ async function routeSync(engine: BrainEngine, opts: SyncOpts): Promise<SyncResul
   // Renewal loss aborts the import loop and prevents a successful bookmark
   // result, including callers that did not supply their own cancellation.
   try {
-    return finish(await withRefreshingLock(engine, lockKey, signal => performSyncInner(engine, {
+    return finish(await withRefreshingLock(engine, lockKey, signal => work({
       ...opts, signal: opts.signal ? AbortSignal.any([opts.signal, signal]) : signal,
     })), true);
   } catch (err) {
-    if (err instanceof LockUnavailableError) {
+    if (err instanceof LockUnavailableError && err.lockId === lockKey) {
       throw new SyncLockBusyError(await formatLockBusyMessage(engine, lockKey), lockKey);
     }
     throw err;
   }
+}
+
+/**
+ * #8362: a managed plain-directory import under the source's drain lease, the lease a managed Git sync drains under, so an
+ * autopilot sync and a manual one never import the same directory at once. The lease is reentrant, so a caller that already
+ * drains this source (a worktree refresh) runs the import inside its own lease; a busy lease refuses as the Git branch does.
+ */
+async function performManagedPlainDirectorySync(engine: BrainEngine, opts: SyncOpts, root: string): Promise<SyncResult> {
+  const sourceId = opts.sourceId ?? 'default';
+  const { currentDrainLease, withDrainLease } = await import('../../core/persistence/sync-lease.ts');
+  const deferredSlugs: string[] = [];
+  let syncResult: SyncResult;
+  try {
+    syncResult = await withDrainLease(engine, sourceId, {
+      holder: opts.drainHolder ?? { kind: 'cli', id: null }, remote: currentSubmissionAuthority()?.kind === 'remote_generic',
+      ...(opts.followDrainLease ? { follow: { signal: opts.signal, deadlineAtMs: opts.deadlineAtMs } } : {}),
+    }, signal => performPlainDirectorySync(engine, signal ? { ...opts, signal: opts.signal ? AbortSignal.any([opts.signal, signal]) : signal } : opts, root, true, opts.noExtract ? undefined : deferredSlugs));
+  } catch (err) {
+    const lockKey = syncLockId(sourceId);
+    if (err instanceof LockUnavailableError && err.lockId === lockKey) throw new SyncLockBusyError(await formatLockBusyMessage(engine, lockKey), lockKey);
+    throw err;
+  }
+  const remainingMs = opts.deadlineAtMs === undefined ? undefined : opts.deadlineAtMs - Date.now();
+  if (!opts.noExtract && (syncResult.status === 'synced' || syncResult.status === 'blocked_by_failures')
+    && deferredSlugs.length > 0 && !opts.signal?.aborted && !currentDrainLease(sourceId) && (remainingMs === undefined || remainingMs > 0)) {
+    const { extractImportLinks, IMPORT_LINKS_BUDGET_MS } = await import('../import-links.ts');
+    await extractImportLinks(engine, { sourceId, managed: true, importedSlugs: deferredSlugs, signal: opts.signal,
+      ...(remainingMs !== undefined ? { timeBudgetMs: Math.min(IMPORT_LINKS_BUDGET_MS, remainingMs) } : {}) });
+  }
+  return syncResult;
 }
 
 /** Whether `runConnectorSync` may sync this source: false only when the routing row shows a source it returns null for. */

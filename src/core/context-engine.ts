@@ -20,6 +20,7 @@ import { join } from 'path';
 import { buildReflexAddition, warmReflex, type ResolveEntitiesFn as ReflexResolveEntitiesFn } from './context/reflex.ts';
 import { backupNagReadOnlyConsult, backupNoticeText, loadBackupStatus } from './backup/status-file.ts';
 import { estimateMessageTokens, openClawCoreLane } from './context/openclaw-core.ts';
+import { assembleMessagesWithFolding, getSharedFoldStore, planCompactWithFolding, resolveContextFoldingConfig, unfoldWithConfig, type ContextFoldingOptions, type ContextFoldStore, type UnfoldResult } from './context/folding.ts';
 import { TURN_CONTEXT_ENVELOPE } from './context/turn-context-envelope.ts';
 import { loadContextModule } from './context/load-warning.ts';
 import { hookSessionCwd } from './session-cwd.ts';
@@ -72,13 +73,17 @@ export interface ContextEngine {
   }): Promise<AssembleResult>;
   compact(params: {
     sessionId: string;
+    sessionKey?: string;
     /** Older hosts; OpenClaw 2026.9.x passes `sessionTarget` instead (#6316). */
     sessionFile?: string;
     sessionTarget?: { agentId?: string; sessionId: string; sessionKey?: string; storePath?: string; threadId?: string };
+    currentTokenCount?: number;
     tokenBudget?: number;
     force?: boolean;
+    customInstructions?: string;
     [key: string]: unknown;
   }): Promise<CompactResult>;
+  unfold(params: { sessionId?: string; sessionKey?: string; id: string; maxChars?: number }): Promise<UnfoldResult>;
 }
 
 // Runtime helpers — loaded lazily on first assemble()/compact() call. The SDK
@@ -353,7 +358,7 @@ interface TaskFile {
 
 interface LiveContext {
   /**
-   * ISO local time for `timezone`. NULL when timezone is unknown (e.g., active
+   * Local date and hour for `timezone` (#9998: the hour, so the block holds across turns). NULL when timezone is unknown (e.g., active
    * flight to an airport not in AIRPORT_TZ). Consumers must handle null —
    * emitting a concrete value here when the tz is unknown is the bug class
    * this field-nullability was designed to prevent.
@@ -388,12 +393,18 @@ interface LiveContext {
 
 // ── Context Generation (deterministic, <5ms) ────────────────────────────
 
+/**
+ * #9998: the local hour, never the minute or second. The Live Context block rides in the system prompt ahead of the
+ * whole conversation, so a clock that changed every turn rewrote most of the host's prompt cache on every new message
+ * (169k of a 220k-token prompt on OpenClaw). At hour precision the block stays byte-identical between turns within
+ * the same hour.
+ */
 function getTimeInTz(tz: string): { iso: string; dayOfWeek: string; hour: number } {
   const now = new Date();
   const fmt = new Intl.DateTimeFormat('en-US', {
     timeZone: tz,
     year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour: '2-digit',
     hour12: false,
   });
   const parts = fmt.formatToParts(now);
@@ -408,7 +419,7 @@ function getTimeInTz(tz: string): { iso: string; dayOfWeek: string; hour: number
   const abs = Math.abs(offset);
   const offsetStr = `${sign}${String(abs).padStart(2, '0')}:00`;
 
-  const iso = `${get('year')}-${get('month')}-${get('day')}T${get('hour')}:${get('minute')}:${get('second')}${offsetStr}`;
+  const iso = `${get('year')}-${get('month')}-${get('day')}, between ${get('hour')}:00 and ${get('hour')}:59 UTC${offsetStr}`;
   const dayOfWeek = now.toLocaleDateString('en-US', { timeZone: tz, weekday: 'long' });
 
   return { iso, dayOfWeek, hour: localH };
@@ -500,7 +511,7 @@ function formatShortTimeInTz(tz: string): string | null {
   try {
     return new Intl.DateTimeFormat('en-US', {
       timeZone: tz,
-      hour: 'numeric', minute: '2-digit', hour12: true, weekday: 'short',
+      hour: 'numeric', hour12: true, weekday: 'short',
       timeZoneName: 'short',
     }).format(new Date());
   } catch {
@@ -972,8 +983,12 @@ export function createGBrainContextEngine(ctx: {
    * PGLite. Absent → the engine falls to the serve IPC / Postgres-direct ladder.
    */
   resolveEntities?: ReflexResolveEntitiesFn;
+  contextFolding?: boolean | ContextFoldingOptions;
+  foldStore?: ContextFoldStore;
 }): ContextEngine {
   const workspaceDir = ctx.workspaceDir ?? hookSessionCwd();
+  const initialFoldingCfg = resolveContextFoldingConfig(ctx.contextFolding);
+  const activeFoldStore = (cfg: ReturnType<typeof resolveContextFoldingConfig>) => ctx.foldStore ?? getSharedFoldStore(cfg);
   // Warm the Postgres connection ahead of the first salient turn (no-op for
   // PGLite/host paths). Fire-and-forget; never blocks engine construction.
   warmReflex();
@@ -1323,7 +1338,7 @@ export function createGBrainContextEngine(ctx: {
       id: ENGINE_ID,
       name: ENGINE_NAME,
       version: ENGINE_API_VERSION,
-      ownsCompaction: false,  // delegate to legacy runtime
+      ownsCompaction: initialFoldingCfg.enabled,
     } satisfies ContextEngineInfo,
 
     async ingest({ message }) {
@@ -1393,9 +1408,10 @@ export function createGBrainContextEngine(ctx: {
       // whether memory/reflex fire) + memory prompt + reflex pointers. No
       // manifest ⇒ parts untouched ⇒ byte-identical to the pre-cathedral-5
       // output (pinned).
-      // Always-loaded core + the context-pressure notice right after the live block (context/openclaw-core.ts).
+      const activeFoldingCfg = resolveContextFoldingConfig(ctx.contextFolding);
+      const assembledMessages = assembleMessagesWithFolding({ store: activeFoldStore(activeFoldingCfg), config: activeFoldingCfg, sessionId, sessionKey, messages: msgs, tokenBudget, availableTools });
       const parts = [contextBlock, ...await openClawCoreLane(workspaceDir, CHECKPOINT_POLL_TIMEOUT_MS).additions({
-        sessionId: sanitizeEngineSessionId(sessionId ?? sessionKey ?? null), messages: msgs, tokenBudget, availableTools })];
+        sessionId: sanitizeEngineSessionId(sessionId ?? sessionKey ?? null), messages: assembledMessages, tokenBudget, availableTools })];
       if (checkpointBlock) parts.push(checkpointBlock);
       if (memoryAddition) parts.push(memoryAddition);
       if (reflexAddition) parts.push(reflexAddition);
@@ -1416,10 +1432,9 @@ export function createGBrainContextEngine(ctx: {
         /* a notice must never break context assembly */
       }
 
-      // 4. Pass through messages unchanged (legacy assembly)
       return {
-        messages: msgs,
-        estimatedTokens: estimateMessageTokens(msgs),
+        messages: assembledMessages,
+        estimatedTokens: estimateMessageTokens(assembledMessages),
         systemPromptAddition: parts.join('\n\n'),
       };
     },
@@ -1460,14 +1475,19 @@ export function createGBrainContextEngine(ctx: {
         gbrainCheckpoint = { status: 'skipped', reason: 'error' };
       }
       await recordOpenclawCompact(gbrainCheckpoint, Date.now() - checkpointStart);
-      // Delegate to legacy runtime compaction UNCHANGED (ownsCompaction stays
-      // false), then ride the additive bag on the existing untyped `result`.
-      const delegated =
-        (await _delegateCompactionToRuntime?.(params)) ?? { ok: true, compacted: false, reason: 'no-runtime' };
-      return {
-        ...delegated,
-        result: { ...(delegated.result ?? {}), gbrain_checkpoint: gbrainCheckpoint },
-      };
+      const activeFoldingCfg = resolveContextFoldingConfig(ctx.contextFolding);
+      const foldSid = params?.sessionId ?? params?.sessionTarget?.sessionId ?? null;
+      const foldKey = (typeof params?.sessionKey === 'string' ? params.sessionKey : null) ?? params?.sessionTarget?.sessionKey ?? null;
+      const plan = planCompactWithFolding({ store: activeFoldStore(activeFoldingCfg), config: activeFoldingCfg, sessionId: foldSid, sessionKey: foldKey, currentTokenCount: params?.currentTokenCount, tokenBudget: params?.tokenBudget, customInstructions: params?.customInstructions, reason: typeof params?.reason === 'string' ? params.reason : undefined, compactionTarget: typeof params?.compactionTarget === 'string' ? params.compactionTarget : undefined });
+      if (plan.action === 'fold') {
+        return { ok: true, compacted: true, result: { tokensBefore: plan.tokensBefore, gbrain_checkpoint: gbrainCheckpoint, gbrain_fold: { path: 'fold', tokensBefore: plan.tokensBefore, tokenBudget: plan.tokenBudget } } };
+      }
+      const delegated = (await _delegateCompactionToRuntime?.(params)) ?? { ok: true, compacted: false, reason: 'no-runtime' };
+      return { ...delegated, result: { ...(delegated.result ?? {}), gbrain_checkpoint: gbrainCheckpoint, ...(plan.reason !== 'disabled' ? { gbrain_fold: { path: 'runtime_fallback', reason: plan.reason } } : {}) } };
+    },
+    async unfold(params) {
+      const cfg = resolveContextFoldingConfig(ctx.contextFolding);
+      return unfoldWithConfig({ store: activeFoldStore(cfg), config: cfg, ...params });
     },
   };
 

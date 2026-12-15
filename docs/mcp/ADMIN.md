@@ -105,6 +105,31 @@ If the request expired, was completed, or the server restarted, restart the
 connection from the native client to obtain a new request. Reissuing a login
 link cannot recreate a lost OAuth request or verifier.
 
+### Approve a connector from your own browser
+
+A connector that registers itself (dynamic client registration, as grok.com's
+custom connector does) opens the brain's owner login page in a popup. The
+brain's owner approves it privately, without an agent in the middle:
+
+1. Keep that popup or tab: its address is the brain's `/admin/` page with an
+   `oauth_request` that identifies the waiting connector.
+2. Sign in as the owner in that same browser. A browser that already has an
+   owner session goes straight to the approval page. Otherwise, run the command
+   the page shows in your own terminal on the computer that runs the brain
+   (`gbrain mcp admin login-link --url https://brain.example.com/mcp
+   --oauth-request REQUEST_ID --admin-token-file ~/.gbrain/serve/admin-token`)
+   and open the link it prints in that browser, or use the owner bootstrap
+   credential under the page's fold.
+3. Review the client, redirect URI, permissions and source, then approve. The
+   connector finishes its own token exchange.
+4. If the request expired, was completed, or the server restarted, start again
+   from the connector's Add step.
+
+Whoever opens the login link is signed in as the owner, so it never goes
+through an assistant's chat: run the command yourself rather than asking an
+agent to. When someone else runs the brain host, the page's folded prompt asks
+them for the link, and they deliver it to you privately as described above.
+
 ## Register and connect a client
 
 First choose how the **intended harness** connects:
@@ -227,7 +252,8 @@ revision refuses the edit; inspect and preview again.
 Removed scopes and source/path/operation restrictions apply to subsequent
 requests. Added scopes require a fresh token; refresh cannot widen the original
 token's scope ceiling. Native OAuth clients must reconnect and obtain fresh
-owner approval. TTL changes affect future tokens only.
+owner approval; a self-registered connector that asks for its old scope again
+is granted its whole widened scope. TTL changes affect future tokens only.
 
 For one bot acting for several members of a shared brain, give each member a
 separate client or token restricted to that member's sources. The grant is the
@@ -286,7 +312,9 @@ audience, never as the person; `--attest-read person` makes such reads run as th
 also refuses every call that names no person (`actor_required`) ([QM guide](../guides/qm.md#reads-that-name-sources)).
 A source bound to a member (`gbrain access member source add <member> <source>`, trusted local CLI only) is personal:
 an attested call reads its grant minus personal sources bound to anyone else, a read that names sources as their
-audience reads none, and a hidden source is refused like one outside the grant. Binding never widens a grant
+audience reads none, and a hidden source is refused like one outside the grant. A key bound to a member other than
+the owner that has no source list, and a stdio server bound to such a member, read their floor minus personal sources
+bound to anyone else too; `gbrain <read> --as <member>` previews that view. Binding never widens a grant
 ([QM guide](../guides/qm.md#each-persons-own-sources)).
 `gbrain access check --token <name>` shows the
 result ([Model C](../tutorials/company-brain.md#two-scoping-models-pick-the-one-that-matches-your-shape)).
@@ -325,7 +353,8 @@ the request log. Removing a member stays a brain-host command
 (`gbrain access member rm`).
 
 New `memory-reader`, `memory-writer` and `coding-agent` grants are callable on
-the full surface and list the seven memory verbs plus `request_tools`, which
+the full surface and list the seven memory verbs, `correct` (when the grant
+can write) and `request_tools`, which
 returns any other tool's schema (`gbrain auth clients` shows the surface as
 `full (set by install)`); `gbrain agent register` daily-driver and coding-agent
 clients without `--surface` do the same. Their operation snapshot is still the
@@ -503,8 +532,12 @@ Fix it by binding first:
   `gbrain auth rescope --token <name> --may-act-for <members>`, and have its
   harness name each request's audience. For a local stdio agent, label each
   person and bind its server with
-  `gbrain setup <harness> --serves several --members <id,...>`
-  (`--stdio-member <member>` when one person alone uses it).
+  `gbrain setup claude-code --members <id,...>` or `gbrain setup codex --members <id,...>`
+  (`--stdio-member <member>` when one person alone uses it); for another harness, preview
+  `gbrain access serves several --members <id,...>`, then apply it with `--yes`. For a
+  bot harness (OpenClaw, Hermes, Grok Bot, Muse), which setup cannot bind, set
+  `gbrain config set mcp.stdio_may_act_for <members>`; once it holds a valid list (not
+  `none`), doctor stops flagging those harnesses. A Claude Code channel plugin keeps its finding.
 - Narrowing only, which leaves the credential unbound: when the channels sit
   in different sources, grant one audience's source with
   `gbrain auth rescope --token <name> --sources <source>` (or for a new harness
@@ -733,7 +766,7 @@ gbrain attribution people/alice-example --timeline 17
 ```
 
 Each attribution is `{ request_id, operation, principal: { kind, id, name }, at,
-agent_label?, origin }`. Branch on `origin`:
+agent_label?, end_user?, origin }`. Branch on `origin`:
 
 | `origin` | Meaning |
 | --- | --- |
@@ -755,6 +788,21 @@ dropped, not refused. Stdio MCP and the local CLI have no request headers and
 record no label; their principal already names the lane. Without the header a
 write is recorded exactly as before.
 
+**Which person a gateway wrote for.** A multi-user MCP gateway in front of a
+shared brain calls it with one service credential, so every write would read as
+the gateway. A credential the operator granted the `declare_end_user` scope may
+name the person on each request with the `X-Gbrain-End-User` header, for
+example `X-Gbrain-End-User: alice@example.com` or `oidc:<subject>`. Writes from
+that request show it as `end_user`, `whoami` echoes it, and the gateway itself
+gets `written_by` / `archived_by` on `get_versions` so it can show its users who
+changed a page. Unlike the agent label it is checked: a credential without the
+scope that sends the header is refused before any work (`insufficient_scope`),
+and a value that is not 1 to 256 visible ASCII characters is refused
+(`invalid_params`). It is attribution only: it never changes what the request
+may read or write, needs no member per person, and `admin` does not imply the
+scope. Grant it on the brain host:
+`gbrain auth rescope --token <name> --scopes read,write,declare_end_user`.
+
 Who can read it:
 
 - `get_write_attribution` needs `admin` scope (the local CLI always has it).
@@ -762,7 +810,7 @@ Who can read it:
   the take holders their grant allows. A page outside the grant reads as
   `page_not_found`.
 - `get_versions` (`gbrain history`) adds `written_by` and `archived_by` to each
-  version only for the local CLI and `admin` holders. A `read` or `write` grant
+  version only for the local CLI, `admin` holders and `declare_end_user` holders. A `read` or `write` grant
   gets the same version rows without any attribution field.
 
 Rows written before v0.60.37.0 read `unrecorded`. Fill the ones the write
@@ -861,15 +909,14 @@ spending reservations, and settlement.
 ## Request log retention
 
 `gbrain serve --http` writes one `mcp_request_log` row per call, `tools/list`
-included, so the log grows without limit. Retention is off by default. Turn it
-on with a window of 30 to 3650 days:
+included. Retention defaults to 90 days (configurable from 30 to 3650 days):
 
 ```bash
 gbrain config set cycle.purge.mcp_request_log_retention_days 90
 ```
 
-Values from 1 to 29 are refused, because the built-in usage readers look back
-30 days. `0`, `off` or `gbrain config unset` turns it off again.
+Values from 1 to 29 are refused because built-in usage readers look back 30 days.
+Set `0` or `off` to disable retention; `gbrain config unset` restores 90 days.
 
 With retention on, the cycle `purge` phase (autopilot or `gbrain dream`)
 deletes rows older than the window. On a PGLite brain held by a live
@@ -895,8 +942,8 @@ it does not shrink a PGLite file that already grew.
 
 `gbrain doctor --only mcp_request_log_retention` reports the log's size and,
 with retention on, when the last prune ran and what it removed. It warns when
-the log passes about 1M rows or 1 GiB with retention off, and when no prune
-has run for 48 hours. Its fix that turns retention on asks the user first and
+the log passes about 1M rows or 1 GiB with retention off, and when overdue rows
+wait without a prune for 48 hours. Its fix that turns retention on asks the user first and
 is never part of `gbrain doctor --remediate`.
 
 ## Recover a failed step

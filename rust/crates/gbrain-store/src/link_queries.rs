@@ -7,33 +7,39 @@
 //!
 //! It also serves the three link reads of hybrid search's ranking stage
 //! (src/core/engine-sql/search-reads.ts): `hasSupersedeEdges`, `supersedingPageSlugs` and
-//! `pagesLinkingTo`.
+//! `pagesLinkingTo`, and in `site_reads` the link reads of src/core/engine-sql/link-reads.ts.
 //!
 //! Members: replaceDerivedLinks, replaceDerivedLinksBatch, removeLinksByPagesAndSource,
 //! listLinkSources, getBacklinkCounts, rewriteLinks, relationalFanout, relationalChainHop,
-//! getAdjacencyBoosts, findOrphanPages, hasSupersedeEdges, supersedingPageSlugs, pagesLinkingTo.
+//! getAdjacencyBoosts, findOrphanPages, hasSupersedeEdges, supersedingPageSlugs, pagesLinkingTo;
+//! site_reads: inboundLinkCoverage, listJunkEntityHubs, countEntityPages, entityGraphCoverage,
+//! entityFeatureCoverage, countDatedMeetingPages,
+//! countForeignEdges, listLivePageSummaries, countInboundLinks, listLinkEndpointPages,
+//! listPagesTitledIn, wordLexemes, probePageTypes; listAttendedOriginSlugs (the attendance origins a sync's link
+//! extraction reconciles).
 //!
 //! Reads and writes go through the core links helpers (`put_link`, `delete_link`, `out_links`,
 //! `in_links`) and the page and source readers.
 //!
 //! Keys: the `q` tag (`keys::LINK_QUERIES`) is shared with wanted_links (`wanted_links.rs`).
 //! The bytes after `q <source> \0 W` are wanted_links' bytes; this family keeps the `W` sub-tag
-//! free. This family keeps no records of its own today. `remove_source_rows` deletes everything
-//! under `q <source> \0`, so a source delete removes the records of both families.
+//! free. The link temporal records (relationship state under `R`, transitions under `T`) live in
+//! `link_temporal.rs`. `remove_source_rows` deletes everything under `q <source> \0`, so a source
+//! delete removes the records of all three.
 //!
 //! The read policy of `src/core/search/read-policy-sql.ts` (`pageReadFilter`) is modelled for the
 //! source filter and the live test (not soft-deleted, not quarantined, source not archived).
 //! `requireSafeChunks` is modelled on the relational walks (the canonical chunk's safe fence and the
-//! chain's evidence `textGate`). Trust and temporal filters are refused by the TypeScript members, and so is the
-//! privacy filter except on `getBacklinkCounts`, `getAdjacencyBoosts` and `supersedingPageSlugs`,
-//! which pass `excludePrivate` as a `PrivacyPolicy` (`GraphScope.exclude_private`). The
-//! store keeps every chunk inline, so a page's canonical chunk is its lowest `chunk_index`
-//! chunk. See rust/docs/store/link_queries.md.
+//! chain's evidence `textGate`). The privacy and trust filters ride in `GraphScope`
+//! (`exclude_private`, `min_trust`, `suppress_flagged`). A page's canonical chunk is its lowest
+//! `chunk_index` chunk among the chunks of its live body. See rust/docs/store/link_queries.md.
 
 use crate::Store;
 use crate::chunks::{in_live_body, read_chunks, read_segment_view, segmented};
+use crate::env::iso;
 use crate::error::{INVALID_ARGUMENT, INVALID_STATE, REVISION_CONFLICT, Result, StoreError};
-use crate::facts::{OwnerOnlyCache, PrivacyPolicy};
+use crate::facts::{OwnerOnlyCache, PrivacyPolicy, page_hidden};
+use crate::generations::needs_rederive::page_marked;
 use crate::keys;
 use crate::kv::{KvRead, KvWrite, collect_prefix, scan_prefix};
 use crate::links::{LinkBatchInput, LinkRecord, delete_link, in_links, out_links, put_link};
@@ -41,11 +47,43 @@ use crate::pages::{
     PageRecord, all_pages, clean, find_in_scope, next_id, read_page, read_page_by_id,
 };
 use crate::sources::read_source;
-use crate::timeline_queries::jsonb_field_text;
+use crate::trust::{TrustPolicy, TrustTier};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+
+mod edge_filter;
+use edge_filter::edge_passes;
+pub use edge_filter::{DuringWindow, EdgeTemporalPolicy};
+pub(crate) mod link_temporal;
+mod manual_links;
+pub use link_temporal::{
+    ApplyTemporalInput, ApplyTemporalResult, EdgeValidityCounts, EdgeValidityInput, EvidenceInput,
+    InboundEdgeRow, KeysForOriginInput, KeysForPagesInput, KeysTouchingInput, ManualRelationship,
+    ManualWriteInput, ManualWriteResult, NoteRow, NoteRowsInput, PageStatusInput, PageStatusRow,
+    RecordMetadataInput, RecordMetadataRows, ReferrerGroupInput, ReferrerGroupRow,
+    ReferrerPageDetailRow, ReferrerPageDetailsInput, ReferrerRecordCandidateInput,
+    ReferrerRecordCandidateRow, ReferrerRecordPageRow, ReferrerRow, ReferrerRowInput,
+    ReferrerTargetCountInput, ReferrerTargetCountRow, ReferrerTargetSourcesInput, ReferrerTypeRow,
+    RelationshipEvidence, RelationshipKey, SearchVectorCounts, StaleKeysInput, StateWrite,
+};
+pub use manual_links::{ManualLinkRead, ManualLinkWrite};
+mod atom_backlog;
+pub use atom_backlog::{AtomBacklogQuery, ConnectorExclusion};
+mod projection_backlog;
+pub use projection_backlog::ProjectionBacklogRow;
+pub(crate) mod retrieval_coverage;
+pub use retrieval_coverage::{
+    CoverageRelevance, CoverageScope, PendingCount, PendingCountInput, ReadinessRow,
+    RebuildProgress,
+};
+mod site_reads;
+pub use site_reads::{
+    EndpointsInput, EntityPagesInput, FeatureCoverageInput, ForeignEdgesInput, InboundCountInput,
+    InboundCoverageInput, JunkHubsInput, LinkContextAsk, LongPageSizeInput, TitledInput,
+    TypeProbeInput,
+};
 
 /// The frontmatter key that hides a page (`quarantineFilterFragment`).
 const QUARANTINE_KEY: &str = "quarantine";
@@ -78,21 +116,27 @@ pub(crate) fn remove_source_rows(tx: &mut dyn KvWrite, source_id: &str) -> Resul
 
 /// A `{ sourceId?, sourceIds? }` scope plus whether a read policy applies at all. `scoped` is
 /// `hasReadPolicy(opts)` for relationalFanout and `opts !== undefined` for getBacklinkCounts and
-/// getAdjacencyBoosts; relationalChainHop always applies the policy. `exclude_private`
-/// (`excludePrivate`) is the page policy `pageReadFilter` adds, as `facts/privacy.rs`
-/// `page_hidden` reads it; `None` hides nothing. getBacklinkCounts, getAdjacencyBoosts and
-/// supersedingPageSlugs send it; every page they judge (target, linking page, origin page)
-/// must pass it.
+/// getAdjacencyBoosts; relationalChainHop always applies the policy.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GraphScope {
     pub source_id: Option<String>,
     pub source_ids: Option<Vec<String>>,
     pub scoped: bool,
+    /// `excludePrivate`: the page policy `privatePagesFilterForCaller` (`facts/privacy.rs`).
     pub exclude_private: Option<PrivacyPolicy>,
+    /// `minTrust`: `pageEligibleSql`'s floor over the page's stamped tier (`trust::TrustPolicy`).
+    pub min_trust: Option<String>,
+    /// `suppressFlagged`: drop a page `activationSuppressedSql('pages')` flags.
+    pub suppress_flagged: bool,
 }
 
 impl GraphScope {
+    /// `pageReadFilter`'s `pageEligibleSql` clause: the trust floor and the flagged-page filter.
+    fn trust(&self) -> Result<TrustPolicy> {
+        TrustPolicy::parse(self.min_trust.as_deref(), self.suppress_flagged)
+    }
+
     /// `pageReadFilter`'s source clause: `sourceIds` when not empty, else a non-empty `sourceId`.
     fn source_ok(&self, source_id: &str) -> bool {
         match (&self.source_ids, &self.source_id) {
@@ -122,6 +166,8 @@ pub struct LinkSourcesOptions {
 pub struct OrphanOptions {
     pub source_id: Option<String>,
     pub source_ids: Option<Vec<String>>,
+    /// `excludePrivate`: the page policy on the candidate, its link ends and their origins.
+    pub exclude_private: Option<PrivacyPolicy>,
     pub mode: Option<String>,
     pub scope_inbound: bool,
 }
@@ -160,12 +206,19 @@ pub struct FanoutOptions {
     pub source_ids: Option<Vec<String>>,
     /// `hasReadPolicy(opts)`.
     pub scoped: bool,
+    /// `excludePrivate`: the page policy on the seed, step and origin pages.
+    pub exclude_private: Option<PrivacyPolicy>,
+    /// `minTrust` and `suppressFlagged`: the trust policy on the same pages ([`GraphScope`]).
+    pub min_trust: Option<String>,
+    pub suppress_flagged: bool,
     pub seed_refs: Option<Vec<PageRef>>,
     pub link_types: Option<Vec<String>>,
     pub direction: Option<String>,
     pub depth: u32,
     pub include_mentions: bool,
     pub limit: usize,
+    /// `temporal` with the walk's `excludePrivate`: the relationship filter on every step edge.
+    pub temporal: Option<EdgeTemporalPolicy>,
     /// `requiresSafeChunks(opts)`: a node's canonical chunk is read only from a page sealed at the safe fence.
     pub require_safe_chunks: bool,
 }
@@ -176,12 +229,20 @@ pub struct FanoutOptions {
 pub struct ChainHopOptions {
     pub source_id: Option<String>,
     pub source_ids: Option<Vec<String>>,
+    /// `excludePrivate`: the page policy on every endpoint, origin, neighbor and evidence page.
+    pub exclude_private: Option<PrivacyPolicy>,
+    /// `minTrust` and `suppressFlagged`: the trust policy on the same pages ([`GraphScope`]).
+    pub min_trust: Option<String>,
+    pub suppress_flagged: bool,
     pub link_types: Vec<String>,
     pub toward: String,
     pub subject_types: Vec<String>,
     pub object_types: Vec<String>,
     pub degree_link_types: Vec<String>,
     pub neighbor_cap: usize,
+    /// `temporal` with the hop's `excludePrivate`: the relationship filter on every step and
+    /// degree edge.
+    pub temporal: Option<EdgeTemporalPolicy>,
     /// `requiresSafeChunks(opts)`: the next page's canonical chunk is read only from a page sealed at the safe fence.
     pub require_safe_chunks: bool,
     /// `textGate` of readChainHop, decided by the TypeScript member (it knows the caller): `body` returns an edge's
@@ -275,12 +336,16 @@ impl<'a> Pages<'a> {
 
     /// `pageReadFilter(alias, scope, params, live)`.
     fn passes(&mut self, page: &PageRecord, scope: &GraphScope, live: bool) -> Result<bool> {
-        if !scope.source_ok(&page.source_id) {
+        if !scope.source_ok(&page.source_id) || page_marked(self.read, page.id)? {
             return Ok(false);
         }
         if let Some(policy) = &scope.exclude_private
             && self.owner_only.page_hidden(self.read, page, policy)?
         {
+            return Ok(false);
+        }
+        let tier = TrustTier::stored(page.trust_tier.as_deref());
+        if !scope.trust()?.admits(self.read, "pages", page.id, tier)? {
             return Ok(false);
         }
         if !live {
@@ -367,7 +432,7 @@ fn protected_body(read: &dyn KvRead, page: &PageRecord, kinds: &[&str]) -> Resul
 }
 
 /// `rankingLinkSql`: the link may feed a ranking signal.
-fn ranks(link: &LinkRecord) -> bool {
+pub(crate) fn ranks(link: &LinkRecord) -> bool {
     !NON_RANKING_LINK_TYPES.contains(&link.link_type.as_str())
 }
 
@@ -389,7 +454,7 @@ fn touching(read: &dyn KvRead, page_id: u64) -> Result<Vec<LinkRecord>> {
 }
 
 /// Every link in the store.
-fn all_links(read: &dyn KvRead) -> Result<Vec<LinkRecord>> {
+pub(crate) fn all_links(read: &dyn KvRead) -> Result<Vec<LinkRecord>> {
     let mut raw = Vec::new();
     scan_prefix(read, &[keys::LINK], false, &mut |_, v| {
         raw.push(v.to_vec());
@@ -401,7 +466,7 @@ fn all_links(read: &dyn KvRead) -> Result<Vec<LinkRecord>> {
 }
 
 /// The links a page authored (`origin_page_id = id`), in id order.
-fn origin_links(read: &dyn KvRead, origin_id: u64) -> Result<Vec<LinkRecord>> {
+pub(crate) fn origin_links(read: &dyn KvRead, origin_id: u64) -> Result<Vec<LinkRecord>> {
     let mut refs = Vec::new();
     scan_prefix(
         read,
@@ -510,6 +575,7 @@ fn insert_row(tx: &mut dyn KvWrite, link: &LinkBatchInput, now: i64) -> Result<b
         origin_field: text(&link.origin_field),
         resolution_type: link.resolution_type.clone(),
         created_at_us: now,
+        assertion_tense: None,
     };
     check_link(&record)?;
     if tx.get(&record.unique_key())?.is_some() {
@@ -561,6 +627,49 @@ fn row_identity(row: &LinkBatchInput) -> Identity {
         row.link_source.clone().unwrap_or_else(|| "markdown".into()),
         row.origin_slug.clone(),
     )
+}
+
+/// Exact parity with `isAttendanceOriginPage` in `src/core/attendance-extraction.ts`.
+fn is_attendance_origin_page(
+    page_type: &str,
+    slug: &str,
+    frontmatter: &serde_json::Map<String, Value>,
+) -> bool {
+    let pt = page_type.trim().to_ascii_lowercase();
+    if matches!(
+        pt.as_str(),
+        "meeting" | "transcript" | "conversation" | "call"
+    ) {
+        return true;
+    }
+    let is_meeting_or_transcript = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "meeting" | "transcript" | "call"
+        )
+    };
+    let fm_str = |key: &str| frontmatter.get(key).and_then(Value::as_str);
+    if pt == "source" {
+        if fm_str("subtype").is_some_and(is_meeting_or_transcript)
+            || fm_str("legacy_type").is_some_and(is_meeting_or_transcript)
+        {
+            return true;
+        }
+        let lower_slug = slug.to_ascii_lowercase();
+        if [
+            "meetings/",
+            "meeting/",
+            "transcripts/",
+            "transcript/",
+            "calls/",
+        ]
+        .iter()
+        .any(|prefix| lower_slug.starts_with(prefix))
+        {
+            return true;
+        }
+    }
+    pt == "note" && fm_str("legacy_type").is_some_and(is_meeting_or_transcript)
 }
 
 /// `publishDerivedLinks` for one origin, inside the caller's write transaction.
@@ -661,7 +770,7 @@ fn publish(tx: &mut dyn KvWrite, index: usize, item: &DerivedItem, now: i64) -> 
                     e.slug == opt(&row.from_slug) && e.source_id == opt(&row.from_source_id)
                 })
         });
-        if page.page_type != "meeting" || unbound {
+        if !is_attendance_origin_page(&page.page_type, &page.slug, &page.frontmatter) || unbound {
             return Err(invalid_state(
                 "attendance_origin",
                 "Canonical attendance requires a meeting origin and revision-bound person endpoints",
@@ -828,6 +937,47 @@ struct FanoutNode {
 }
 
 impl Store {
+    /// `listAttendedOriginSlugs(sourceId, slugs?)`: the slugs of `source_id`'s pages (soft-deleted
+    /// ones too, as the SQL reads them; only those in `slugs` when given) that authored an
+    /// `attended` link to themselves from the `markdown`, `wikilink-resolved` or `frontmatter`
+    /// producer, in slug order. The SQL engines return them in no set order.
+    pub fn list_attended_origin_slugs(
+        &self,
+        source_id: &str,
+        slugs: Option<&[String]>,
+    ) -> Result<Vec<String>> {
+        let read = self.read()?;
+        let pages: Vec<PageRecord> = match slugs {
+            Some(slugs) => {
+                let wanted: BTreeSet<&str> = slugs.iter().map(String::as_str).collect();
+                let mut pages = Vec::new();
+                for slug in wanted {
+                    pages.extend(read_page(&*read, source_id, slug)?);
+                }
+                pages
+            }
+            None => all_pages(&*read)?
+                .into_iter()
+                .filter(|p| p.source_id == source_id)
+                .collect(),
+        };
+        let mut out = BTreeSet::new();
+        for page in pages {
+            let attended = origin_links(&*read, page.id)?.iter().any(|l| {
+                l.link_type == "attended"
+                    && l.to_page_id == page.id
+                    && matches!(
+                        l.link_source.as_deref(),
+                        Some("markdown" | "wikilink-resolved" | "frontmatter")
+                    )
+            });
+            if attended {
+                out.insert(page.slug);
+            }
+        }
+        Ok(out.into_iter().collect())
+    }
+
     /// `replaceDerivedLinks` and `replaceDerivedLinksBatch`: every origin in order, in one write
     /// transaction; any failure rolls every origin back. Returns `[{ created, removed }]`.
     pub fn replace_derived_links(&self, items: &[DerivedItem]) -> Result<Vec<Value>> {
@@ -920,12 +1070,15 @@ impl Store {
             source_id: options.source_id.clone(),
             source_ids: options.source_ids.clone(),
             scoped: true,
-            exclude_private: None,
+            ..GraphScope::default()
         };
         let scoped = scope.has_sources();
         let mut pages = Pages::new(&*read);
         let mut counts: HashMap<Option<String>, u64> = HashMap::new();
         for link in all_links(&*read)? {
+            if link.touches_marked_page(&*read)? {
+                continue;
+            }
             let (Some(f), Some(t)) = (pages.get(link.from_page_id)?, pages.get(link.to_page_id)?)
             else {
                 continue;
@@ -968,7 +1121,7 @@ impl Store {
             source_id: options.source_id.clone(),
             source_ids: options.source_ids.clone(),
             scoped: true,
-            exclude_private: None,
+            ..GraphScope::default()
         };
         let islanded = options.mode.as_deref().unwrap_or("islanded") == "islanded";
         let mut pages = Pages::new(&*read);
@@ -976,11 +1129,27 @@ impl Store {
         // An endpoint counts when it is live and, with scopeInbound, in scope; its link's origin
         // must then be absent or a live in-scope page (`liveOriginFilter`).
         let counts = |pages: &mut Pages, link: &LinkRecord, other: u64| -> Result<bool> {
+            if link.touches_marked_page(pages.read)? {
+                return Ok(false);
+            }
             let Some(end) = pages.get(other)? else {
                 return Ok(false);
             };
             if end.deleted_at_us.is_some() {
                 return Ok(false);
+            }
+            // `privatePagesFilterForCaller(end)` and `privateLinkOriginFilterForCaller(l)`: the
+            // origin passes the page policy alone, live or not.
+            if let Some(policy) = &options.exclude_private {
+                if page_hidden(pages.read, &end, policy)? {
+                    return Ok(false);
+                }
+                if let Some(o) = link.origin_page_id {
+                    match pages.get(o)? {
+                        Some(origin) if !page_hidden(pages.read, &origin, policy)? => {}
+                        _ => return Ok(false),
+                    }
+                }
             }
             if !options.scope_inbound {
                 return Ok(true);
@@ -995,10 +1164,21 @@ impl Store {
                     .is_some_and(|p| p.deleted_at_us.is_none() && scope.source_ok(&p.source_id)),
             })
         };
-        let mut candidates: Vec<PageRecord> = all_pages(&*read)?
-            .into_iter()
-            .filter(|p| p.deleted_at_us.is_none() && scope.source_ok(&p.source_id))
-            .collect();
+        let mut candidates = Vec::new();
+        for page in all_pages(&*read)? {
+            if page.deleted_at_us.is_some()
+                || !scope.source_ok(&page.source_id)
+                || page_marked(&*read, page.id)?
+            {
+                continue;
+            }
+            if let Some(policy) = &options.exclude_private
+                && page_hidden(&*read, &page, policy)?
+            {
+                continue;
+            }
+            candidates.push(page);
+        }
         candidates.sort_by(|a, b| {
             a.slug
                 .cmp(&b.slug)
@@ -1020,7 +1200,7 @@ impl Store {
             out.push(json!({
                 "slug": page.slug,
                 "title": page.title,
-                "domain": page.frontmatter.get("domain").and_then(jsonb_field_text),
+                "domain": page.frontmatter.field_text("domain"),
                 "type": page.page_type,
                 "quarantined": page.frontmatter.contains_key(QUARANTINE_KEY),
                 "source_id": page.source_id,
@@ -1045,7 +1225,11 @@ impl Store {
             };
             let mut from = HashSet::new();
             for link in in_links(&*read, page.id)? {
-                if link.from_page_id == page.id || !not_mentions(&link) || !ranks(&link) {
+                if link.from_page_id == page.id
+                    || !not_mentions(&link)
+                    || !ranks(&link)
+                    || link.touches_marked_page(&*read)?
+                {
                     continue;
                 }
                 if scope.scoped
@@ -1064,20 +1248,8 @@ impl Store {
     /// `hasSupersedeEdges()`: whether any link has `link_type = 'supersedes'`, on any page in
     /// any source (the SQL probe reads `links` alone).
     pub fn has_supersede_edges(&self) -> Result<bool> {
-        let read = self.read()?;
-        let mut found = false;
-        let mut failed = None;
-        scan_prefix(&*read, &[keys::LINK], false, &mut |_, v| {
-            match serde_json::from_slice::<LinkRecord>(v) {
-                Ok(link) => found = link.link_type == SUPERSEDES,
-                Err(e) => failed = Some(StoreError::from(e)),
-            }
-            !found && failed.is_none()
-        })?;
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(found),
-        }
+        // The supersedes links have their own keyed entries (`keyed_index.rs`).
+        crate::keyed_index::has_supersedes(&*self.read()?)
     }
 
     /// `supersedingPageSlugs(ids, policy?)`: the distinct `[{ to_page_id, by_slug }]` rows of
@@ -1096,7 +1268,7 @@ impl Store {
                 continue;
             };
             for link in in_links(&*read, to.id)? {
-                if link.link_type != SUPERSEDES {
+                if link.link_type != SUPERSEDES || link.touches_marked_page(&*read)? {
                     continue;
                 }
                 let Some(from) = pages.readable(link.from_page_id, scope, scope.scoped)? else {
@@ -1129,11 +1301,14 @@ impl Store {
             return Ok(out);
         }
         for from_id in sources {
-            if out_links(&*read, from_id)?
-                .iter()
-                .any(|link| targets.contains(&link.to_page_id) && ranks(link))
-            {
-                out.push(from_id);
+            for link in out_links(&*read, from_id)? {
+                if targets.contains(&link.to_page_id)
+                    && ranks(&link)
+                    && !link.touches_marked_page(&*read)?
+                {
+                    out.push(from_id);
+                    break;
+                }
             }
         }
         Ok(out)
@@ -1154,7 +1329,10 @@ impl Store {
                 continue;
             }
             for link in out_links(&*read, from_id)? {
-                if !set.contains(&link.to_page_id) || !ranks(&link) {
+                if !set.contains(&link.to_page_id)
+                    || !ranks(&link)
+                    || link.touches_marked_page(&*read)?
+                {
                     continue;
                 }
                 let Some(to) = pages.get(link.to_page_id)? else {
@@ -1196,7 +1374,9 @@ impl Store {
             source_id: options.source_id.clone(),
             source_ids: options.source_ids.clone(),
             scoped: options.scoped,
-            exclude_private: None,
+            exclude_private: options.exclude_private.clone(),
+            min_trust: options.min_trust.clone(),
+            suppress_flagged: options.suppress_flagged,
         };
         let policy = scope.scoped;
         // Without a read policy pageReadFilter renders TRUE, source clause included.
@@ -1238,6 +1418,7 @@ impl Store {
                 edges: Vec::new(),
             });
         }
+        let today = iso(self.env.now_micros())[..10].to_string();
         let mut nodes: HashMap<u64, FanoutNode> = HashMap::new();
         let mut incident: HashMap<u64, Vec<LinkRecord>> = HashMap::new();
         while let Some(row) = stack.pop() {
@@ -1289,10 +1470,16 @@ impl Store {
                 };
                 if row.visited.contains(&next)
                     || !ranks(&link)
+                    || link.touches_marked_page(&*read)?
                     || (!options.include_mentions && !not_mentions(&link))
                     || link_types
                         .as_ref()
                         .is_some_and(|t| !t.contains(link.link_type.as_str()))
+                {
+                    continue;
+                }
+                if let Some(temporal) = &options.temporal
+                    && !edge_passes(&*read, &link, temporal, &today)?
                 {
                     continue;
                 }
@@ -1377,9 +1564,18 @@ impl Store {
             source_id: options.source_id.clone(),
             source_ids: options.source_ids.clone(),
             scoped: true,
-            exclude_private: None,
+            exclude_private: options.exclude_private.clone(),
+            min_trust: options.min_trust.clone(),
+            suppress_flagged: options.suppress_flagged,
         };
         let cap = options.neighbor_cap.clamp(1, 1000);
+        let today = iso(self.env.now_micros())[..10].to_string();
+        let live = |link: &LinkRecord| -> Result<bool> {
+            match &options.temporal {
+                Some(temporal) => edge_passes(&*read, link, temporal, &today),
+                None => Ok(true),
+            }
+        };
         let has = |list: &[String], v: &str| list.iter().any(|x| x == v);
         let frontier: BTreeSet<u64> = frontier.iter().copied().collect();
         let toward_object = options.toward == "object";
@@ -1403,7 +1599,8 @@ impl Store {
                 ) else {
                     continue;
                 };
-                if lf.source_id != lt.source_id || !pages.origin_ok(&link, &scope)? {
+                if lf.source_id != lt.source_id || !pages.origin_ok(&link, &scope)? || !live(&link)?
+                {
                     continue;
                 }
                 let forward = has(&options.subject_types, &lf.page_type)
@@ -1495,6 +1692,7 @@ impl Store {
                     || !has(&options.degree_link_types, &link.link_type)
                     || !not_mentions(&link)
                     || !ranks(&link)
+                    || !live(&link)?
                 {
                     continue;
                 }
@@ -1610,7 +1808,7 @@ mod tests {
             source_ids: Some(vec![]),
             source_id: Some("a".into()),
             scoped: true,
-            exclude_private: None,
+            ..GraphScope::default()
         };
         assert!(empty_ids.source_ok("a") && !empty_ids.source_ok("b"));
         let blank = GraphScope {
@@ -1622,7 +1820,7 @@ mod tests {
             source_ids: Some(vec!["b".into()]),
             source_id: Some("a".into()),
             scoped: true,
-            exclude_private: None,
+            ..GraphScope::default()
         };
         assert!(ids.source_ok("b") && !ids.source_ok("a"));
     }

@@ -12,6 +12,7 @@ import { RESIDENT_CONSUMER_KINDS, startConsumerHeartbeat, type ConsumerHeartbeat
 import { enginePoolStats } from '../postgres-engine/pool-stats.ts';
 import { claimOwnerKind, isOneShotCommand } from './claim-phase.ts';
 import { noteDirectPoolLease } from '../direct-pool-profile.ts';
+import { autopilotPauseReason } from '../autopilot-paths.ts';
 import { withEngineScope } from '../engine-scope.ts';
 import { preparePageMutation } from './page-prepare.ts';
 import { withChangeReason } from './change-reason.ts';
@@ -35,6 +36,8 @@ import { withdrawnFromDetail } from '../facts/withdrawal.ts';
 import { heldFileDiagnostic, storedCheckoutRefusal } from './verb-errors.ts';
 import { isMissingPageMessage } from './page-identity.ts';
 import { registerPersistenceConsumerConfig } from '../embedding-disabled.ts';
+import { sharedFileAudienceReason } from './publication-failure.ts';
+import { storedEditRefusal } from './page-edit.ts';
 
 interface Service { consumer: PersistenceConsumerLike; heartbeat?: ConsumerHeartbeat; stopping: boolean; unregisterStop?: () => void; unregisterReopen?: () => void; }
 const services = new WeakMap<BrainEngine, Service>();
@@ -149,7 +152,9 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
   const full = () => new PersistenceConsumer(engine, config, preparePersistedMutation,
     { drainNotice: kind === 'serve', oneShot, onSettled: row => { recordSettlement(engine); rememberSettled(engine, row.id); for (const listener of settledWaiters.get(engine)?.get(row.id) ?? []) listener(row); } });
   const service: Service = kind !== 'serve' && RESIDENT_CONSUMER_KINDS.includes(kind) && engine.kind === 'postgres'
-    ? { consumer: new WaiterOnlyConsumer(engine, config, full, { kind, hostId: hostIdFor(engine), pool: () => enginePoolStats(engine) }), stopping: false }
+    ? { consumer: new WaiterOnlyConsumer(engine, config, full, { kind, hostId: hostIdFor(engine), pool: () => enginePoolStats(engine),
+      // GST-4230: the operator's autopilot pause holds the daemon and its workers, so neither takes over the owner's writes.
+      ...(kind === 'autopilot' || kind === 'jobs' ? { held: autopilotPauseReason } : {}) }), stopping: false }
     : (() => { const consumer = full(); return { consumer, stopping: false, heartbeat: startConsumerHeartbeat(engine, consumer.hostId,
         // #6317 (C1): the row's pool numbers come from the vendored driver's own queues (postgres-engine/pool-stats.ts).
         { kind, mode: 'full', report: () => ({ restart_required: consumer.restartRequired(), root_barrier_age_ms: consumer.oldestRootBarrierAgeMs(), pool: enginePoolStats(engine) }) }) }; })();
@@ -184,6 +189,14 @@ export async function stopPersistenceConsumer(engine: BrainEngine): Promise<void
 export function waiterOnlyOwner(engine: BrainEngine): ElectedOwner | null {
   const consumer = services.get(engine)?.consumer;
   return consumer instanceof WaiterOnlyConsumer && consumer.mode === 'waiter_only' ? consumer.electedOwner() : null;
+}
+/** Pause background effects and upkeep on a non-resident consumer during post-import maintenance. */
+export async function withNonResidentEffectsPaused<T>(engine: BrainEngine, fn: () => Promise<T>): Promise<T> {
+  const service = services.get(engine);
+  const kind = claimOwnerKind();
+  if (!service || service.stopping || !(service.consumer instanceof PersistenceConsumer)
+    || kind === 'serve' || RESIDENT_CONSUMER_KINDS.includes(kind)) return fn();
+  return service.consumer.withBackgroundEffectsPaused(fn);
 }
 /** Reset fixtures and drained lifecycle owners may discard a stopped service. */
 export async function disposePersistenceConsumer(engine: BrainEngine): Promise<void> {
@@ -227,7 +240,7 @@ export function assertPersistenceAccepting(engine: BrainEngine): void {
 }
 /** DX-A3: pending heads that need intervention, not more waiting. */
 export const BLOCKED_WRITE_REASONS = ['recovery_required', 'owner_unavailable', 'unexpected_file_bytes', 'unexpected_staging_bytes'] as const;
-const FATAL_READ_REASONS: readonly PgAccessReason[] = ['auth_failed', 'permission_denied', 'tenant_not_found', 'db_missing', 'schema_missing', 'storage_corrupt', 'tls_required_default'];
+const FATAL_READ_REASONS: readonly PgAccessReason[] = ['auth_failed', 'permission_denied', 'tenant_not_found', 'db_missing', 'schema_missing', 'storage_corrupt', 'tls_required_default', 'tls_cert_untrusted', 'tls13_unsupported', 'md5_auth_refused', 'channel_binding_required'];
 /** CEO-A7: the first poll waits this long (at most half the wait) for an in-process handoff, or not at all when this process already settled the request; later polls back off from 50 to 250 ms. */
 export const WRITE_POLL_START_MS = 200;
 export type WriteWait =
@@ -311,7 +324,8 @@ export async function awaitWrite(engine: BrainEngine, row: WriteRequest, config:
     // request when nothing holds it back) and the request this consumer is still executing. A write that cannot move
     // (another owner's lock, a consumer that defers to another process) is left queued under its request id.
     if (opts.signal?.aborted && !service.stopping && !handed) {
-      const left = () => deadline - performance.now();
+      const settleUntil = Math.min(deadline, performance.now() + 1_000);
+      const left = () => settleUntil - performance.now();
       await Promise.race([consumer.tick().catch(() => undefined), new Promise<void>(resolve => setTimeout(resolve, Math.max(0, left())))]);
       while (!handed && consumer.holds(id) && left() > 0) {
         await new Promise<void>(resolve => {
@@ -371,8 +385,8 @@ async function readProgress(engine: BrainEngine, id: string, remaining: number):
   })]).finally(() => { if (timer) clearTimeout(timer); });
 }
 /** Compatibility form of `awaitWrite`: the latest row, terminal or still pending. */
-export async function waitForWrite(engine: BrainEngine, row: WriteRequest, config: GBrainConfig, waitMs = 5000): Promise<WriteRequest> {
-  return (await awaitWrite(engine, row, config, { waitMs })).row;
+export async function waitForWrite(engine: BrainEngine, row: WriteRequest, config: GBrainConfig, waitMs = 5000, signal?: AbortSignal): Promise<WriteRequest> {
+  return (await awaitWrite(engine, row, config, { waitMs, ...(signal ? { signal } : {}) })).row;
 }
 /**
  * #6007: wait for several admitted writes against one deadline. Every row waits at once, so each one's consumer handoff is registered
@@ -436,8 +450,13 @@ export function writeResponse(row: WriteRequest, hints: { retryAfterMs?: number 
     const pending = pendingImportRefusal(row, row.authority?.remote === true);
     Object.assign(error, { suggestion: pending.suggestion, fix: pending.fix, reason: pending.reason, detail: pending.detail, docs: pending.docs ?? error.docs });
   }
+  // A shared-file audience refusal (shared-skills/publication.ts) answers with the closed reason it was stored with.
+  const audience = isTerminal(row) && reason === 'local_conflict' ? sharedFileAudienceReason(row.error_detail) : undefined;
+  if (audience) error.reason = audience;
   const checkout = isTerminal(row) ? storedCheckoutRefusal((row.error_detail as { origin?: unknown } | null | undefined)?.origin, row.source_id, row.slug || null) : undefined;
   if (checkout) Object.assign(error, { suggestion: checkout.suggestion, fix: checkout.fix, detail: checkout.detail, docs: checkout.docs });
+  const editRef = isTerminal(row) ? storedEditRefusal(row.error_detail) : undefined;
+  if (editRef) Object.assign(error, { ...(editRef.detail ? { detail: editRef.detail } : {}), ...(editRef.suggestion ? { suggestion: editRef.suggestion } : {}), docs: editRef.docs });
   // GST-2462 (D2): a page whose file left git can still be narrowed: name the page rule, not only the ghost-page repair (which deletes it).
   if (isTerminal(row) && reason === 'source_changed' && (row.error_detail as { origin?: unknown } | null | undefined)?.origin === 'canonical_file_missing') error.suggestion = `${error.suggestion} The page's file is gone, so a visibility edit cannot publish; to narrow who reads it without restoring the file, add a page rule on the brain host: gbrain access rule add --slug ${row.slug} --readers <member> --source ${row.source_id} (it previews; --yes applies, and removing the rule undoes it). See docs/guides/write-refusals.md#canonical_file_missing.`;
   // #6317 (B1b): a waiter-only process names the owner that publishes for it, so the caller is told who holds the write instead of polling blind.
@@ -461,7 +480,9 @@ export function writeResponse(row: WriteRequest, hints: { retryAfterMs?: number 
     }
     if (content.key || content.line !== undefined) error.detail = [content.key ? `key ${content.key}` : '', content.line !== undefined ? `line ${content.line}` : ''].filter(Boolean).join(', ');
   }
-  const withdrawn = isTerminal(row) ? withdrawnFromDetail(row.error_detail) : undefined;
+  // A remote requester never reads a stored withdrawal's detail (a refusal stored before this rule, or a managed
+  // extraction's locked check, may hold one): it gets the plain refusal, as factWithdrawnRefusal answers it.
+  const withdrawn = isTerminal(row) && row.authority?.remote === false ? withdrawnFromDetail(row.error_detail) : undefined;
   if (withdrawn) error.withdrawn = withdrawn;
   if (reason === 'page_identity_changed' && isMissingPageMessage(row.error_message)) error.canonical = 'page_not_found';
   error.receiptFields = { operation: row.operation, source_id: row.source_id, slug: row.slug || null, principal_kind: row.principal_kind, principal_id: row.principal_id };

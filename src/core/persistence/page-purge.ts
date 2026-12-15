@@ -66,6 +66,8 @@ import { appendPurgeIntent } from '../belief/purge-mirror.ts';
 import { scrubPurgedSlugs } from '../feedback/store.ts';
 import { scrubPurgedNameStores } from './purge-name-stores.ts';
 import { scrubPurgedSlugStores } from './purge-slug-stores.ts';
+import { scrubCapturedPages } from './capture-scrub.ts';
+import { dropPurgedCandidates, holdOwnedByDeletedPageSql, noteKeptHoldsCte } from '../write-gate-binding.ts';
 import { appendDerivedHidden, bumpPurgeEpoch, derivedBeliefTargets, derivedStreamSlugs, pageLifetimesOf, pagePurgeClaims, redactCarryingFields, redactPurgedKeys, registerLiveCarriers,
   sourceHasBeliefEvents, type LedgerPurgeReport } from '../belief/purge.ts';
 
@@ -350,8 +352,9 @@ export interface PurgedPageSweep {
 }
 
 /** The stores the shared sweep touches that an older restored archive may not have yet. */
-export const PURGE_SWEEP_STORES = ['decide_review_queue', 'decide_review_proposals', 'decide_proposals', 'trust_proposals', 'write_gate_holds', 'write_gate_receipts',
-  'persistence_requests', 'persistence_effects', 'files', 'derived_generations', 'derived_generation_items', 'retrieval_event_pages', 'mention_gazetteer_entries', 'op_checkpoints'] as const;
+export const PURGE_SWEEP_STORES = ['decide_review_queue', 'decide_review_proposals', 'decide_proposals', 'trust_proposals', 'write_gate_holds', 'write_gate_hold_rechecks', 'write_gate_receipts',
+  'persistence_requests', 'persistence_effects', 'files', 'derived_generations', 'derived_generation_items', 'retrieval_event_pages', 'mention_gazetteer_entries', 'op_checkpoints',
+  'model_batch_items'] as const;
 type SweptStore = typeof PURGE_SWEEP_STORES[number];
 
 /**
@@ -370,6 +373,9 @@ export async function sweepPurgedPage(tx: BrainEngine, input: PurgedPageSweep): 
   const count = async (sql: string, params: unknown[]) => (await tx.executeRaw(sql, params)).length;
   const refs = factIds.map(String);
   const removed: Record<string, number> = {};
+  // #9820: a batch answer for the page loses its text; a text-free marker keeps the attempt's accounting until its batch settles.
+  if (has('model_batch_items')) removed.model_batch_items = await count(`UPDATE model_batch_items SET state=CASE WHEN state='applied' THEN state ELSE 'discarded' END, result_body=NULL, updated_at=now()
+    WHERE source_id=$1 AND origin_kind='page' AND origin_key=$2 AND (result_body IS NOT NULL OR state IN ('queued','in_batch','succeeded','publishing')) RETURNING 1`, [sourceId, String(pageId)]);
   if (has('decide_review_queue')) removed.decide_review_queue = await count('DELETE FROM decide_review_queue WHERE source_id=$1 AND (a_ref=ANY($2::text[]) OR b_ref=ANY($2::text[])) RETURNING 1', [sourceId, refs]);
   if (has('decide_review_proposals')) removed.decide_review_proposals = await count('DELETE FROM decide_review_proposals WHERE source_id=$1 AND (a_ref=ANY($2::text[]) OR b_ref=ANY($2::text[])) RETURNING 1', [sourceId, refs]);
   if (has('decide_proposals')) removed.decide_proposals = await count('DELETE FROM decide_proposals WHERE source_id=$1 AND (new_fact_id=ANY($2::bigint[]) OR old_fact_id=ANY($2::bigint[])) RETURNING 1', [sourceId, factIds]);
@@ -378,7 +384,11 @@ export async function sweepPurgedPage(tx: BrainEngine, input: PurgedPageSweep): 
       OR (target_table='facts' AND target_id=ANY($3::bigint[])) OR (related_table='facts' AND related_id=ANY($3::bigint[]))
       OR (target_table='takes' AND target_id=ANY($4::bigint[])) OR (related_table='takes' AND related_id=ANY($4::bigint[]))) RETURNING 1`, [sourceId, pageId, factIds, takeIds]);
   }
-  const holds = has('write_gate_holds') ? (await tx.executeRaw<{ id: string }>('DELETE FROM write_gate_holds WHERE source_id=$1 AND slug=$2 RETURNING id::text AS id', [sourceId, slug])).map(h => h.id) : [];
+  // The holds kept for another page are noted in the same statement (write-gate-binding.ts noteKeptHoldsCte).
+  const noted = has('write_gate_hold_rechecks') ? `WITH ${noteKeptHoldsCte('$1', '$3', '$2', q => `${q}.id = $3::bigint`)} ` : '';
+  const holds = has('write_gate_holds') ? (await tx.executeRaw<{ id: string }>(
+    `${noted}DELETE FROM write_gate_holds h WHERE h.source_id=$1 AND ${holdOwnedByDeletedPageSql('h', '$3', '$2')} RETURNING h.id::text AS id`, [sourceId, slug, pageId])).map(h => h.id) : [];
+  if (has('write_gate_holds')) holds.push(...await dropPurgedCandidates(tx, sourceId, [{ id: pageId }]));
   if (has('write_gate_holds')) removed.write_gate_holds = holds.length;
   if (has('write_gate_receipts')) {
     removed.write_gate_receipts = await count(`DELETE FROM write_gate_receipts WHERE (target_table='pages' AND target_id=$1) OR (target_table='facts' AND target_id=ANY($2::text[]))
@@ -564,15 +574,27 @@ export async function listPagePurges(ctx: OperationContext, p: Record<string, un
     purged_at: new Date(r.purged_at).toISOString() })), next: rows.length ? 'Clear one with gbrain pages unpurge <slug> [--source <id>].' : 'No page purge tombstones.' };
 }
 
-export async function unpurgePage(ctx: OperationContext, p: Record<string, unknown>): Promise<Record<string, unknown>> {
+export interface UnpurgeScope { requestId?: string; contentHashes?: readonly string[] }
+
+export async function unpurgePage(ctx: OperationContext, p: Record<string, unknown>, scope?: UnpurgeScope): Promise<Record<string, unknown>> {
   if (ctx.remote !== false) throw hostOnly('gbrain pages unpurge <slug>');
   const slug = typeof p.slug === 'string' ? p.slug : '';
   if (!slug) throw opError('invalid_params', 'unpurge needs a slug.', 'Pass the slug gbrain pages purges list shows.');
   const sourceId = typeof p.source_id === 'string' ? p.source_id : ctx.sourceId ?? 'default';
+  const scoped = scope !== undefined;
+  const hashes = scope?.contentHashes?.length ? [...scope.contentHashes] : null;
   return ctx.engine.transaction(async tx => {
     await tx.executeRaw('SELECT id FROM sources WHERE id=$1 FOR UPDATE', [sourceId]);
-    const cleared = await tx.executeRaw<{ request_id: string | null }>('DELETE FROM page_purges WHERE source_id=$1 AND slug=$2 RETURNING request_id::text', [sourceId, slug]);
-    const requests = cleared.map(r => r.request_id).filter((id): id is string => !!id);
+    const cleared = await tx.executeRaw<{ request_id: string | null; by_request: boolean }>(
+      `DELETE FROM page_purges WHERE source_id=$1 AND slug=$2
+        AND (NOT $3::boolean
+          OR ($4::uuid IS NOT NULL AND (request_id=$4::uuid OR request_id IN (SELECT id FROM persistence_requests WHERE source_id=$1 AND request_id=$4::uuid)))
+          OR ($5::text[] IS NOT NULL AND content_hash=ANY($5::text[])))
+      RETURNING request_id::text,
+        ($4::uuid IS NOT NULL AND (request_id=$4::uuid OR request_id IN (SELECT id FROM persistence_requests WHERE source_id=$1 AND request_id=$4::uuid))) AS by_request`,
+      [sourceId, slug, scoped, scope?.requestId ?? null, hashes],
+    );
+    const requests = [...new Set(cleared.filter(r => !scoped || r.by_request).map(r => r.request_id).filter((id): id is string => !!id))];
     const facts = requests.length ? (await tx.executeRaw('DELETE FROM fact_purges WHERE source_id=$1 AND request_id=ANY($2::uuid[]) RETURNING 1', [sourceId, requests])).length : 0;
     const takes = requests.length ? (await tx.executeRaw('DELETE FROM take_purges WHERE source_id=$1 AND request_id=ANY($2::uuid[]) RETURNING 1', [sourceId, requests])).length : 0;
     return { slug, source_id: sourceId, cleared: cleared.length, fact_tombstones_cleared: facts, take_tombstones_cleared: takes,
@@ -604,6 +626,7 @@ export async function deletePageWithSegments(tx: BrainEngine, sourceId: string, 
   const manifest = (await tx.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM page_body_manifest WHERE page_id=$1', [pageId]))[0]?.n ?? 0;
   const stagings = (await tx.executeRaw('DELETE FROM page_body_stagings WHERE source_id=$1 AND (slug=$2 OR page_id=$3) RETURNING 1', [sourceId, slug, pageId])).length;
   await tx.deletePage(slug, { sourceId });
+  await scrubCapturedPages(tx, sourceId, [slug], [pageId]); // the delete's own capture image holds the page body (shadow write capture)
   const texts = shas.length ? (await tx.executeRaw(`DELETE FROM page_segment_texts t WHERE t.source_id=$1 AND t.sha256=ANY(SELECT decode(h,'hex') FROM unnest($2::text[]) AS h)
     AND NOT EXISTS (SELECT 1 FROM page_body_manifest m WHERE m.source_id=t.source_id AND m.sha256=t.sha256) AND NOT ${stagingNeedsTextSql('t')} RETURNING 1`, [sourceId, shas])).length : 0;
   const forms = claimTextForms(claims), carrying: string[] = [];

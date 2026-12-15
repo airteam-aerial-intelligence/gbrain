@@ -48,7 +48,7 @@ export function cliFastPath(argv: string[], env: NodeJS.ProcessEnv = process.env
 async function runSkillResolverLaneFastPath(): Promise<void> {
   const rest = parseGlobalFlags(process.argv.slice(2)).rest;
   const event = rest[1]!;
-  if (event === 'user-prompt' && process.env.GBRAIN_HOOKS !== '0') (await import('./core/skills/resolver/lane-worker.ts')).startLaneWorker();
+  if (process.env.GBRAIN_HOOKS !== '0') (await import('./core/skills/resolver/lane-worker.ts')).startLaneWorker();
   await runCliPreflight();
   if (process.env.GBRAIN_HOOKS === '0') return;
   (await import('./core/session-cwd.ts')).captureHookSessionCwd();
@@ -64,7 +64,22 @@ async function runFastPath(path: 'help' | 'version' | 'skill-resolver-lane'): Pr
   else console.log(`gbrain ${VERSION}`);
 }
 
-if (import.meta.main) {
+if (import.meta.main && process.env.GBRAIN_INTERNAL_IMAGE_DECODE === '1') {
+  const keepAlive = setInterval(() => {}, 60_000);
+  void import('./core/converters/guards/image-decode-worker.ts')
+    .then((m) => m.runImageDecodeSubprocess())
+    .then(
+      () => {
+        clearInterval(keepAlive);
+        process.exit(0);
+      },
+      (err) => {
+        clearInterval(keepAlive);
+        process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+        process.exit(1);
+      },
+    );
+} else if (import.meta.main) {
   exitOnUnsupportedBun(process.argv[2], VERSION);
   // v0.41.6.0 D5: cleanup registry + signal handlers for SIGTERM/SIGHUP/SIGPIPE/
   // uncaughtException. NOT SIGINT (the existing AbortController path owns SIGINT).

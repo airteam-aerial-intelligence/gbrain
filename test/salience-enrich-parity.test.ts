@@ -177,7 +177,8 @@ for (const kind of backends) {
     });
 
     test('recent salience: score, scope precedence, prefix escaping, briefings, holder allow-list, clamps, ties by source and slug', async () => {
-      await raw(`UPDATE pages SET updated_at = '2000-01-01T00:00:00Z', salience_touched_at = NULL`);
+      // A fixed age (the one the scores below were taken at), not a fixed date: the recency term shrinks as the calendar moves on.
+      await raw(`UPDATE pages SET updated_at = now() - interval '9818 days', salience_touched_at = NULL`);
       const all = { days: 100000 };
       const reads = {
         all: rank(await engine.getRecentSalience(all)),

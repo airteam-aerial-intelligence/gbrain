@@ -14,7 +14,7 @@ import type {
   MinionJob, MinionJobInput, MinionJobStatus, InboxMessage, TokenUpdate,
   MinionQueueOpts, ChildDoneMessage, ChildOutcome, Attachment, AttachmentInput,
 } from './types.ts';
-import { rowToMinionJob, rowToInboxMessage, rowToAttachment, jobActorSql, NO_JOB_ACTOR, type JobActor } from './types.ts';
+import { rowToMinionJob, rowToInboxMessage, rowToAttachment, jobOwnedSql, jobOwnerParams, NO_JOB_ACTOR, type JobActor, type JobOwner } from './types.ts';
 import { WATCHDOG_SUSPECT_MARK, markedJobSql, releaseWatchdogClaim, requeueCoRunnerStalls, unmarkedJobSql } from './watchdog-attribution.ts';
 export { WATCHDOG_SUSPECT_MARK } from './watchdog-attribution.ts';
 import { coalesceOnIdempotencyKey, decideCoalesce, insertOrCoalesce } from './idempotency-coalesce.ts';
@@ -233,7 +233,9 @@ export class MinionQueue {
     // Normalize first so the protected-name check and the insert use the same
     // canonical form. Without the trim-before-check, `queue.add(' shell ', ...)`
     // would evade the guard and insert a job literally named 'shell'.
-    if (currentSubmissionAuthority() && currentSubmissionAuthority()!.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
+    const parentAuthority = currentSubmissionAuthority();
+    if (parentAuthority?.kind === 'remote_caller') ({ data, trusted } = await (await import('./remote-caller-authority.ts')).inheritRemoteCallerSubmit(this.engine, parentAuthority, name, data, opts, trusted)); // Airteam fork: children inherit, never widen
+    else if (parentAuthority && parentAuthority.kind !== 'application') throw new Error('Remote jobs cannot submit descendant jobs');
     // #7240: Postgres refuses a lone UTF-16 surrogate or U+0000 anywhere in a JSONB value, which failed the whole insert.
     if (data !== undefined) data = jsonbSafeJson(data);
     const authority = parseSubmissionAuthority(trusted?.submissionAuthority ?? APPLICATION_AUTHORITY);
@@ -261,7 +263,7 @@ export class MinionQueue {
     // (no tools, loop declared unsupported, or unknown provider). The handler
     // (`subagent.ts`) does a defense-in-depth check at dispatch time too.
     if (jobName === 'subagent' && data && typeof data === 'object') {
-      const submittedModel = (data as { model?: unknown }).model;
+      const submittedModel = (await import('../ai/model-deny.ts')).assertModelAllowed((data as { model?: unknown }).model, 'subagent job data.model'); // Airteam fork: Fable ban
       if (typeof submittedModel === 'string' && submittedModel.length > 0) {
         const { classifyCapabilities } = await import('../ai/capabilities.ts');
         const verdict = classifyCapabilities(submittedModel);
@@ -565,7 +567,7 @@ export class MinionQueue {
           throw new Error(`parent_job_id ${opts.parent_job_id} not found`);
         }
         const parent = rowToMinionJob(parentRows[0]);
-        if (parent.submission_authority && parent.submission_authority.kind !== 'application') throw new Error('Remote jobs cannot have descendants');
+        if (parent.submission_authority && parent.submission_authority.kind !== 'application' && !(parent.submission_authority.kind === 'remote_caller' && authority.kind === 'remote_caller')) throw new Error('Remote jobs cannot have descendants');
         if (!NON_TERMINAL_STATUSES.includes(parent.status)) throw new Error(`parent job ${opts.parent_job_id} is ${parent.status}; a finished job cannot get new children`);
 
         depth = parent.depth + 1;
@@ -779,8 +781,8 @@ export class MinionQueue {
    *
    * Returns the *root* (the job matching id), not an arbitrary descendant.
    */
-  async cancelJob(id: number, opts?: { ownerClientId?: string; ownerActor?: JobActor }): Promise<MinionJob | null> {
-    const cancelled = await this.cancelJobs([id], { rootStatuses: NON_TERMINAL_STATUSES, ...(opts?.ownerClientId ? { ownerClientId: opts.ownerClientId, ownerActor: opts.ownerActor } : {}) });
+  async cancelJob(id: number, opts?: { owner?: JobOwner; ownerClientId?: string; ownerActor?: JobActor }): Promise<MinionJob | null> {
+    const cancelled = await this.cancelJobs([id], { rootStatuses: NON_TERMINAL_STATUSES, ...opts });
     const root = cancelled.find(j => j.id === id);
     return root ?? null;
   }
@@ -1039,7 +1041,7 @@ export class MinionQueue {
    * every surface keyed on a reason prefix (jobs stats, doctor) would
    * silently report zero without this parameter.
    */
-  async cancelJobs(ids: number[], opts?: { reason?: string; rootStatuses?: MinionJobStatus[]; ownerClientId?: string; ownerActor?: JobActor }): Promise<MinionJob[]> {
+  async cancelJobs(ids: number[], opts?: { reason?: string; rootStatuses?: MinionJobStatus[]; owner?: JobOwner; ownerClientId?: string; ownerActor?: JobActor }): Promise<MinionJob[]> {
     if (ids.length === 0) return [];
     // opts.rootStatuses re-checks each ROOT id's status ATOMICALLY inside the
     // cancel UPDATE's CTE seed. The waiting-TTL sweep passes ['waiting'] to
@@ -1049,20 +1051,19 @@ export class MinionQueue {
     // NULLed under the running handler). Operator cancels omit it — killing
     // an active job is exactly what `jobs cancel` means.
     //
-    // opts.ownerClientId (#4098) fences the CTE SEED on
-    // `data->>'__owner_client_id'`: an agent-scoped caller can cancel only
-    // roots it owns. Descendants of an owned root cascade regardless of their
-    // own data payload — the recursion follows the owned root, which is the
-    // semantic the delegating agent expects (its job tree, not per-row tags).
+    // opts.owner (#4098, GST-4010) fences the CTE SEED on jobOwnedSql: a fenced remote caller can cancel only roots it
+    // owns; the older ownerClientId / ownerActor pair still fences, as that OAuth client. Descendants of an owned root
+    // cascade regardless of their own data payload: the recursion follows the owned root, the delegating agent's job tree.
     const rootStatuses = opts?.rootStatuses ?? null;
-    const ownerClientId = opts?.ownerClientId ?? null;
+    const owner: JobOwner | undefined = opts?.owner ?? (opts?.ownerClientId
+      ? { principal: { kind: 'oauth_client', id: opts.ownerClientId }, clientId: opts.ownerClientId, actor: opts.ownerActor ?? NO_JOB_ACTOR } : undefined);
     return this.engine.transaction(async (tx) => {
       const rows = await tx.executeRaw<Record<string, unknown>>(
         `WITH RECURSIVE descendants AS (
           SELECT id, 0 AS d FROM minion_jobs
            WHERE id = ANY($1::int[])
              AND ($3::text[] IS NULL OR status = ANY($3::text[]))
-             AND ($4::text IS NULL OR (data->>'__owner_client_id' = $4::text AND ${jobActorSql(5)}))
+             ${owner ? `AND ${jobOwnedSql(4)}` : ''}
           UNION ALL
           SELECT m.id, descendants.d + 1
             FROM minion_jobs m
@@ -1084,7 +1085,7 @@ export class MinionQueue {
          WHERE id IN (SELECT id FROM descendants)
            AND status IN ('waiting','active','delayed','waiting-children','paused')
          RETURNING *`,
-        [ids, opts?.reason ?? null, rootStatuses, ownerClientId, ...(opts?.ownerActor ?? NO_JOB_ACTOR)]
+        [ids, opts?.reason ?? null, rootStatuses, ...(owner ? jobOwnerParams(owner) : [])]
       );
       if (rows.length === 0) return [];
 

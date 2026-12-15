@@ -148,14 +148,14 @@ describe('the gateway call', () => {
     configureGateway({ chat_model: 'anthropic:claude-sonnet-4-6', chat_fallback_chain: ['openai:gpt-6-luna'] } as never);
     const calls = stub([result(realigned)]);
     const { page, normalized, requests } = residualOf(rowLevel);
-    const answer = await callTier3(requests[0]!, { model: 'anthropic:claude-fable-5' });
+    const answer = await callTier3(requests[0]!, { model: 'anthropic:claude-opus-5' });
     expect(answer.ok).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0]!.tools).toBeUndefined();
     expect(calls[0]!.allowFallback).toBe(false);
-    expect(calls[0]!.model).toBe('anthropic:claude-fable-5');
+    expect(calls[0]!.model).toBe('anthropic:claude-opus-5');
     expect(calls[0]!.thinking).toBe('off');
-    expect(calls[0]!.maxTokens).toBe(tier3TokenBudget(requests[0]!, 'anthropic:claude-fable-5').maxOutputTokens);
+    expect(calls[0]!.maxTokens).toBe(tier3TokenBudget(requests[0]!, 'anthropic:claude-opus-5').maxOutputTokens);
     const spliced = spliceTier3(normalized.page, requests[0]!, (answer as Extract<typeof answer, { ok: true }>).table)!;
     expect(spliced.compiled_truth.startsWith(`${PROSE}\n\n${FB}\n${NARROW}\n${SEP}\n| 1 | ${VALID} |`)).toBe(true);
     const final = safeNormalizeFences(spliced, { pageVisibility: 'private' });

@@ -1,3 +1,4 @@
+import { normalizeSlug } from '../utils.ts';
 import { readFileSync } from 'node:fs';
 import type { BrainEngine } from '../engine.ts';
 import { throwIfAborted } from '../abort-check.ts';
@@ -38,6 +39,95 @@ export interface RetainedOutput { job_id: number | bigint; job_key: string; inpu
 export interface PostprocessConflict { slug: string; source_id: string; request_id: string; code: string; message: string; fix: Action; }
 
 export const POSTPROCESS_CONFLICTS_KEY = 'dream.synthesize.postprocess_conflicts';
+
+export interface SynthesisPreCommitInput {
+  slug: string;
+  sourceId: string;
+  expectedSourceId: string;
+  content: string;
+  previousFrontmatter?: Record<string, unknown> | null;
+  transcriptPath?: string | null;
+  transcriptHash?: string | null;
+  derivation?: { tier?: string; inputs?: unknown[] } | null;
+}
+
+export type SynthesisPreCommitResult =
+  | { ok: true }
+  | { ok: false; code: 'precommit_validation_failed'; reasons: string[] };
+
+const PROTECTED_SYNTHESIS_FM_KEYS = ['visibility', 'readable_by', 'immutable', 'origin_trust', 'source_trust'] as const;
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Deterministic pre-commit schema, frontmatter, and provenance validation for
+ * dream synthesis postprocessing (Wave B1 / K1). Refuses corrupted markdown,
+ * dropped/weakened protected frontmatter, bad cycle dates, or broken
+ * source/transcript provenance before any write commits.
+ */
+export function validateSynthesisPreCommit(input: SynthesisPreCommitInput): SynthesisPreCommitResult {
+  const reasons: string[] = [];
+  if (!input.slug || !input.slug.trim()) reasons.push('slug is empty');
+  if (input.sourceId !== input.expectedSourceId) {
+    reasons.push(`source_id mismatch (${input.sourceId} !== ${input.expectedSourceId})`);
+  }
+  if (!input.content || !input.content.trim()) {
+    reasons.push('serialized content is empty');
+    return { ok: false, code: 'precommit_validation_failed', reasons };
+  }
+  let parsed: ReturnType<typeof parseMarkdown>;
+  try {
+    parsed = parseMarkdown(input.content, input.slug);
+  } catch (err) {
+    reasons.push(`markdown parse failed: ${err instanceof Error ? err.message : String(err)}`);
+    return { ok: false, code: 'precommit_validation_failed', reasons };
+  }
+  const bodyAfterFrontmatter = input.content.replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+  if (!bodyAfterFrontmatter.trim()) {
+    reasons.push('parsed page body is empty');
+  }
+  const fm = parsed.frontmatter as Record<string, unknown>;
+  for (const dateKey of ['dream_cycle_date', 'dream_created_cycle_date'] as const) {
+    const val = fm[dateKey];
+    if (val !== undefined && val !== null) {
+      const s = val instanceof Date
+        ? `${val.getUTCFullYear()}-${String(val.getUTCMonth() + 1).padStart(2, '0')}-${String(val.getUTCDate()).padStart(2, '0')}`
+        : String(val);
+      if (!ISO_DAY_RE.test(s)) reasons.push(`invalid ${dateKey}: '${s}'`);
+    }
+  }
+  if (fm.dream_generated === true && input.transcriptPath) {
+    if (typeof fm.raw_source !== 'string' || !fm.raw_source.trim()) {
+      reasons.push('missing raw_source provenance on dream_generated page');
+    }
+  }
+  if (input.transcriptHash !== undefined && input.transcriptHash !== null && !String(input.transcriptHash).trim()) {
+    reasons.push('empty transcriptHash provenance');
+  }
+  if (input.derivation !== undefined && input.derivation !== null) {
+    if (typeof input.derivation.tier !== 'string' || !input.derivation.tier.trim()) {
+      reasons.push('derivation.tier is missing or empty');
+    }
+    if (!Array.isArray(input.derivation.inputs)) {
+      reasons.push('derivation.inputs must be an array');
+    }
+  }
+  const prev = input.previousFrontmatter;
+  if (prev) {
+    for (const key of PROTECTED_SYNTHESIS_FM_KEYS) {
+      const prevVal = prev[key];
+      if (prevVal === undefined || prevVal === null) continue;
+      const nextVal = fm[key];
+      if (nextVal === undefined || nextVal === null) {
+        reasons.push(`protected frontmatter key '${key}' was dropped`);
+      } else if (key === 'visibility' && prevVal === 'private' && nextVal !== 'private') {
+        reasons.push(`protected frontmatter 'visibility' weakened from private to '${String(nextVal)}'`);
+      } else if (key === 'immutable' && prevVal === true && nextVal !== true) {
+        reasons.push("protected frontmatter 'immutable' was cleared");
+      }
+    }
+  }
+  return reasons.length === 0 ? { ok: true } : { ok: false, code: 'precommit_validation_failed', reasons };
+}
 const CONFLICT_MEMORY_MS = 30 * 86_400_000;
 
 const sameBody = (content: unknown, page: { compiled_truth: string; timeline?: string | null }, slug: string) => {
@@ -62,7 +152,7 @@ const receiptFix = (requestId: string): Action => readFix(`Reads postprocess req
   { argv: ['gbrain', 'write-request', '--', requestId] });
 
 /** The slug submitPageMutation journals for a client slug: it lowercases it (page-mutations.ts). */
-export const journaledPageSlug = (slug: string): string => slug.toLowerCase();
+export const journaledPageSlug = (slug: string): string => normalizeSlug(slug);
 
 /**
  * #6616: each child's completed `brain_put_page` call joined to the committed
@@ -368,6 +458,28 @@ export async function postprocessManagedSynthesis(
       finalizedRefs.push(finalizedRef);
       return;
     }
+    const precheck = validateSynthesisPreCommit({
+      slug: ref.slug,
+      sourceId: ref.source_id,
+      expectedSourceId: authority.writer.sourceId,
+      content,
+      previousFrontmatter: snapshot?.page.frontmatter,
+      transcriptPath: path,
+      transcriptHash: hash,
+      derivation,
+    });
+    if (!precheck.ok) {
+      settled.push(outputRequestId);
+      if (!reported.has(requestId)) conflicts.push({
+        slug: ref.slug,
+        source_id: ref.source_id,
+        request_id: requestId,
+        code: precheck.code,
+        message: `Pre-commit validation refused postprocess write for ${ref.slug} in source ${ref.source_id}: ${precheck.reasons.join('; ')}. Nothing was committed.`,
+        fix: readFix(`Shows page ${ref.slug} as it is now, read-only.`, { argv: ['gbrain', 'get', '--source', ref.source_id, '--', ref.slug] }),
+      });
+      return;
+    }
     try {
       await publishMaintenancePage(engine, authority, ref.slug, content, { requestId, expectedRevision: base, derivation });
     } catch (error) {
@@ -474,13 +586,13 @@ export function withPublishPending(pending: number, result: PhaseResult, deferra
  * not fail or skip, only when this source has pending outputs no postprocess attempted since `startedAt`.
  */
 export async function finishDeferredPostprocess(engine: BrainEngine,
-  opts: { dryRun: boolean; sourceId?: string; brainDir: string; deadlineAtMs?: number | null; signal?: AbortSignal; date?: string; cycleDate?: string; now?: () => Date },
+  opts: { dryRun: boolean; sourceId?: string; brainDir: string | null; deadlineAtMs?: number | null; signal?: AbortSignal; date?: string; cycleDate?: string; now?: () => Date },
   startedAt: number, result: PhaseResult, loadConfig: (engine: BrainEngine) => Promise<{ quoteVerify: boolean; meetingTranscriptsDir: string | null }>): Promise<PhaseResult> {
   if (opts.dryRun || result.status === 'fail' || result.status === 'skipped') return result;
   const sourceId = opts.sourceId ?? 'default';
   const entry = (await readPostprocessDeferrals(engine))[sourceId];
   if (!entry?.pending?.length || Date.parse(entry.last_attempt_at) >= startedAt) return result;
-  const authority = await maintenancePreflight(engine, sourceId, opts.brainDir, { deadlineAtMs: opts.deadlineAtMs });
+  const authority = await maintenancePreflight(engine, sourceId, opts.brainDir ?? undefined, { deadlineAtMs: opts.deadlineAtMs });
   if (!authority) return result;
   const config = await loadConfig(engine);
   const processed = await postprocessManagedSynthesis(engine, authority, [], [], new Map(), [], {

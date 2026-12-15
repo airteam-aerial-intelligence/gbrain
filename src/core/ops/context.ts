@@ -19,7 +19,7 @@ import type { Action } from '../agent-output.ts';
 import { hostFix, invalidParam, paramUse, readFix } from './op-fix.ts';
 import { CJK_SLUG_CHARS } from '../cjk.ts';
 import { isOpPageSlug, OP_PAGE_SLUG_RE } from '../page-slug-grammar.ts';
-import { validateSlug } from '../utils.ts';
+import { normalizeSlug, validateSlug } from '../utils.ts';
 import { ALL_SOURCES, NO_SOURCES, isValidSourceId } from '../source-id.ts';
 import { encodeDeepResearchId } from '../deep-research-id.ts';
 import { isSearchMode } from '../search/mode.ts';
@@ -27,6 +27,7 @@ import { stampEvidence, type EvidenceOpts } from '../search/evidence.ts';
 import { captureEvalCandidate, isEvalCaptureEnabled, isEvalScrubEnabled } from '../eval-capture.ts';
 import type { SearchResult, HybridSearchMeta, PageReadScope, PageReadPolicy } from '../types.ts';
 import { ownerWidened, resolveExcludePrivatePages, isPrivatePage } from '../search/private-visibility.ts';
+import { isPageHiddenByRederive } from '../eligibility/sql.ts';
 import { assertMemberPageWriter, assertScopePageWriter } from '../access/member-facts.ts';
 import { pageNotVisibleError, remoteTargetHidden } from '../persistence/page-visibility.ts';
 
@@ -242,10 +243,11 @@ export { isOpPageSlug };
  * existing row, and only if it still passes the storage guard (validateSlug:
  * no traversal, leading `/`, backslash, control or bidi characters, or encoded
  * separators). Such a row is published database-only (page-prepare.ts): its
- * recorded file path may belong to another page.
+ * recorded file path may belong to another page. #10080: a slug over 255
+ * characters an older sync stored is one too; sync no longer stores new ones.
  */
 export function isLegacyStoredPageSlug(slug: string): boolean {
-  if (isOpPageSlug(slug) || typeof slug !== 'string' || slug.length > 255) return false;
+  if (isOpPageSlug(slug) || typeof slug !== 'string') return false;
   try { validateSlug(slug); return true; } catch { return false; } // refused by the storage guard too: not a legacy slug
 }
 
@@ -414,8 +416,8 @@ export function slugUnderBoundPrefixes(prefixes: readonly string[], slug: string
   // trip the resolved-slug re-check — an error returned after the write had
   // already landed. Registration rejects non-lowercase prefixes going
   // forward; lowercasing both sides keeps pre-existing rows meaning what
-  // their operator intended.
-  const canonical = slug.toLowerCase();
+  // their operator intended. NFC too (normalizeSlug), the form validateSlug stores.
+  const canonical = normalizeSlug(slug);
   return prefixes.some((bp) => {
     const base = normalizeSlugPrefix(bp);
     if (base === '') return false;
@@ -437,7 +439,7 @@ export function slugUnderBoundPrefixes(prefixes: readonly string[], slug: string
  * what an existing client may write.
  */
 export function normalizeSlugPrefix(prefix: string): string {
-  return (prefix.endsWith('/*') ? prefix.slice(0, -1) : prefix).toLowerCase();
+  return normalizeSlug(prefix.endsWith('/*') ? prefix.slice(0, -1) : prefix);
 }
 
 /**
@@ -1120,7 +1122,7 @@ export async function requireWritablePage(
   const otherSources = (visibleScope.sourceIds ?? (visibleScope.sourceId !== undefined ? [visibleScope.sourceId] : [])).filter(id => id !== writeSource);
   if (otherSources.length) {
     const visible = await ctx.engine.getPage(slug, await readPolicyOpts(ctx, { sourceIds: otherSources }));
-    if (visible && !await remoteTargetHidden(ctx.engine, ctx.remote, visible.source_id, slug)) {
+    if (visible && !await remoteTargetHidden(ctx.engine, ctx.remote, visible.source_id, slug) && !await isPageHiddenByRederive(ctx.engine, visible)) {
       throw opError(
         'permission_denied',
         `${operation}${endpoint === 'page' ? '' : ` ${endpoint}`} page "${slug}" is readable from source "${visible.source_id}" but this client writes to source "${writeSource}".`,

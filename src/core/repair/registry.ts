@@ -86,6 +86,7 @@ import { movedPagesRepair, MOVED_PAGES_CONSENT_TEXT, MOVED_PAGES_PURGE_FUSE_HOUR
 import { receiptCompactionRepair } from './receipt-compaction.ts';
 import { aliasesRepair } from './aliases.ts';
 import { renameIdentityRepair, RENAME_IDENTITY_CONSENT_TEXT } from './rename-identity.ts';
+import { slugSpellingRepair, SLUG_SPELLING_CONSENT_TEXT } from './slug-spelling.ts';
 import { overwrittenEditsRepair } from './overwritten-edits.ts';
 import { missingTablesRepair } from './missing-tables.ts';
 import { urlCloneFencesRepair } from './url-clone-fences.ts';
@@ -99,6 +100,7 @@ import { rowsBehindRepair } from './rows-behind.ts';
 import { factsHomeRepair } from './facts-home.ts';
 import { privateLabelsRepair, type PrivateLabelsLedger } from './private-labels.ts';
 import { openFactsApplyArgs, openFactsRepair, type OpenFactsRequest } from './open-facts.ts';
+import { pruneNoisyMentionsRepair } from './prune-noisy-mentions.ts';
 import type { ReadersRequest } from './readers.ts';
 import { generationsRepair, generationsSelectionArgv, type GenerationsSelection } from '../generations/repair.ts';
 import { lostFenceRowsRepair } from './lost-fence-rows.ts';
@@ -506,7 +508,7 @@ const SPECS: Record<RepairKind, Omit<RepairKindSpec, 'kind'>> = {
       + 'writes each resolved result to a private artifact; --apply --expect <hash> applies exactly that set with request ids derived from the hash, '
       + 'resumable, per page repaired, refused or changed_since_preview. Backups are reconcile\'s own. A selected page whose canonical file is gone from the '
       + 'last commit: --prefer database recreates the file from the page, --prefer file soft-deletes exactly that page (mass-delete valve applies); a file '
-      + 'deleted only in the worktree is listed deletion_uncommitted and routed to committing the deletion or repair ghost-pages. --held [--side both|unknown|deleted '
+      + 'deleted only in the worktree is listed deletion_uncommitted and routed to restoring it (git checkout HEAD -- <path>) or committing the deletion and syncing. --held [--side both|unknown|deleted '
       + '[--state tombstone_edited|purged_differs|file_gone]] selects the source\'s held file_drift pages of one Decision (several sides or states are refused; '
       + '--side deleted needs --state): a deleted page whose file changed is restored and imported (--prefer file) or keeps its deletion while the file is '
       + 'removed by a coordinated commit (--prefer database); a purged page\'s file is imported as a new page or removed. --prefer database never overwrites a file '
@@ -603,6 +605,15 @@ const SPECS: Record<RepairKind, Omit<RepairKindSpec, 'kind'>> = {
       + 'imports the new file onto it as an edit, retires the provisional page purge-style (soft-deleted, nothing hard-deleted) and records the '
       + 'old -> new redirect; fence rows that would collide refuse fact_rows_collide before anything is written. --close releases the purge hold and '
       + 'moves nothing. Carry is classic-only: on a managed source the preview states managed_remedy_unavailable, an apply refuses with it, and --close is the remedy. Runs only when named.',
+  },
+  'slug-spelling': {
+    handler: slugSpellingRepair, embeds: 'none', checks: ['legacy_slug_spellings'], explicit_only: true, preview_bound: true, consent: 'destructive',
+    consentText: SLUG_SPELLING_CONSENT_TEXT,
+    summary: 'Move pages stored under an older spelling of their name (capitals, or a decomposed Unicode name) to the normal slug, so a put and an import of the page work again. '
+      + 'Needs --source. The preview lists each page as move, needs_human (a page already holds the normal slug, or two stored spellings share it) or rename_file_first '
+      + '(the page\'s file in a checkout is not at the normal path: git mv it, then sync). --apply --expect <hash> --yes moves each movable page in its own transaction, '
+      + 'keeping its id, versions, tags, timeline, links, facts and attachments; the old spelling keeps resolving through an alias. A change since the preview refuses '
+      + 'changed_since_preview. Classic brains only: a managed brain refuses managed_remedy_unavailable and needs a person. Runs only when named.',
   },
   'overwritten-edits': {
     handler: overwrittenEditsRepair, embeds: 'effect', checks: ['sync_overwritten_db_edits'], explicit_only: true, preview_bound: true,
@@ -789,6 +800,15 @@ const SPECS: Record<RepairKind, Omit<RepairKindSpec, 'kind'>> = {
       + 'Each cell comes back byte for byte from the newest version that held it, at its row number when free. --source narrows. The preview lists each '
       + 'page; --apply --expect <hash> --yes republishes exactly that set, one revision-bound put_page per page. Runs only when named; never on upgrade.',
   },
+  'prune-noisy-mentions': {
+    handler: pruneNoisyMentionsRepair, embeds: 'none', checks: [], explicit_only: true,
+    summary: 'Prune existing derived plain-text auto-mention edges (link_type=mentions AND link_source=mentions) targeting pages whose primary title is rejected '
+      + 'by the updated mention gazetteer gate (common English words, stopwords, punctuation/numeric noise, DEFAULT_IGNORE_LIST, mentions.ignore, mentions.exclude_slugs, '
+      + 'or below-min-length titles; respects mentions.allow). Dry-run by default: previews candidate edge counts and top noisy targets; --apply deletes in bounded '
+      + 'short-transaction batches (--batch-size, default 10000), safe to interrupt and resume idempotently on PGLite, Postgres, repo-less and git-backed brains. '
+      + 'Never touches explicit wikilinks, markdown links, manual add_link, mcp-remote-mention, typed_ner edges, git files, or pages. Targets that still have surviving '
+      + 'aliases in the gazetteer are preserved as a residual for gbrain extract --stale. Runs only when named; never on upgrade.',
+  },
 };
 
 export const REPAIR_REGISTRY: readonly RepairKindSpec[] = REPAIR_KINDS.map(kind => ({ kind, ...SPECS[kind] }));
@@ -874,7 +894,7 @@ export async function repairRunner(engine: BrainEngine, opts: { apply: boolean; 
       slugs?: string[]; noLlm?: boolean; maxLlmUsd?: number; deadline?: number; stop?: AbortSignal; recordDatabaseStops?: boolean;
       prefer?: 'file' | 'database'; requests?: string[]; allDrifted?: boolean; driftClass?: string; since?: string; held?: boolean; side?: string; state?: string; provenance?: string; cursor?: string; progress?: ProgressReporter;
       keep?: 'prior' | 'disk' | 'withdrawn'; requestId?: string; olderThan?: string; includeFailures?: boolean; force?: boolean; from?: string; close?: boolean; afterPage?: number; generations?: GenerationsSelection; day?: string; rules?: string[];
-      cwdPrefixes?: string[]; sessions?: string[]; principal?: string; privateLabelsLedger?: PrivateLabelsLedger; readers?: ReadersRequest; openFacts?: OpenFactsRequest } = {}): Promise<RepairResult> {
+      cwdPrefixes?: string[]; sessions?: string[]; principal?: string; privateLabelsLedger?: PrivateLabelsLedger; readers?: ReadersRequest; openFacts?: OpenFactsRequest; batchSize?: number } = {}): Promise<RepairResult> {
       const ctx = { engine, config, logger, dryRun: !opts.apply, remote: false, sourceId: scope.source_ids[0], writeWaitMs } as OperationContext;
       const spec = repairSpec(kind, opts.registry);
       return runRepair(ctx, spec.handler, scope, { apply: opts.apply, limit: run.limit, embeddingModel, sourceFlag: run.sourceFlag, spec,
@@ -884,11 +904,13 @@ export async function repairRunner(engine: BrainEngine, opts: { apply: boolean; 
           ...(kind === 'agent-session-facts' ? agentSessionFlagArgs(run).map(arg => shellQuote(arg)) : []),
           ...(run.readers ? [...(run.readers.slugsFile ? ['--slugs-file', run.readers.slugsFile.path] : []), '--readers', run.readers.readers,
             ...(run.readers.allowWithoutOwner ? ['--allow-without-owner'] : [])].map(arg => shellQuote(arg)) : []),
-          ...(run.openFacts ? openFactsApplyArgs(run.openFacts).map(arg => shellQuote(arg)) : [])],
+          ...(run.openFacts ? openFactsApplyArgs(run.openFacts).map(arg => shellQuote(arg)) : []),
+          ...(run.batchSize !== undefined ? ['--batch-size', String(run.batchSize)] : []),
+          ...(kind === 'prune-noisy-mentions' && run.limit !== undefined ? ['--limit', String(run.limit)] : [])],
         explicit: run.explicit, expect: run.expect, includeAmbiguous: run.includeAmbiguous, includeCrossEntity: run.includeCrossEntity, only: run.only, skip: run.skip, slugs: run.slugs, noLlm: run.noLlm,
         maxLlmUsd: run.maxLlmUsd, deadline: run.deadline, ...(run.stop ? { stop: run.stop } : {}), ...(run.recordDatabaseStops ? { recordDatabaseStops: true } : {}), prefer: run.prefer, requests: run.requests, allDrifted: run.allDrifted, driftClass: run.driftClass, since: run.since,
         held: run.held, side: run.side, state: run.state, provenance: run.provenance, cursor: run.cursor, progress: run.progress, keep: run.keep, requestId: run.requestId, olderThan: run.olderThan, includeFailures: run.includeFailures, force: run.force, from: run.from, close: run.close, afterPage: run.afterPage, generations: run.generations, day: run.day, rules: run.rules,
-        cwdPrefixes: run.cwdPrefixes, sessions: run.sessions, principal: run.principal, privateLabelsLedger: run.privateLabelsLedger, readers: run.readers, openFacts: run.openFacts });
+        cwdPrefixes: run.cwdPrefixes, sessions: run.sessions, principal: run.principal, privateLabelsLedger: run.privateLabelsLedger, readers: run.readers, openFacts: run.openFacts, batchSize: run.batchSize });
     },
   };
 }

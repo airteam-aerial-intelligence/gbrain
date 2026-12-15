@@ -18,11 +18,14 @@ import type {
   PageReadPolicy,
   SearchOpts,
   HybridSearchMeta,
+  DegradedStageEntry,
 } from '../types.ts';
 import { affectsRecall } from '../types.ts';
 export { resolveDateBoundary, resolveSearchDateBounds } from './date-bounds.ts';
 import { hasReadPolicy } from './read-policy-sql.ts';
 import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
+import { isTimeoutError, pushDegraded } from './hybrid/degraded.ts';
+import { isMissingSchemaObject, warnOncePerProcess } from '../utils.ts';
 import { embedQuery } from '../embedding.ts';
 import { loadEmbeddingQueryPrefix } from './query-prefix.ts';
 import { deferUntilResponse, registerBackgroundWorkDrainer } from '../background-work.ts';
@@ -47,9 +50,9 @@ import { enforceTokenBudget } from './token-budget.ts';
 import {
   semanticResultCacheAvailable,
 } from './query-cache.ts';
-import { resolveHybridRequest } from './hybrid/request.ts';
+import { normalizePaging, resolveHybridRequest } from './hybrid/request.ts';
 import { prepareSemanticCache, resolveCacheSearchMode, semanticCacheSkipped, serveSemanticCacheHit } from './hybrid/cache-stages.ts';
-import { buildPostFusionOpts, joinVectorSide, resolveEarlyModality, runLexicalAndRelational, startVectorSide } from './hybrid/arms.ts';
+import { buildPostFusionOpts, joinVectorSide, resolveEarlyModality, resolveModalityAndQueries, runLexicalAndRelational, startVectorSide } from './hybrid/arms.ts';
 import { searchVectorFallback, searchWithoutEmbeddings } from './hybrid/keyword-only.ts';
 import { factEmbeddingDisabled } from '../embedding-disabled.ts';
 import { capSessionPool, collapsePool, expandStructuralNeighbors, finalizeHybridResults, fuseArms, rerankAndPin, sizeReturnPool } from './hybrid/rank.ts';
@@ -545,6 +548,8 @@ export async function runPostFusionStages(
   engine: import('../engine.ts').BrainEngine,
   results: SearchResult[],
   opts: PostFusionOpts,
+  /** The response's degraded list: a failed supersession check records `supersede_check_failed` here. */
+  degraded?: DegradedStageEntry[],
 ): Promise<void> {
   if (results.length === 0) return;
   const policy = hasReadPolicy(opts) ? opts : undefined;
@@ -693,12 +698,17 @@ export async function runPostFusionStages(
   // for --explain, the contradiction probe, and agent renderers. The page-level
   // analogue of the superseded_by/expired_at awareness recall.ts applies to
   // facts. Fail-open per the per-stage contract: a brain with no `supersedes`
-  // edges (or a pre-links schema) finds 0 rows / throws and no-ops.
+  // edges finds 0 rows and no-ops. A read that FAILS (statement timeout, dropped
+  // connection) is not an empty answer: the outdated page would rank first with
+  // no flag, so the response says currency was not verified.
   try {
     stampSuperseded(results, await supersededBy);
   } catch (err) {
     rethrowCapabilityRefusal(err);
-    // Non-fatal; preserves the per-stage contract.
+    const reason = isTimeoutError(err) ? 'timeout' : 'provider_error';
+    if (degraded) pushDegraded(degraded, 'supersede_check_failed', reason);
+    // The failure class only: an error's message or code can carry a connection string or password.
+    warnOncePerProcess('search-supersede-check-failed', `[gbrain] supersession check failed (${reason}; fail-open, results may include outdated pages)`);
   }
 }
 
@@ -715,18 +725,21 @@ function startRead<T>(read: () => Promise<T>): Promise<T> {
 
 /**
  * Memoized per-engine gate for the supersession stage. Most brains carry zero
- * `supersedes` edges, so the downrank lookup would be a wasted roundtrip on
- * every search. One existence probe per engine per TTL answers "any edges at
- * all?"; false skips the stage entirely. A fresh edge minted inside the TTL
- * window is invisible for up to ~5 minutes — an acceptable delay for a
- * ranking hint (the downrank applies on the next probe refresh). Fail-open: a
- * probe error must never kill search — the stage runs and its own catch
- * no-ops on the same underlying failure (e.g. pre-links schema).
+ * `supersedes` edges, so one existence probe answers "any edges at all?" and a
+ * false skips the downrank lookup. Only a POSITIVE answer is memoized (for the
+ * TTL): once a brain has a `supersedes` edge the stage runs and its own lookup
+ * returns the truth even if every edge is later removed. A negative answer is
+ * never kept, because it is the one answer that can hide data: a link written
+ * after it (by this process or by another one sharing the database, which this
+ * process cannot see) must reach the very next search. A zero-edge brain pays
+ * one cheap indexed probe per search instead of the lookup it replaces.
+ * Fail-open: a probe error must never kill search — the stage runs and its own
+ * read reports the same failure.
  */
 const SUPERSEDE_PROBE_TTL_MS = 5 * 60 * 1000;
 let supersedeEdgeProbe = new WeakMap<
   import('../engine.ts').BrainEngine,
-  { at: number; exists: boolean }
+  { at: number }
 >();
 
 /** Test seam: drop memoized supersede-edge probes (WeakMap has no clear()). */
@@ -741,10 +754,11 @@ async function hasAnySupersedeEdges(
   engine: import('../engine.ts').BrainEngine,
 ): Promise<boolean> {
   const cached = supersedeEdgeProbe.get(engine);
-  if (cached && Date.now() - cached.at < SUPERSEDE_PROBE_TTL_MS) return cached.exists;
+  if (cached && Date.now() - cached.at < SUPERSEDE_PROBE_TTL_MS) return true;
   try {
     const exists = await engine.hasSupersedeEdges();
-    supersedeEdgeProbe.set(engine, { at: Date.now(), exists });
+    if (exists) supersedeEdgeProbe.set(engine, { at: Date.now() });
+    else supersedeEdgeProbe.delete(engine);
     return exists;
   } catch (err) {
     rethrowCapabilityRefusal(err);
@@ -764,16 +778,19 @@ async function hasAnySupersedeEdges(
  * superseding page's slug), and multiplies score by SUPERSEDE_PENALTY so
  * current canon out-scores stale material without hiding it — the flag lets
  * callers still surface it, and it is authoritative even in reranked modes
- * where the cross-encoder owns the final head order.
+ * where the cross-encoder owns the final head order. Because the reranker
+ * orders its head by `rerank_score` (not the penalized fused `score`),
+ * `applyRankPriors` in `rank-priors.ts` applies the stamped `supersede_penalty`
+ * to rerank-scored superseded rows when a current scored row is present.
  *
  * Single index-hit query bounded by top-K (links.to_page_id is indexed;
  * `supersedes` edges are sparse). Lookup is by page_id array, but supersession
  * is WITHIN-SOURCE only (matches relational-recall's contract): a cross-source
  * `supersedes` edge neither downranks nor leaks the superseding slug across
  * the source boundary, and a soft-deleted superseder no longer counts.
- * Fail-soft: a brain with no `supersedes` edges (or a pre-links schema)
- * returns 0 rows / throws and the stage no-ops (matches
- * applyAliasResolvedBoost's pre-v104 guard).
+ * A brain with no `supersedes` edges (or one not migrated to the links table)
+ * finds nothing and the stage no-ops; a read that fails rejects, and the
+ * post-fusion stage turns that into the `supersede_check_failed` degraded stage.
  */
 export const SUPERSEDE_PENALTY = 0.5;
 
@@ -785,7 +802,7 @@ export async function applySupersedeDownrank(
   stampSuperseded(results, await readSupersededBy(results, engine, policy));
 }
 
-/** Superseded page id → the superseding page's slug, for the results' pages; empty when the stage no-ops. */
+/** Superseded page id → the superseding page's slug, for the results' pages; empty when the stage no-ops. Throws when the read fails. */
 async function readSupersededBy(
   results: SearchResult[],
   engine: import('../engine.ts').BrainEngine,
@@ -801,8 +818,11 @@ async function readSupersededBy(
     return await engine.supersedingPageSlugs(pageIds, policy);
   } catch (err) {
     rethrowCapabilityRefusal(err);
-    // Pre-links schema or SQL miss; no-op.
-    return supersededBy;
+    // A brain not migrated to the links table has no edges, so an empty map is the
+    // true answer. Every other failure is NOT an answer: it propagates to the stage,
+    // which records supersede_check_failed.
+    if (isMissingSchemaObject(err, 'table', 'links')) return supersededBy;
+    throw err;
   }
 }
 
@@ -1067,6 +1087,7 @@ export async function hybridSearch(
   query: string,
   opts?: HybridSearchOpts,
 ): Promise<SearchResult[]> {
+  opts = normalizePaging(opts);
   if (opts?.types?.length === 0) return [];
   if (needsEngineScope(engine)) return withEngineScope(engine, () => hybridSearch(engine, query, opts));
   const timer = opts?._timings ?? UNTIMED;
@@ -1117,8 +1138,11 @@ export async function hybridSearch(
   // vector-arm query embedding without the gateway, so provider
   // availability is irrelevant — skip the keyword-only short-circuit.
   const keywordOnly = opts?.decide?.keywordOnly || (!opts?.queryEmbedFn && (opts?._embeddingOptedOut || !isAvailable('embedding', providerProbe)) && !willTryMultimodal);
-  const vectorSide = keywordOnly ? null : startVectorSide(req, multimodalProviderProbe ?? cfgForColumn?.embedding_multimodal_model ?? 'voyage:voyage-multimodal-3');
-  const { lexical, relationalList } = await runLexicalAndRelational(req, earlyModality, vectorSide);
+  const mmProbe = multimodalProviderProbe ?? cfgForColumn?.embedding_multimodal_model ?? 'voyage:voyage-multimodal-3';
+  const preModality = !keywordOnly && resolvedMode.subquery_fusion === 'max_rrf' && resolvedMode.expansion && Boolean(opts?.expandFn) && earlyModality !== 'image'
+    ? await resolveModalityAndQueries(req) : undefined;
+  const vectorSide = keywordOnly ? null : startVectorSide(req, mmProbe, preModality);
+  const { lexical, relationalList } = await runLexicalAndRelational(req, earlyModality, vectorSide, preModality?.queries);
   const postFusionOpts = buildPostFusionOpts(req);
   if (!vectorSide) {
     return timer.stage('post_fusion', () => searchWithoutEmbeddings(req, lexical, relationalList, postFusionOpts, providerProbe));
@@ -1130,8 +1154,9 @@ export async function hybridSearch(
     return timer.stage('post_fusion', () => searchVectorFallback(req, lexical, relationalList, postFusionOpts));
   }
 
-  const { fused, relaxedDropped, keywordArmConfidence, metadataBoostGate } = await timer.stage('fuse', () => fuseArms(req, {
-    vectorArms, keywordResults: lexical.keywordResults, titleResults: lexical.titleResults, relationalList,
+  const { fused, relaxedDropped, keywordArmConfidence, metadataBoostGate, subqueryCandidates } = await timer.stage('fuse', () => fuseArms(req, {
+    vectorArms, keywordResults: lexical.keywordResults, titleResults: lexical.titleResults,
+    subqueryKeywordArms: lexical.subqueryKeywordArms, relationalList,
     effectiveModality, queryEmbedding, imageQueryEmbedding, unifiedDone, postFusionOpts,
   }));
   const dedupOpts = await timer.stage('post_fusion', () => expandStructuralNeighbors(req, fused));
@@ -1153,7 +1178,7 @@ export async function hybridSearch(
   }
 
   const { rerankPinned, relationalRerankPin, rerankGate, identityLookups } = await timer.stage('rerank', () => rerankAndPin(req, deduped, relationalList, effectiveModality, {
-    exactLookupOpts: lexical.exactLookupOpts, multimodal: effectiveModality !== 'text' || unifiedDone,
+    exactLookupOpts: lexical.exactLookupOpts, multimodal: effectiveModality !== 'text' || unifiedDone, subqueryCandidates,
   }));
   opts?.explainTarget?.observe('reranked', rerankPinned);
   const { returnPool, adaptiveDecision, autocutDecision, relationalSlotDecision } = await timer.stage('post_fusion', () => sizeReturnPool(req, {
@@ -1193,6 +1218,7 @@ export async function hybridSearchCached(
   query: string,
   opts?: HybridSearchOpts,
 ): Promise<SearchResult[]> {
+  opts = normalizePaging(opts);
   if (opts?.types?.length === 0) return [];
   if (needsEngineScope(engine)) return withEngineScope(engine, () => hybridSearchCached(engine, query, opts));
   const timer = opts?._timings ?? UNTIMED;

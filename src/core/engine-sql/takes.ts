@@ -27,7 +27,7 @@ import { ownerOnlyTakeAllowedSql, privatePagesFilterForCaller } from '../search/
 import { jsonbParam, type SqlExecutor } from './executor.ts';
 import type { LegacyUnscopedRead } from './brands.ts';
 import { sqlFragment, trustedSql } from './fragment.ts';
-import { projectionEligibleSql } from '../eligibility/sql.ts';
+import { projectionEligibleSql, rederiveHiddenSql } from '../eligibility/sql.ts';
 import type { ReadEligibility } from '../eligibility/policy.ts';
 
 /** The engine's batch retry wrapper (audit JSONL + backoff + reconnect live on the engine). */
@@ -119,7 +119,7 @@ export async function listActiveTakesForPages(
       FROM takes t
       JOIN pages p ON p.id = t.page_id
       WHERE t.page_id = ANY(${pageIds}::int[])
-        AND t.active = true
+        AND t.active = true${takeEligibility(undefined)}
         AND (
           ${opts.takesHoldersAllowList ?? null}::text[] IS NULL
           OR t.holder = ANY(${opts.takesHoldersAllowList ?? null}::text[])
@@ -286,9 +286,8 @@ export async function sweepContradictionCache(exec: SqlExecutor): Promise<number
     return result.affectedRows;
   }
 
-/** #5575: the read-eligibility predicate over the takes alias `t` when a read op passes a policy. */
 function takeEligibility(policy: ReadEligibility | undefined) {
-  return policy ? sqlFragment` AND ${trustedSql(projectionEligibleSql('takes', 't', policy))}` : sqlFragment``;
+  return sqlFragment` AND ${trustedSql(policy ? projectionEligibleSql('takes', 't', policy) : rederiveHiddenSql('takes', 't'))}`;
 }
 
 export async function listTakes(exec: LegacyUnscopedRead, opts: TakesListOpts = {}): Promise<Take[]> {
@@ -599,7 +598,9 @@ export async function resolveTake(exec: SqlExecutor, pageId: number, rowNum: num
 export async function getScorecard(exec: LegacyUnscopedRead, opts: TakesScorecardOpts, allowList: string[] | undefined): Promise<TakesScorecard> {
     const allowed = allowList ? sqlFragment`AND holder = ANY(${allowList}::text[])` : sqlFragment``;
     const holderClause = opts.holder ? sqlFragment`AND holder = ${opts.holder}` : sqlFragment``;
-    const domainClause = opts.domainPrefix
+    const domainClause = opts.domainPrefix && opts.domainPrefixAlso?.length
+      ? sqlFragment`AND EXISTS (SELECT 1 FROM pages p WHERE p.id = takes.page_id AND p.slug LIKE ANY(${[opts.domainPrefix, ...opts.domainPrefixAlso].map(prefix => prefix + '%')}::text[]))`
+      : opts.domainPrefix
       ? sqlFragment`AND EXISTS (SELECT 1 FROM pages p WHERE p.id = takes.page_id AND p.slug LIKE ${opts.domainPrefix + '%'})`
       : sqlFragment``;
     const sinceClause = opts.since ? sqlFragment`AND since_date >= ${opts.since}` : sqlFragment``;
@@ -710,3 +711,24 @@ export async function addSynthesisEvidence(exec: SqlExecutor, rowsIn: SynthesisE
     `)).rows;
     return result.length;
   }
+
+
+/** A fence row's identity fields, as a page write compares them with the stored take at the same row number. */
+export interface TakeFenceRow { row_num: number; claim: string; kind: string; holder: string }
+
+/** The page's stored takes a fence's new rows (`$2`) would collide with: the same row number, another claim, kind or holder. */
+export const TAKE_COLLISIONS_SQL = `SELECT k.row_num FROM takes k
+    JOIN jsonb_to_recordset($2::text::jsonb) AS n(row_num integer,claim text,kind text,holder text) ON n.row_num=k.row_num
+    WHERE k.page_id=$1 AND (k.claim,k.kind,k.holder) IS DISTINCT FROM (n.claim,n.kind,n.holder) ORDER BY k.row_num LIMIT $3`;
+
+const DELETE_TAKE_ROWS_SQL = 'DELETE FROM takes WHERE page_id=$1 AND row_num=ANY($2::integer[])';
+
+/** The row numbers of the page's stored takes that differ from the fence row of the same number, ascending, at most `limit` (`BrainEngine.matchTakeRows`). */
+export async function matchTakeRows(exec: LegacyUnscopedRead, pageId: number, rows: readonly TakeFenceRow[], limit: number): Promise<number[]> {
+  return (await exec.executeRaw<{ row_num: number }>(TAKE_COLLISIONS_SQL, [pageId, JSON.stringify(rows), limit])).map(r => Number(r.row_num));
+}
+
+/** Deletes the page's takes at the given row numbers (`BrainEngine.deleteTakeRows`); an empty list deletes nothing. */
+export async function deleteTakeRows(exec: SqlExecutor, pageId: number, rowNums: readonly number[]): Promise<void> {
+  await exec.executeRaw(DELETE_TAKE_ROWS_SQL, [pageId, [...rowNums]]);
+}

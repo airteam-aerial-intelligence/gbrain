@@ -57,6 +57,9 @@ export const CONNECTOR_LEAF_RULES: { google: Record<string, LeafClass | ElidedLe
     account: 'identity', services: 'identity', historyDays: 'identity', futureDays: 'identity', calendarId: 'identity', dir: 'identity',
     contactsDir: { elideWhen: DEFAULT_CONTACTS_DIR },
     access: 'excluded', tokenCommand: 'excluded', tokenEnv: 'excluded', loopsExcludeLabels: 'excluded',
+    // Where the gbrainio command and the private-senders file live never changes which mail a sweep reads; a grown
+    // list re-tiers the matching pages in place. Tiers decide which pages exist, so they join the identity when on.
+    gbrainioCommand: 'excluded', privateSendersFile: 'excluded', ingestTiers: { elideWhen: false },
   },
   github: {
     scope: 'identity', repos: 'identity', dir: 'identity',
@@ -71,6 +74,8 @@ export const CONNECTOR_LEAF_RULES: { google: Record<string, LeafClass | ElidedLe
   },
   slack: {
     channels: 'identity', historyDays: 'identity', lookbackDays: 'identity', timezone: 'identity', record: 'identity', dir: 'identity', privateOnly: 'identity', skip: 'identity',
+    // Written only when set (absent by default, so existing digests hold). The channels an initiative adds are read at run time and never enter the config.
+    channelsFrom: 'identity', mode: 'identity',
     // Where the token lives, the schedule and the per-run request cap never change what a sweep reads; the account pin covers a swapped token.
     tokenEnv: 'excluded', syncIntervalMin: 'excluded', maxRequests: 'excluded',
   },

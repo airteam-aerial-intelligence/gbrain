@@ -9,7 +9,22 @@ import type { SourceDetailRow, SourceRow } from '../engine.ts';
 import { SOURCE_CONFIG_OBJECT_SQL } from '../source-config-sql.ts';
 import { jsonbParam, type SqlExecutor } from './executor.ts';
 import type { LegacyUnscopedRead } from './brands.ts';
+import type { RawQuery } from './executor.ts';
 import { sqlFragment, trustedSql } from './fragment.ts';
+import { renderFragment } from './fragment.ts';
+import { ANY_OWNER_ONLY_SQL, OWNER_ONLY_LINEAGE_PRESENT_SQL } from '../access/owner-only.ts';
+
+function parseSourceConfig(raw: unknown): Record<string, unknown> {
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+    } catch {
+      return {};
+    }
+  }
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
+}
 
 export async function listAllSources(exec: LegacyUnscopedRead, opts?: {
   includeArchived?: boolean;
@@ -36,7 +51,7 @@ export async function listAllSources(exec: LegacyUnscopedRead, opts?: {
       name: (r.name as string | null) ?? null,
       local_path: (r.local_path as string | null) ?? null,
       last_sync_at: r.last_sync_at ? new Date(r.last_sync_at as string) : null,
-      config: typeof r.config === 'string' ? JSON.parse(r.config) : ((r.config as Record<string, unknown> | null) ?? {}),
+      config: parseSourceConfig(r.config),
     }));
   }
 
@@ -80,8 +95,34 @@ export async function updateSourceConfig(exec: SqlExecutor, sourceId: string, pa
     return affectedRows > 0;
   }
 
+/** One active source with its raw config (`listActiveSourceConfigs`). */
+export interface ActiveSourceConfigRow { id: string; config: unknown; archived: boolean }
+
+/**
+ * The active sources with their raw config, by id: the read that scopes a legacy remote caller to the sources it may see
+ * (`SELECT id, config, archived FROM sources WHERE archived = false ORDER BY id`, as master issued it). Unscoped on master.
+ */
+export async function listActiveSourceConfigs(exec: RawQuery): Promise<ActiveSourceConfigRow[]> {
+  return exec.executeRaw<ActiveSourceConfigRow>(`SELECT id, config, archived FROM sources WHERE archived = false ORDER BY id`);
+}
+
+/** One source row with the columns a source check reads: its checkout path, raw config and archived flag. */
+export interface SourceCheckRow { id: string; local_path: string | null; config: unknown; archived: boolean }
+
+/** The source row, or null (`SELECT id, local_path, config, archived FROM sources WHERE id=$1`). Unscoped on master. */
+export async function readSourceRow(exec: RawQuery, sourceId: string): Promise<SourceCheckRow | null> {
+  const [row] = await exec.executeRaw<SourceCheckRow>('SELECT id, local_path, config, archived FROM sources WHERE id=$1', [sourceId]);
+  return row ?? null;
+}
+
+/** The source row read `FOR UPDATE`, so it cannot change before the caller's transaction ends; null when absent. */
+export async function lockSourceRow(exec: SqlExecutor, sourceId: string): Promise<SourceCheckRow | null> {
+  const [row] = await exec.executeRaw<SourceCheckRow>('SELECT id, local_path, config, archived FROM sources WHERE id=$1 FOR UPDATE', [sourceId]);
+  return row ?? null;
+}
+
 /** One source with the columns import and contextual retrieval read, or null for an unknown id. Rows come back as the driver returns them. */
-export async function getSource(exec: LegacyUnscopedRead, sourceId: string): Promise<SourceDetailRow | null> {
+export async function getSource(exec: RawQuery, sourceId: string): Promise<SourceDetailRow | null> {
   const rows = await exec.executeRaw<SourceDetailRow>(
     `SELECT id, name, local_path, last_commit, last_sync_at, config, created_at,
             contextual_retrieval_mode, trust_frontmatter_overrides
@@ -99,3 +140,169 @@ export async function listSourceLocalPaths(exec: LegacyUnscopedRead): Promise<st
   const { rows } = await exec.query<{ local_path: string }>(`SELECT local_path FROM sources WHERE local_path IS NOT NULL AND local_path <> ''`);
   return rows.map(r => r.local_path);
 }
+
+/** The engine's own executeRaw (or a persistence view's), so access/owner-only.ts runs the same statement on either. */
+export interface OwnerOnlyRead {
+  executeRaw<R = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<R[]>;
+}
+
+/**
+ * Does the brain hold an owner-only source, archived ones included, or (with `lineage` on, the v320 lineage function
+ * the schema carries, see access/owner-only.ts `ownerOnlyLineageReadable`) a row derived from a removed one? No row counts as yes (fail closed).
+ */
+export async function readOwnerOnlySourcesPresent(exec: OwnerOnlyRead, lineage: boolean = false): Promise<boolean> {
+  const { text, params } = renderFragment(sqlFragment`SELECT ${trustedSql(lineage ? OWNER_ONLY_LINEAGE_PRESENT_SQL : ANY_OWNER_ONLY_SQL)} AS present`);
+  const [row] = await exec.executeRaw<{ present: boolean }>(text, params);
+  return row?.present !== false;
+}
+
+/** One source's raw `config` for the owner-only test, or null when the source is missing (`sourceIsOwnerOnly`). */
+export async function readOwnerOnlySourceConfig(exec: OwnerOnlyRead, sourceId: string): Promise<{ config: unknown } | null> {
+  const rows = await exec.executeRaw<{ config: unknown }>('SELECT config FROM sources WHERE id = $1', [sourceId]);
+  return rows[0] ?? null;
+}
+
+export async function listLocalPathSources(exec: RawQuery): Promise<LocalPathSourceRow[]> {
+  return exec.executeRaw<LocalPathSourceRow>(`SELECT id, local_path, archived FROM sources WHERE local_path IS NOT NULL`);
+}
+
+/**
+ * Every source row ordered by id, each carrying whether `default` holds a live page, in one statement (the request
+ * config snapshot's `sources` read, #7147). Unscoped on master.
+ */
+export async function listSourceRoutingRows(exec: RawQuery): Promise<SourceRoutingRow[]> {
+  return exec.executeRaw<SourceRoutingRow>(
+    `SELECT id, local_path, archived, config, EXISTS (SELECT 1 FROM pages WHERE source_id = 'default' AND deleted_at IS NULL) AS default_has_pages FROM sources ORDER BY id`,
+  );
+}
+
+/**
+ * Live pages in `default`, live pages elsewhere, and the number of non-default sources holding a live page (the
+ * default-write guard). Soft-deleted pages are left out. Unscoped on master.
+ */
+export async function countDefaultSourceSplit(exec: RawQuery): Promise<DefaultSourceSplit> {
+  const rows = await exec.executeRaw<{
+    default_pages: number | string | bigint | null;
+    non_default_pages: number | string | bigint | null;
+    non_default_sources: number | string | bigint | null;
+  }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN source_id = 'default' THEN 1 ELSE 0 END), 0) AS default_pages,
+       COALESCE(SUM(CASE WHEN source_id <> 'default' THEN 1 ELSE 0 END), 0) AS non_default_pages,
+       COUNT(DISTINCT source_id) FILTER (WHERE source_id <> 'default') AS non_default_sources
+     FROM pages
+     WHERE deleted_at IS NULL`,
+  );
+  const r = rows[0];
+  return {
+    defaultPages: Number(r?.default_pages) || 0,
+    nonDefaultPages: Number(r?.non_default_pages) || 0,
+    nonDefaultSources: Number(r?.non_default_sources) || 0,
+  };
+}
+
+/**
+ * Sets the source's last sync time to the database clock (`now()`): the stamp a clean `gbrain import` of a folder
+ * source makes (#1691). Returns whether a source was stamped; an unknown source changes nothing. One statement: the
+ * sync paths that also stamp an incarnation or newest_content_at keep their own writes until they move here.
+ */
+export async function markSourceSynced(exec: SqlExecutor, sourceId: string): Promise<boolean> {
+  const rows = await exec.executeRaw<{ id: string }>('UPDATE sources SET last_sync_at = now() WHERE id = $1 RETURNING id', [sourceId]);
+  return rows.length > 0;
+}
+
+/**
+ * One distinct directory a live page of another live source was imported from (`listImportOriginDirs`): the page's
+ * `file://` origin with its last path segment removed, and the source's checkout path.
+ */
+export interface ImportOriginDirRow { source_id: string; dir_uri: string; local_path: string | null }
+
+/** Up to `IMPORT_SAMPLE_LIMIT` slugs in slug order, each row carrying the number of slugs that matched in all (`total`). */
+export interface SlugSampleRow { total: number; slug: string }
+
+/** How many slugs the duplicate-import reads sample per source. */
+export const IMPORT_SAMPLE_LIMIT = 5; // the two samples below say `LIMIT 5` in constant text; keep them in step
+
+/**
+ * The distinct (source, origin directory) pairs of the live pages whose importer-recorded `source_uri` is a `file://` URI,
+ * in every live (non-archived) source except `excludeSourceId` (GST-4957 registration check, as master issued it through
+ * `executeRaw`). The directory is the URI without its last `/` or `\` segment (a URI ending in a separator keeps it). The
+ * statement states no order, so the caller sorts. Unscoped on master.
+ */
+export async function listImportOriginDirs(exec: RawQuery, excludeSourceId: string): Promise<ImportOriginDirRow[]> {
+  return exec.executeRaw<ImportOriginDirRow>(
+    `SELECT DISTINCT p.source_id,
+            regexp_replace(p.source_uri, '[/\\\\][^/\\\\]+$', '') AS dir_uri,
+            s.local_path
+       FROM pages p
+       JOIN sources s ON s.id = p.source_id AND s.archived IS NOT TRUE
+      WHERE p.deleted_at IS NULL
+        AND p.source_id <> $1
+        AND p.source_uri LIKE 'file://%'`,
+    [excludeSourceId],
+  );
+}
+
+/**
+ * The live pages of one source whose origin directory (as `listImportOriginDirs` derives it) is one of `dirUris`: the
+ * first `IMPORT_SAMPLE_LIMIT` slugs in slug order, each row with the count of all of them. No rows when none match.
+ * Unscoped on master.
+ */
+export async function sampleImportedDirSlugs(exec: RawQuery, sourceId: string, dirUris: string[]): Promise<SlugSampleRow[]> {
+  return exec.executeRaw<SlugSampleRow>(
+    `WITH matched AS (
+       SELECT slug FROM pages
+        WHERE source_id = $1
+          AND deleted_at IS NULL
+          AND regexp_replace(source_uri, '[/\\\\][^/\\\\]+$', '') = ANY($2::text[])
+     )
+     SELECT (SELECT count(*)::int FROM matched) AS total, slug
+       FROM matched
+      ORDER BY slug
+      LIMIT 5`,
+    [sourceId, dirUris],
+  );
+}
+
+/**
+ * The live pages of one source that a legacy `default` page repeats: same slug and the same non-null `content_hash`, the
+ * `default` copy live with no `source_uri` and `default` itself live (not archived) and never synced (no `last_sync_at`,
+ * no `last_commit`). The first `IMPORT_SAMPLE_LIMIT` slugs in slug order, each row with the count of all of them.
+ * Unscoped on master.
+ */
+export async function sampleDefaultHashTwinSlugs(exec: RawQuery, targetSourceId: string): Promise<SlugSampleRow[]> {
+  return exec.executeRaw<SlugSampleRow>(
+    `WITH shared AS (
+       SELECT p1.slug
+         FROM pages p1
+         JOIN pages p2
+           ON p2.slug = p1.slug
+          AND p2.source_id = 'default'
+          AND p2.deleted_at IS NULL
+          AND p2.source_uri IS NULL
+          AND p2.content_hash IS NOT NULL
+          AND p2.content_hash = p1.content_hash
+         JOIN sources sd
+           ON sd.id = 'default'
+          AND sd.archived IS NOT TRUE
+          AND sd.last_sync_at IS NULL
+          AND sd.last_commit IS NULL
+        WHERE p1.source_id = $1
+          AND p1.deleted_at IS NULL
+     )
+     SELECT (SELECT count(*)::int FROM shared) AS total, slug
+       FROM shared
+      ORDER BY slug
+      LIMIT 5`,
+    [targetSourceId],
+  );
+}
+
+/** A source with a local path and its archived flag (`listLocalPathSources`). */
+export interface LocalPathSourceRow { id: string; local_path: string; archived: boolean }
+
+/** One source row for request-scoped source resolution, with the brain-wide `default` emptiness flag (`listSourceRoutingRows`). */
+export interface SourceRoutingRow { id: string; local_path: string | null; archived: boolean; config: unknown; default_has_pages: boolean }
+
+/** Live page counts of `default` against every other source (`countDefaultSourceSplit`). */
+export interface DefaultSourceSplit { defaultPages: number; nonDefaultPages: number; nonDefaultSources: number }
