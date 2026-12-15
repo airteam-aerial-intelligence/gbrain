@@ -40,6 +40,7 @@ import { loadFenceChunkOverlay } from '../eligibility/fence-overlay.ts';
 import { federatedSearchScope, parseSourceIdParam, readHolders } from './context.ts';
 import { readPageEvents } from '../belief/page-at-time.ts';
 import { dropHeldFenceRows } from '../eligibility/stamp.ts';
+import { isPageHiddenByRederive } from '../eligibility/sql.ts';
 import type { OperationContext, ParamDef } from './contract.ts';
 import { opError, OperationError } from './contract.ts';
 import { invalidParam, readFix } from './op-fix.ts';
@@ -64,7 +65,6 @@ import { normalizeSectionHeading, scanMarkdownSectionsStream } from '../markdown
 import { renderTrustedText, type TrustFields } from '../eligibility/labels.ts';
 import { fenceTranscriptText, neutralizeToolCalls } from '../search/transcript-quote.ts';
 import { pageTrustForRead, quotedPageMeta, type QuarantinedView } from './get-page-projection.ts';
-import { chunkGenerationProbe, chunkManifestReads } from '../search/safe-chunks.ts';
 import { GET_PAGE_SLICE_PARAMS, parseSliceRequest, readGrep, readSectionWithSpan, sliceCharBudget, type SliceRequest } from './get-page-slice.ts';
 import { inspectSlugLineAnchor, LINE_ANCHOR_CONTEXT, MAX_LINE_ANCHOR_SPAN, parseSlugLineAnchor, type ParsedLineAnchor, type SlugLineAnchorResult } from '../line-anchors.ts';
 export { inspectSlugLineAnchor, MAX_LINE_ANCHOR_SPAN, parseSlugLineAnchor, type ParsedLineAnchor };
@@ -263,7 +263,8 @@ export async function readHistoricalWithLineAnchor(
         if (ctx.remote !== false || (err instanceof OperationError && (err.reason === 'backfill_only' || err.reason === 'backfill_incomplete'))) throw err;
         const rawSlug = String(p.slug);
         const scope = federatedSearchScope(ctx, parseSourceIdParam(p.source_id, 'get_page', { allowAll: true }));
-        if (await ctx.engine.readPageSnapshot(rawSlug, { includeDeleted: true, ...scope, resolveAlias: true })) throw err;
+        const litSnap = await ctx.engine.readPageSnapshot(rawSlug, { includeDeleted: true, ...scope, resolveAlias: true });
+        if (litSnap && !(await isPageHiddenByRederive(ctx.engine, litSnap.page, { includeDeleted: true }))) throw err;
         const sources = scope.sourceId ? [scope.sourceId] : scope.sourceIds?.length ? scope.sourceIds : ['default'];
         for (const src of sources) {
           if ((await readPageEvents(ctx.engine, src, rawSlug, new Date())).length > 0) throw err;
@@ -432,10 +433,7 @@ function envelopeText(text: string, quarantined: QuarantinedView | null, trust: 
  */
 async function aroundChunk(ctx: OperationContext, page: Page, doc: WindowDocument, chunkId: number, contextLines: number, maxBytes: number, revision: string):
   Promise<{ window: WindowSlice | null; chunkText: string; anchor: 'stored_span' | 'located' | 'chunk_only'; span?: { byte_start: number; byte_end: number } }> {
-  const rows = await ctx.engine.executeRaw<{ chunk_text: string; chunk_source: string; occurrence_id: unknown; projected_byte_start: unknown; projected_byte_end: unknown }>(
-    `SELECT chunk_text, chunk_source, occurrence_id, projected_byte_start, projected_byte_end FROM content_chunks
-      WHERE id = $1 AND page_id = $2 AND COALESCE(modality, 'text') = 'text' AND ${chunkGenerationProbe('content_chunks', await chunkManifestReads(ctx.engine))}`, [chunkId, page.id]);
-  const row = rows[0];
+  const row = await ctx.engine.readWindowChunk(chunkId, Number(page.id));
   if (!row || (doc.segments && !doc.segments.body.rows.some(r => r.occurrenceId === Number(row.occurrence_id)))) {
     throw opError('revision_changed', `Chunk ${chunkId} is not part of page ${page.slug} at its current revision.`,
       "The page was re-chunked or edited since that search. Search again for a current chunk_id, or read the page's outline.",
@@ -696,10 +694,8 @@ function setNext(out: Record<string, unknown>, page: Page, cursor: string, markd
 async function noneResult(ctx: OperationContext, page: Page, out: Record<string, unknown>, truncated: boolean): Promise<Record<string, unknown>> {
   const fm = (page.frontmatter ?? {}) as Record<string, unknown>;
   if (isSegmentedPage(page)) return { ...out, ...(fm.embed_skip ? { embed_skip: true } : {}), truncated };
-  const [counts] = await ctx.engine.executeRaw<{ total: unknown; embedded: unknown }>(
-    `SELECT count(*) AS total, count(*) FILTER (WHERE embedded_at IS NOT NULL) AS embedded FROM content_chunks
-      WHERE page_id = $1 AND ${chunkGenerationProbe('content_chunks', await chunkManifestReads(ctx.engine))}`, [page.id]);
-  return { ...out, chunks: { total: Number(counts?.total ?? 0), embedded: Number(counts?.embedded ?? 0) },
+  const counts = await ctx.engine.countPageChunks(Number(page.id));
+  return { ...out, chunks: { total: counts.total, embedded: counts.embedded },
     ...(fm.embed_skip ? { embed_skip: true } : {}), truncated };
 }
 
@@ -708,7 +704,10 @@ async function noneResult(ctx: OperationContext, page: Page, out: Record<string,
  * carries compiled_truth, timeline or content.
  */
 export async function readPartialBody(ctx: OperationContext, input: PartialReadInput, req: BodyRequest): Promise<Record<string, unknown>> {
-  const { page, revision, tags, quarantined, trust, extras } = input;
+  const { page, revision, tags, quarantined, trust } = input;
+  const omitted = quarantined?.body_omitted === true;
+  const extras = omitted ? { ...input.extras } : input.extras;
+  if (omitted) delete extras.timeline_entries;
   const neutralize = input.neutralize === true && req.view !== 'markdown';
   const wrap = (text: string) => envelopeText(neutralize && text ? neutralizeToolCalls(text) : text, quarantined, trust, input.quote ? page.slug : null);
   const base: Record<string, unknown> = {
@@ -716,7 +715,6 @@ export async function readPartialBody(ctx: OperationContext, input: PartialReadI
     ...(page.deleted_at ? { deleted_at: page.deleted_at } : {}),
     ...(trust ?? {}), ...extras, ...(input.quote ? { quoted: 'transcript' } : {}),
   };
-  const omitted = quarantined?.body_omitted === true;
   const mode = req.mode === 'auto' ? 'outline' : req.mode;
   if (omitted) return { ...base, body: mode, truncated: true, body_omitted: true, chars: 0 };
 
@@ -942,4 +940,47 @@ export async function fetchWindowResult(ctx: OperationContext, input: PartialRea
       ...(partial.next_cursor ? { next_id: encodeDeepResearchId(page.source_id, page.slug, { cursor: partial.next_cursor }) } : {}),
     },
   };
+}
+
+/**
+ * GST-6435 (GBEV-267): verify whether a caller-visible soft-deleted row
+ * (`deleted_at IS NOT NULL`) actually exists for `slug` before emitting a
+ * `fix.next: "run"` retry with `include_deleted: true`. Enforces every read
+ * gate (member exclusion, surface param callability, source scope, private
+ * visibility, trust floor via pageTrustForRead, and rederive hiding) and fails
+ * closed so hidden/private tombstones never leak to unauthorized callers.
+ */
+export async function hasVisibleSoftDeletedPage(
+  ctx: OperationContext,
+  slug: string,
+  opts: { sourceIdParam?: string; sourceOpts: { sourceId?: string; sourceIds?: string[] }; excludePrivate: boolean; minTrust: unknown },
+): Promise<string | null> {
+  if (ctx.remote !== false && ctx.auth?.member) return null;
+  if (ctx.remote !== false && ctx.isCallable && !ctx.isCallable('get_page', { slug, include_deleted: true })) return null;
+  try {
+    const raw = await ctx.engine.readPageSnapshot(slug, {
+      includeDeleted: true,
+      excludePrivate: opts.excludePrivate,
+      ...opts.sourceOpts,
+      resolveAlias: true,
+    });
+    const snap = await (await import('./get-page-twin.ts')).resolvePreferredPageSnapshot(ctx, slug, {
+      snapshot: raw,
+      sourceIdParam: opts.sourceIdParam,
+      sourceOpts: opts.sourceOpts,
+      includeDeleted: true,
+      excludePrivate: opts.excludePrivate,
+      minTrust: opts.minTrust,
+    });
+    const deletedPage = snap?.page ?? null;
+    if (!deletedPage || deletedPage.deleted_at == null) return null;
+    if (opts.excludePrivate && isPrivatePageForCaller(deletedPage)) return null;
+    const readable = await pageTrustForRead(ctx, deletedPage, opts.minTrust);
+    if (!readable) return null;
+    if (await isPageHiddenByRederive(ctx.engine, deletedPage, { includeDeleted: true })) return null;
+    return deletedPage.source_id;
+  // silent-read-ok: optional tombstone hint probe must fail closed on any error (including Rust capability refusals) so it never leaks below-trust tombstones or masks page_not_found
+  } catch {
+    return null;
+  }
 }

@@ -16,12 +16,12 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { GBrainOAuthProvider } from '../src/core/oauth-provider.ts';
 import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { readClientGrant, rescopeClientGrant } from '../src/core/grants/service.ts';
-import { OidcConfigError } from '../src/core/oidc/config.ts';
+import { OidcConfigError } from '../src/core/oidc/errors.ts';
 import { createExternalOidc, withExternalOidc } from '../src/commands/serve-http-oidc.ts';
 import type { AuthInfo } from '../src/core/ops/contract.ts';
 import express from 'express';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
-import { FakeIssuer, ISSUER, RESOURCE, claims, sign } from './helpers/oidc-issuer.ts';
+import { FakeIssuer, ISSUER, RESOURCE, claims, sign } from './helpers/oidc-issuer-external.ts';
 
 let engine: PGLiteEngine;
 
@@ -49,7 +49,7 @@ async function client(scopes: string, sourceId = 'team', federated = ['team', 'd
 
 async function oidcFor(mappings: Array<{ group: string; client: string }>, issuer = new FakeIssuer()) {
   const oidc = await createExternalOidc(sql(), new URL(RESOURCE), { GBRAIN_OIDC_CONFIG: JSON.stringify({ issuer: ISSUER, mappings }) },
-    { fetchJson: (u, h) => issuer.fetchJson(u, h), log: quiet });
+    { fetchHttps: o => issuer.fetchHttps(o), log: quiet });
   return { oidc: oidc!, issuer };
 }
 
@@ -63,7 +63,7 @@ describe('verifyMappedClient', () => {
     const p = provider();
     const { oidc, issuer } = await oidcFor([{ group: 'brain-readers', client: c.clientId }]);
     const base = { verifyAccessToken: (t: string) => p.verifyAccessToken(t) };
-    const verifier = withExternalOidc(base, oidc, p);
+    const verifier = withExternalOidc(base, oidc, p, quiet);
     const viaOidc = await verifier.verifyAccessToken(sign(issuer.keys[0], claims())) as unknown as AuthInfo;
     const viaOwn = await p.verifyAccessToken(c.own) as unknown as AuthInfo;
     expect(pick(viaOidc)).toEqual(pick(viaOwn));

@@ -14,6 +14,7 @@ import { detectAdapter, harnessRoots, type HarnessRoot } from './detect.ts';
 import { discoverTranscriptFiles } from './discover.ts';
 import { openclawGatewayReader } from './openclaw-gateway.ts';
 import { archiveMessageId, type ArchiveConversation, type ArchiveReader } from './archive.ts';
+import { addScanOnlyTurn, scanOnlyTurns, setScanOnlyTurns, type ScanOnlyTurns } from './render.ts';
 import type { ParsedSession, TranscriptFormat, TranscriptMessage } from './types.ts';
 
 const NO_SESSIONS = (harness: string) => 'no readable sessions for ' + harness + '; use gbrain connectors or an export with gbrain transcripts ingest';
@@ -88,27 +89,46 @@ export async function loadSession(harness: TranscriptFormat, sessionId: string, 
   let meta: ParsedSession['meta'] | undefined;
   let metaNewest = '';
   const bases = new Set<string | undefined>();
-  const seen = new Set<string>();
+  const seen = new Map<string, TranscriptMessage>();
+  const turns: ScanOnlyTurns = new Map();
   const messages: TranscriptMessage[] = [];
+  const filteredIds = new Set<string>();
+  let allMutableClean = paths.length > 0;
   for (const path of paths) {
+    let matchedPath = false;
     for await (const session of parseFile(path, harness)) {
       if (session.meta.harness !== harness || session.meta.sessionId !== sessionId) continue;
+      matchedPath = true;
+      if ((session.meta.raw as { mutable_clean_parse?: unknown } | undefined)?.mutable_clean_parse !== true) {
+        allMutableClean = false;
+      }
       bases.add(session.meta.ownerBasis);
       const last = session.messages[session.messages.length - 1]?.timestamp ?? '';
       if (!meta || last > metaNewest) { meta = session.meta; metaNewest = last; }
       for (const m of session.messages) {
         const id = archiveMessageId(m);
         if (seen.has(id)) continue;
-        seen.add(id);
+        seen.set(id, m);
         messages.push(m);
       }
+      for (const [next, texts] of scanOnlyTurns(session) ?? []) {
+        const retained = next && seen.get(archiveMessageId(next));
+        for (const text of texts) addScanOnlyTurn(turns, retained, text);
+      }
+      for (const id of session.filteredMessageIds ?? []) filteredIds.add(id);
     }
+    if (!matchedPath) allMutableClean = false;
   }
   if (!meta || messages.length === 0) return null;
   // GST-3216: the user turns are the owner's only when every file of the session says so on the same signal.
   if (bases.size !== 1) { const { ownerBasis: _mixed, ...rest } = meta; meta = rest; }
+  if (!allMutableClean && meta.raw && 'mutable_clean_parse' in meta.raw) {
+    meta = { ...meta, raw: { ...meta.raw, mutable_clean_parse: false } };
+  }
   messages.sort((a, b) => (a.timestamp < b.timestamp ? -1 : a.timestamp > b.timestamp ? 1 : 0));
-  return { harness, conversationKey: sessionId, session: { meta, messages }, via: 'file' };
+  const session = { meta, messages, ...(filteredIds.size ? { filteredMessageIds: [...filteredIds] } : {}) };
+  setScanOnlyTurns(session, turns);
+  return { harness, conversationKey: sessionId, session, via: 'file' };
 }
 
 export function fileArchiveReaders(roots?: HarnessRoot[]): ArchiveReader[] {

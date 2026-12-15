@@ -18,7 +18,7 @@ import { resolveBoostMap, resolveHardExcludes } from '../../search/source-boost.
 import type { SearchOpts, SearchResult } from '../../types.ts';
 import { rowToSearchResult } from '../../utils.ts';
 import { refuseMember, storeCall, takeOptions, type StoreMember } from './common.ts';
-import { storePagePolicy } from './private-provenance.ts';
+import { refuseUnmodelledLineage, storePagePolicy } from './private-provenance.ts';
 
 /** The `SearchOpts` keys the vector statement reads and the store applies. */
 const VECTOR_FILTERS = [
@@ -34,7 +34,7 @@ const VECTOR_FILTERS = [
  */
 const VECTOR_IGNORED = [
   'onVectorPoolMeta', 'vectorLegacyGuard', 'hnswIterativeScan', 'cjkKeyword', 'onKeywordIncomplete', 'adaptiveReturn',
-  'autocut', 'nearSymbol', 'walkDepth', 'orFallback', 'orFill', 'keywordTimeoutCache', 'rankQuery', 'keywordPhrase',
+  'autocut', 'nearSymbol', 'walkDepth', 'orFallback', 'recallProbes', 'orFill', 'keywordTimeoutCache', 'rankQuery', 'keywordPhrase',
   'afterDateInclusive', 'beforeDateInclusive', 'recencyBoost', 'salience', 'recency', 'since', 'until', 'tokenBudget',
   'useCache', 'intentWeighting', 'reranker', 'floorRatio', 'crossModal', 'graph_signals', 'relationalRetrieval',
   'relationalRetrievalDepth', 'relationalRerankPin', 'relationalPlanner', 'relationalOrientOneHop',
@@ -102,7 +102,8 @@ export const searchVector: StoreMember<[embedding: Float32Array, opts?: SearchOp
     console.warn(`[gbrain] Warning: search limit clamped from ${o.limit} to ${cap}`);
   }
   // `excludePrivate` is the page policy `buildVisibilityClause` adds; a caller whose policy is wider refuses.
-  const policy = storePagePolicy('searchVector', o.excludePrivate);
+  const policy = await storePagePolicy(brain, 'searchVector', o.excludePrivate);
+  await refuseUnmodelledLineage(brain, 'searchVector', policy);
   const options = {
     limit,
     offset: jsNumber(Number(o.offset || 0)),

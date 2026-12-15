@@ -8,11 +8,12 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import express from 'express';
 import type { Server } from 'node:http';
-import { parseOidcConfig } from '../src/core/oidc/config.ts';
+import { validateOidcConfigObject } from '../src/core/oidc/config.ts';
+import { OidcDiscoveryCache } from '../src/core/oidc/discovery.ts';
 import { ExternalOidcVerifier } from '../src/core/oidc/verifier.ts';
 import { mountExternalOidc, type ExternalOidc } from '../src/commands/serve-http-oidc.ts';
 import type { ServeHttpContext } from '../src/commands/serve-http.ts';
-import { FakeIssuer, ISSUER, RESOURCE } from './helpers/oidc-issuer.ts';
+import { FakeIssuer, ISSUER, RESOURCE } from './helpers/oidc-issuer-external.ts';
 
 const PRM_PATH = '/.well-known/oauth-protected-resource/mcp';
 const SDK_DOC = { resource: RESOURCE, authorization_servers: ['https://brain.example.com/'], scopes_supported: ['read', 'write'] };
@@ -28,8 +29,9 @@ async function start(configOver: Record<string, unknown> | null) {
   const issuer = new FakeIssuer();
   let externalOidc: ExternalOidc | null = null;
   if (configOver) {
-    const config = parseOidcConfig({ issuer: ISSUER, mappings: [{ group: 'g', client: 'c' }], ...configOver }, new URL(RESOURCE));
-    externalOidc = { config, verifier: new ExternalOidcVerifier(config, { fetchJson: (u, h) => issuer.fetchJson(u, h), log: () => {} }) };
+    const config = validateOidcConfigObject({ issuer: ISSUER, mappings: [{ group: 'g', client: 'c' }], ...configOver }, { mcpResourceUrl: new URL(RESOURCE) });
+    const discovery = new OidcDiscoveryCache({ config, fetchHttps: o => issuer.fetchHttps(o) });
+    externalOidc = { config, discovery, verifier: new ExternalOidcVerifier({ config, discovery }) };
   }
   const app = express();
   mountExternalOidc(app, { externalOidc, resourceMetadataUrl: `https://brain.example.com${PRM_PATH}` } as unknown as ServeHttpContext);

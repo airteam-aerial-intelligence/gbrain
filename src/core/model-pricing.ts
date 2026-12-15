@@ -84,6 +84,9 @@ export interface LongPromptTier {
  */
 export const ANTHROPIC_LONG_PROMPT_THRESHOLD_TOKENS = 100_000;
 
+/** OpenAI GPT-6.3 Astra long-context boundary: prompts > 272,000 input tokens bill the whole request at long-context rates (developers.openai.com/api/docs/models/gpt-6.3-astra, verified 2026-12-11). */
+const OPENAI_GPT63_LONG_PROMPT_THRESHOLD_TOKENS = 272_000;
+
 /**
  * The flat rates a request of `inputTokens` prompt tokens pays: the
  * `long_prompt` tier when the prompt exceeds its threshold, else the base
@@ -162,6 +165,12 @@ export const ANTHROPIC_CACHE_READ_MULT_OVERRIDES: Record<string, number> = {
 };
 
 /**
+ * Version stamp for CANONICAL_PRICING (shared across local usage ledgers and
+ * pricing responses; bump whenever a rate or tier in CANONICAL_PRICING changes).
+ */
+export const CANONICAL_PRICING_VERSION = '2026-12-11.v1' as const;
+
+/**
  * Canonical price table. Keys are provider-prefixed (`provider:model`),
  * matching the exact id strings consumers pass. One physical model may carry
  * more than one key when a provider ships multiple id spellings (e.g.
@@ -215,12 +224,12 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // ── OpenAI ─────────────────────────────────────────────────────────────
   'openai:gpt-4o':                        { input:  2.50, output: 10.00 },
   'openai:gpt-4o-mini':                   { input:  0.15, output:  0.60 },
-  'openai:gpt-5':                         { input:  5.00, output: 20.00 },
-  // gpt-5.2: rates from the OpenAI recipe chat touchpoint (verified
-  // 2026-04-20). Needed here because it's the cross-modal DEFAULT_SLOTS
-  // slot-A model — without a canonical entry estimateCost silently drops
-  // slot A from the --max-usd pre-flight and est_cost_usd audit rows.
-  'openai:gpt-5.2':                       { input:  1.25, output: 10.00 },
+  'openai:gpt-5':                         { input:  1.25, output: 10.00, cache_read: 0.125 },
+  // gpt-5.2: OpenAI API Standard table rates ($1.75/1M input, $14.00/1M output, $0.175/1M cached input).
+  // Needed here because it's the cross-modal DEFAULT_SLOTS slot-A model —
+  // without a canonical entry estimateCost silently drops slot A from the
+  // --max-usd pre-flight and est_cost_usd audit rows.
+  'openai:gpt-5.2':                       { input:  1.75, output: 14.00, cache_read: 0.175 },
   'openai:gpt-5.5':                       { input:  4.00, output: 16.00 },
   // gpt-5.6 family (GA 2026-07-09; rates cross-checked 2026-08-17 across
   // aggregator trackers — re-verify against platform.openai.com/pricing at
@@ -240,11 +249,25 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // (re-checked 2026-12-01; standard tier + cached input). Priced so the
   // skill resolver's model picker meters exactly and tier discovery can pick it.
   'openai:gpt-6.2-sol':                   { input:  2.00, output: 10.00, cache_read: 0.10 },
-  // gpt-6-astra and gpt-6.2-astra: list rates from developers.openai.com/api/docs/models/<id>
-  // (re-checked 2026-12-01; standard tier + cached input). Priced so the skill
-  // resolver's model picker meters exactly. Tier discovery ignores the astra suffix.
+  // gpt-6-astra, gpt-6.2-astra, and gpt-6.3-astra: list rates from
+  // developers.openai.com/api/docs/models/gpt-6.3-astra (gpt-6.3-astra verified
+  // 2026-12-11; short-context <=272K $8/$40/$0.40, long-context >272K $16/$60/$0.80).
+  // Cache-write retention tiers (30m $10/$20, 12h $20/$40) are omitted from the
+  // canonical row so usage-ledger events with measured writes fail closed as unknown
+  // when retention is unspecified. Tier discovery ignores the astra suffix.
   'openai:gpt-6-astra':                   { input: 10.00, output: 50.00 },
   'openai:gpt-6.2-astra':                 { input:  8.00, output: 40.00, cache_read: 0.40 },
+  'openai:gpt-6.3-astra':                 {
+    input: 8.00,
+    output: 40.00,
+    cache_read: 0.40,
+    long_prompt: {
+      threshold_tokens: OPENAI_GPT63_LONG_PROMPT_THRESHOLD_TOKENS,
+      input: 16.00,
+      output: 60.00,
+      cache_read: 0.80,
+    },
+  },
   // gpt-6.1-terra: list rate from developers.openai.com/api/docs/models/gpt-6.1-terra
   // (checked 2026-12-01; standard tier + cached input).
   'openai:gpt-6.1-terra':                 { input:  1.00, output:  5.00, cache_read: 0.05 },

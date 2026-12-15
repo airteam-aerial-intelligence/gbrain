@@ -56,10 +56,10 @@ export function quarantineFilterFragment(pageAlias: string): string {
  *  and for any future stale/orphan-chunk query that needs it. */
 export const QUARANTINE_FILTER_FRAGMENT = quarantineFilterFragment('p');
 
-/** Fact-row twin: excludes facts whose source page (same source, `source_markdown_slug`) is quarantined. */
+/** Excludes facts whose same-source provenance page is quarantined, even if soft-deleted. */
 export function quarantinedProvenanceFilterFragment(factAlias: string): string {
-  return `NOT EXISTS (SELECT 1 FROM pages qp WHERE qp.source_id = ${factAlias}.source_id `
-    + `AND qp.slug = ${factAlias}.source_markdown_slug AND NOT ${quarantineFilterFragment('qp')})`;
+  return `(${factAlias}.source_markdown_slug IS NULL OR NOT EXISTS (SELECT 1 FROM pages qp WHERE qp.source_id = ${factAlias}.source_id `
+    + `AND qp.slug = ${factAlias}.source_markdown_slug AND (qp.frontmatter ? '${QUARANTINE_KEY}')))`;
 }
 
 export interface QuarantineMarker {
@@ -112,10 +112,8 @@ export function filterOutQuarantined<T extends { frontmatter?: Record<string, un
 
 /** Slugs of a source's live quarantined pages (the SQL marker test), for
  *  file walks that never read the page row before deriving links/timeline. */
-export async function quarantinedSlugs(engine: Pick<BrainEngine, 'executeRaw'>, sourceId: string): Promise<Set<string>> {
-  const rows = await engine.executeRaw<{ slug: string }>(
-    `SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND NOT ${quarantineFilterFragment('pages')}`, [sourceId]);
-  return new Set(rows.map((row) => row.slug));
+export async function quarantinedSlugs(engine: Pick<BrainEngine, 'listQuarantinedSlugs'>, sourceId: string): Promise<Set<string>> {
+  return new Set(await engine.listQuarantinedSlugs(sourceId));
 }
 
 // ---------------------------------------------------------------------------

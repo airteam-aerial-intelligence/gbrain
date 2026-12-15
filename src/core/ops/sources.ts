@@ -8,10 +8,10 @@
 
 import type { Operation, OperationContext } from './contract.ts';
 import { authTransport, opError } from './contract.ts';
-import { hostFix, hostOnlyError, paramUse } from './op-fix.ts';
+import { hostFix, hostOnlyError, paramUse, rejectDryRun } from './op-fix.ts';
 import { isValidSourceId } from '../source-id.ts';
 import { assertSourceInCallerScope, assertSourceInCallerWriteScope, readPolicyOpts, sourceScopeOpts } from './context.ts';
-import { resolveAuthCapabilities, resolveGrantDiagnosis } from '../harness/capabilities.ts';
+import { resolveAuthCapabilities } from '../harness/capabilities.ts';
 
 // --- v0.28: whoami + sources management ---
 
@@ -117,18 +117,23 @@ const whoami: Operation = {
         access: await withApplied(await credentialAccessView(ctx.engine, ctx.auth)),
       };
     }
+    const legacyCaps = await resolveAuthCapabilities(ctx.auth, ctx.engine, ctx.config, { surfaceCeiling: ctx.surfaceCeiling });
     return {
       transport: 'legacy',
       features: WHOAMI_FEATURES,
       shared,
       token_name: ctx.auth.clientName ?? ctx.auth.clientId,
       scopes: ctx.auth.scopes,
+      surface: legacyCaps.surface,
       expires_at: null,
       ...(ctx.endUser ? { end_user: ctx.endUser } : {}),
       ...sourcesView,
+      direct_write: legacyCaps.direct_write,
+      ...(legacyCaps.available_operations ? { available_operations: legacyCaps.available_operations } : {}),
+      shared_skills: legacyCaps.shared_skills,
       access: await withApplied(await credentialAccessView(ctx.engine, ctx.auth)),
-      grant_diagnosis: await resolveGrantDiagnosis(ctx.auth, ctx.engine, ctx.config, { surfaceCeiling: ctx.surfaceCeiling }),
-      readiness: readiness('http'),
+      grant_diagnosis: legacyCaps.grant_diagnosis,
+      readiness: legacyCaps.readiness,
     };
   },
   cliHints: { name: 'whoami' },
@@ -204,6 +209,7 @@ const sources_add: Operation = {
       );
     }
 
+    rejectDryRun(ctx, p, 'sources_add', 'Use sources_list to check existing sources before registering one.');
     const row = await addSource(ctx.engine, {
       id: p.id as string,
       name: p.name as string | undefined,

@@ -24,15 +24,18 @@ static PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Every allocation, to compare how much work two calls did.
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: every method forwards to `System` with the caller's own pointer and layout, so the `GlobalAlloc` contract holds as it does for `System`; the counters are atomics.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         CALLS.fetch_add(1, Ordering::SeqCst);
         let live = LIVE.fetch_add(layout.size(), Ordering::SeqCst) + layout.size();
         PEAK.fetch_max(live, Ordering::SeqCst);
+        // SAFETY: forwards the caller's layout unchanged; `GlobalAlloc::alloc` gives the same guarantees.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), Ordering::SeqCst);
+        // SAFETY: `ptr` came from this allocator, which got it from `System`, with this same layout.
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
@@ -42,6 +45,7 @@ unsafe impl GlobalAlloc for Counting {
             LIVE.fetch_sub(layout.size() - new_size, Ordering::SeqCst) - (layout.size() - new_size)
         };
         PEAK.fetch_max(live, Ordering::SeqCst);
+        // SAFETY: `ptr` came from `System` through this allocator with `layout`; the caller upholds the rest.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -135,6 +139,8 @@ const FILLER_TO_SORT: u32 = 0xFFFF_0101;
 /// `filler` more links from page 100 to page 101, one link type each. Every row has a digest entry.
 fn store_with_links(dir: &TempDir, filler: u32) -> Store {
     let s = open(dir);
+    s.configure_seed_fingerprint_context(SEED, "native-v1")
+        .unwrap();
     let import = |relation: &str, rows: Vec<SeedRow>, digests: Vec<DigestInput>| {
         s.import_relation_with_digests(SEED, relation, rows, &digests)
             .unwrap();

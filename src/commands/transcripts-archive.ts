@@ -16,7 +16,7 @@ import type { CliDispatchContext } from '../cli/command-table.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 
 const HELP = `Usage:
-  gbrain transcripts archive run [--dry-run] [--source S] [--json]
+  gbrain transcripts archive run [--dry-run] [--embed] [--quiet-minutes N] [--source S] [--json]
   gbrain transcripts archive backfill --from YYYY-MM-DD [--to YYYY-MM-DD] [--dry-run] [--source S] [--json]
   gbrain transcripts archive status [--source S] [--json]
   gbrain transcripts archive adopt-legacy --dir <folder> [--dry-run | --apply] [--source S] [--json]
@@ -74,7 +74,7 @@ export async function runTranscriptsArchive(engine: BrainEngine, args: string[],
         const read = h.read_at ? h.conversations + ' conversation(s) read by the last ' + (h.read_mode ?? 'run') + ' (' + h.read_at + '), newest session day ' + (h.newest_session_day ?? '-') : 'not read by an archive run yet';
         console.log('  ' + h.reader.padEnd(18) + ' ' + (h.info ?? read + ', newest archived day ' + (h.newest_archived_day ?? '-')));
       }
-      console.log('  archived days: ' + status.archived_days + (status.legacy_days ? ', covered by a legacy archive: ' + status.legacy_days : ''));
+      console.log('  archived days: ' + status.archived_days + (status.archived_entries !== status.archived_days ? ' (' + status.archived_entries + ' entries)' : '') + (status.legacy_days ? ', covered by a legacy archive: ' + status.legacy_days : ''));
       for (const h of status.held) console.log('  held: ' + h.harness + ' ' + h.day + ' (' + h.code + ')');
       for (const e of status.errors) console.log('  error on the last run' + (e.at ? ' (' + e.at + ')' : '') + ': ' + e.reader + ' ' + e.code + ': ' + e.message);
       if (status.rescope) console.log('  not kept to the owner yet (' + status.rescope.code + '): ' + status.rescope.message);
@@ -106,9 +106,30 @@ export async function runTranscriptsArchive(engine: BrainEngine, args: string[],
     return;
   }
   const dryRun = rest.includes('--dry-run');
+  const embed = rest.includes('--embed');
+  if (embed && sub === 'backfill') {
+    const { exitCliError, usageError } = await import('../cli/cli-error.ts');
+    exitCliError(usageError('--embed is only supported on "gbrain transcripts archive run", not backfill.', 'Run "gbrain transcripts archive backfill" first, then approve cost with "gbrain embed --held --dry-run".'), 'transcripts', { json });
+    return;
+  }
+  const hasQuietFlag = rest.includes('--quiet-minutes');
+  const quietRaw = flag(rest, '--quiet-minutes');
+  let quietMinutes: number | undefined;
+  if (hasQuietFlag) {
+    const trimmed = quietRaw?.trim() ?? '';
+    const parsed = trimmed === '' ? Number.NaN : Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      const { exitCliError, usageError } = await import('../cli/cli-error.ts');
+      exitCliError(usageError(`--quiet-minutes must be a non-negative integer (got '${quietRaw ?? ''}').`, 'Pass an integer >= 0 (e.g. --quiet-minutes 0).'), 'transcripts', { json });
+      return;
+    }
+    quietMinutes = parsed;
+  }
   const makeContext = dispatch.makeContext;
   const result = await archive.runTranscriptArchive(engine, {
     mode: sub, dryRun, sourceId,
+    ...(embed ? { embed: true } : {}),
+    ...(quietMinutes !== undefined ? { quietMinutes } : {}),
     ...(makeContext ? { makeContext: (source: string) => makeContext(engine, { source }) } : {}),
     ...(sub === 'backfill' ? { from: flag(rest, '--from'), to: flag(rest, '--to') } : {}),
   });
@@ -123,6 +144,16 @@ export async function runTranscriptsArchive(engine: BrainEngine, args: string[],
     for (const d of result.days.filter(d => d.status === 'held')) console.log('  held: ' + d.harness + ' ' + d.day + ' (' + d.code + ')');
     for (const line of result.info) console.log('  ' + line);
     for (const e of result.errors) console.log('  error: ' + (e.reader ?? e.harness + (e.day ? ' ' + e.day : '')) + ' ' + e.code + ': ' + e.message);
+    if (result.embedded) {
+      const suffix = result.embedded.aborted
+        ? ' (aborted)'
+        : result.embedded.failed
+          ? ' (' + result.embedded.failed + ' batch failure(s))'
+          : '';
+      console.log(result.embedded.skipped
+        ? '  embedding skipped (' + result.embedded.skipped + ')'
+        : '  embedded ' + result.embedded.pages + ' page(s), ' + result.embedded.chunks + ' chunk(s)' + suffix);
+    }
     if (sub === 'backfill' && result.written) console.log('  backfilled pages are keyword-only; preview their embedding cost with: gbrain embed --held --dry-run');
   });
   if (result.errors.length) setCliExitVerdict(1);

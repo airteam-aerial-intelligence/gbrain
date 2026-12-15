@@ -29,6 +29,7 @@
  *   applies them (trust/page-handlers.ts).
  */
 import type { BrainEngine } from '../engine.ts';
+import { opError } from '../ops/contract.ts';
 import { queuePageProjection } from '../page-state/projections.ts';
 import type { WriteRequest } from '../persistence/model.ts';
 import { frontmatterTrustCaps, requestChannelTrust, stampTrustMarker } from './channel.ts';
@@ -82,8 +83,29 @@ export function pageGateTrust(row: Pick<WriteRequest, 'operation' | 'intent'>, t
 }
 
 export async function storedPageTier(engine: BrainEngine, sourceId: string, slug: string): Promise<TrustTier | null> {
-  const [row] = await engine.executeRaw<{ trust_tier: string }>('SELECT trust_tier FROM pages WHERE source_id = $1 AND slug = $2', [sourceId, slug]);
-  return row ? storedTrustTier(row.trust_tier) : null;
+  const stored = await engine.readStoredPageTier(sourceId, slug);
+  return stored === null ? null : storedTrustTier(stored);
+}
+
+/**
+ * #10859: opt-in write guard (`refuse_lowering: true`) on put_page, edit_page, append_page and put_pages.
+ * Checked inside the publication transaction under the page lock (and early during preparation) so a concurrent
+ * confirm that does not bump knowledge_revision still refuses before any version, file or trust proposal is written.
+ */
+export function assertNotLoweringTrust(
+  row: Pick<WriteRequest, 'operation' | 'slug' | 'source_id' | 'intent'>,
+  trust: WriteTrust | undefined,
+  stored: TrustTier | null,
+): void {
+  if (row.intent?.refuse_lowering !== true || isFenceEditWrite(row) || stored === null || !trust) return;
+  const writerTier: TrustTier = trust.tier;
+  if (compareTrust(writerTier, stored) >= 0) return;
+  throw opError(
+    'trust_lowering_refused',
+    `Refused ${row.operation} on ${row.slug}: refuse_lowering is set and this write (${writerTier}) would lower the page's trust tier from ${stored}. Nothing was written.`,
+    `Leave ${row.slug} untouched, or ask the user before overwriting a ${stored} page without refuse_lowering.`,
+    { detail: `stored_tier=${stored}, writer_tier=${writerTier}` },
+  );
 }
 
 /**
@@ -199,14 +221,9 @@ export async function labelGuardTier(engine: BrainEngine, trust: WriteTrust, pag
   const labels = page.frontmatter ?? {};
   let tier: TrustTier | null = null;
   if (labelledPrivate(labels) || normalizeReaders(labels) !== null) {
-    const [guard] = await engine.executeRaw<{ owner_set: string | null; priors: (string | null)[] | null }>(`SELECT
-      (SELECT tier FROM page_label_guards WHERE page_id = $1) AS owner_set,
-      ARRAY(SELECT before_state->>'prior_tier' FROM trust_proposals WHERE target_table = 'pages' AND target_id = $1 AND action = 'lower_page' AND status <> 'accepted'
-        AND id > COALESCE((SELECT max(id) FROM trust_proposals WHERE target_table = 'pages' AND target_id = $1 AND action = 'lower_page' AND status = 'accepted'
-          AND after_state->>'resolution' IS DISTINCT FROM 'labels_applied'), 0)) AS priors`,
-    [Number(page.id)]);
+    const guard = await engine.readLabelGuardTiers(Number(page.id));
     tier = maxTrust(stored === 'unknown' ? minTrust(OWNER_TIER_FLOOR, ...frontmatterTrustCaps(labels)) : stored,
-      ...[guard?.owner_set ?? null, ...(guard?.priors ?? [])].filter(isTrustTier));
+      ...[guard.owner_set, ...guard.priors].filter(isTrustTier));
     if (compareTrust(trust.tier, tier) >= 0) tier = null;
   }
   return tier;

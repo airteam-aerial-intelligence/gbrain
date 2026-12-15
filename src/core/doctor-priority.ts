@@ -40,7 +40,7 @@ export const P0_CHECK_NAMES: ReadonlySet<string> = new Set([
   'publication_refusals', 'segmented_tiling', 'strict_facts_outside_git', 'sync_overwritten_db_edits', 'sync_rows_behind_checkpoint',
   'uncommitted_sync_deletions',
   // Hard outage: the brain cannot connect, migrate, serve, write, sync or run its workers until someone acts.
-  'connection', 'embed_backfill_stalled', 'embedding_restamp_stalled', 'global_maintenance_stalled',
+  'connection', 'embed_backfill_stalled', 'embedding_restamp_stalled', 'extract_health', 'global_maintenance_stalled',
   'legacy_job_authority', 'managed_guard_schema_drift', 'managed_sync_blocked', 'managed_sync_not_moving', 'minions_migration', 'pages_upsert_arbiter',
   'runtime_build_skew', 'schema_missing_tables', 'schema_version', 'wedged_queue', 'worker_oom_loop',
   // Money: a paid loop that keeps spending until it is stopped.
@@ -57,7 +57,7 @@ export const HYGIENE_CHECK_NAMES: ReadonlySet<string> = new Set([
   'auto_chronicle_default_on', 'autopilot_fanout_concurrency', 'autopilot_lock_scope', 'backup_coverage',
   'batch_retry_health', 'behavior_changes', 'belief_ledger_coverage', 'bootstrap_durability_job',
   'bootstrap_harness_health', 'bootstrap_hook_schema_pairing', 'bootstrap_hooks_heartbeat', 'bootstrap_last_verify',
-  'bootstrap_push_health', 'bootstrap_runbook_skew', 'bootstrap_serve_lock', 'brain_score', 'brainstorm_health',
+  'bootstrap_push_health', 'bootstrap_runbook_skew', 'bootstrap_serve_lock', 'brain_audience', 'brain_score', 'brainstorm_health',
   'bun_runtime', 'calibration_freshness', 'canonical_content_writes', 'captured_facts_active', 'chat_fallback_chain',
   'checkout_lagging', 'child_table_orphans', 'chronicle_config_invalid', 'chronicle_duplicate_events',
   'chronicle_projection_health', 'cli_socket_refusals', 'code_chunk_metadata', 'commit_notifier',
@@ -74,7 +74,7 @@ export const HYGIENE_CHECK_NAMES: ReadonlySet<string> = new Set([
   'embedding_env_override', 'embedding_identity_unqualified', 'embedding_key_source', 'embedding_migration_state',
   'embedding_plane_disagreement', 'embedding_provider', 'embedding_query_prefix', 'embedding_state',
   'embedding_width_consistency', 'embeddings', 'entity_duplicates', 'entity_link_coverage', 'eval_capture',
-  'eval_drift', 'extract_atoms_backlog', 'extract_atoms_held_failed', 'extract_health', 'extraction_date_grounding',
+  'eval_drift', 'extract_atoms_backlog', 'extract_atoms_held_failed', 'extraction_date_grounding',
   'extraction_input_truncated', 'extractor_facts_expired', 'fact_admission_floors', 'fact_bulk_dates',
   'fact_take_vectors', 'facts_drain', 'facts_embedding_width_consistency', 'facts_extraction_health', 'facts_health',
   'facts_redaction_marker', 'facts_undated_lines', 'federation_health', 'fence_integrity',

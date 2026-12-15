@@ -37,7 +37,9 @@
 use crate::Store;
 use crate::chunks::{in_live_body, read_chunks, read_segment_view, segmented};
 use crate::env::iso;
-use crate::error::{INVALID_ARGUMENT, INVALID_STATE, REVISION_CONFLICT, Result, StoreError};
+use crate::error::{
+    INVALID_ARGUMENT, INVALID_STATE, REVISION_CONFLICT, Result, STORE_CORRUPT, StoreError,
+};
 use crate::facts::{OwnerOnlyCache, PrivacyPolicy, page_hidden};
 use crate::generations::needs_rederive::page_marked;
 use crate::keys;
@@ -53,6 +55,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+pub(crate) mod relationship_refresh;
+pub use relationship_refresh::RefreshContext;
 mod edge_filter;
 use edge_filter::edge_passes;
 pub use edge_filter::{DuringWindow, EdgeTemporalPolicy};
@@ -194,6 +198,7 @@ pub struct KeepPair {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct RemoveBySourceOptions {
+    pub refresh: RefreshContext,
     pub link_source: Option<String>,
     pub keep_typed_ner_pairs: Vec<KeepPair>,
 }
@@ -303,6 +308,19 @@ struct Pages<'a> {
     pages: HashMap<u64, Option<Rc<PageRecord>>>,
     sources: HashMap<String, bool>,
     owner_only: OwnerOnlyCache,
+}
+
+/// The page a walk row stands on. A seed comes from the page records and every later step was read
+/// by id, so a miss means the id does not resolve to a page record (no id key, or an id key that
+/// points at a record nothing holds): a damaged or old store, refused as corrupt. Storage errors
+/// propagate unchanged.
+fn walked_page(pages: &mut Pages<'_>, id: u64) -> Result<Rc<PageRecord>> {
+    pages.get(id)?.ok_or_else(|| {
+        StoreError::new(
+            STORE_CORRUPT,
+            format!("the walked page for id {id} cannot be resolved by id"),
+        )
+    })
 }
 
 impl<'a> Pages<'a> {
@@ -629,13 +647,39 @@ fn row_identity(row: &LinkBatchInput) -> Identity {
     )
 }
 
+/// JavaScript `String.prototype.trim`: WhiteSpace plus LineTerminator. This keeps U+FEFF out of
+/// the result and leaves U+0085 in, which is the opposite of `str::trim`.
+fn js_trim(s: &str) -> &str {
+    s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '\u{0009}'..='\u{000D}'
+                | '\u{0020}'
+                | '\u{00A0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200A}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202F}'
+                | '\u{205F}'
+                | '\u{3000}'
+                | '\u{FEFF}'
+        )
+    })
+}
+
+/// `value.trim().toLowerCase()` as JavaScript computes it.
+fn js_trim_lowercase(s: &str) -> String {
+    js_trim(s).to_lowercase()
+}
+
 /// Exact parity with `isAttendanceOriginPage` in `src/core/attendance-extraction.ts`.
 fn is_attendance_origin_page(
     page_type: &str,
     slug: &str,
     frontmatter: &serde_json::Map<String, Value>,
 ) -> bool {
-    let pt = page_type.trim().to_ascii_lowercase();
+    let pt = js_trim_lowercase(page_type);
     if matches!(
         pt.as_str(),
         "meeting" | "transcript" | "conversation" | "call"
@@ -644,7 +688,7 @@ fn is_attendance_origin_page(
     }
     let is_meeting_or_transcript = |s: &str| {
         matches!(
-            s.trim().to_ascii_lowercase().as_str(),
+            js_trim_lowercase(s).as_str(),
             "meeting" | "transcript" | "call"
         )
     };
@@ -672,6 +716,56 @@ fn is_attendance_origin_page(
     pt == "note" && fm_str("legacy_type").is_some_and(is_meeting_or_transcript)
 }
 
+fn derived_origin_page(read: &dyn KvRead, origin: &DerivedOrigin) -> Result<Option<PageRecord>> {
+    find_in_scope(
+        read,
+        &origin.slug.to_lowercase(),
+        &Some(origin.source_id.clone()),
+        &None,
+        false,
+    )
+}
+
+/// Exact parity with `isRetiredPageFrontmatter` in `src/core/entities/resolve.ts`.
+/// This intentionally differs from the SQL retirement predicate: attendance uses JavaScript's
+/// `JSON.stringify` coercion and `String#toLowerCase`, not Postgres `->>` and `lower`.
+fn is_retired_attendance_frontmatter(frontmatter: &serde_json::Map<String, Value>) -> bool {
+    let text = |key: &str| match frontmatter.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(value)) => value.clone(),
+        Some(value) => value.to_string(),
+    };
+    let canonical = text("canonical").to_lowercase();
+    canonical == "false"
+        || canonical == "no"
+        || !text("superseded_by").trim_matches(' ').is_empty()
+        || !text("merged_into").trim_matches(' ').is_empty()
+        || attendance_status_says_redirect(&text("status"))
+}
+
+/// JavaScript's ASCII `/i` status words with `[^a-z]` boundaries. In particular, non-ASCII
+/// letters are boundaries: `\u{0130}alias` and `\u{212A}alias` match, while `al\u{0130}as` and
+/// `al\u{212A}as` do not.
+fn attendance_status_says_redirect(status: &str) -> bool {
+    let chars: Vec<char> = status.chars().collect();
+    ["alias", "redirect", "redirected"].iter().any(|word| {
+        let word: Vec<char> = word.chars().collect();
+        if word.len() > chars.len() {
+            return false;
+        }
+        (0..=chars.len().saturating_sub(word.len())).any(|start| {
+            let end = start + word.len();
+            let boundary = |at: Option<&char>| at.is_none_or(|c| !c.is_ascii_alphabetic());
+            boundary(start.checked_sub(1).and_then(|i| chars.get(i)))
+                && boundary(chars.get(end))
+                && chars[start..end]
+                    .iter()
+                    .zip(&word)
+                    .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+        })
+    })
+}
+
 /// `publishDerivedLinks` for one origin, inside the caller's write transaction.
 fn publish(tx: &mut dyn KvWrite, index: usize, item: &DerivedItem, now: i64) -> Result<Value> {
     let origin = &item.origin;
@@ -686,13 +780,7 @@ fn publish(tx: &mut dyn KvWrite, index: usize, item: &DerivedItem, now: i64) -> 
         ));
     }
     // assertPageRevision over a live-rows snapshot of the origin.
-    let snapshot = find_in_scope(
-        &*tx,
-        &origin.slug.to_lowercase(),
-        &Some(origin.source_id.clone()),
-        &None,
-        false,
-    )?;
+    let snapshot = derived_origin_page(&*tx, origin)?;
     let current = snapshot.as_ref().map(|p| p.knowledge_revision.clone());
     let expected = origin.expected_revision.as_ref().map(|r| r.to_lowercase());
     if current != expected {
@@ -750,6 +838,17 @@ fn publish(tx: &mut dyn KvWrite, index: usize, item: &DerivedItem, now: i64) -> 
                 "A derived link endpoint changed after type resolution",
             ));
         }
+    }
+    if is_retired_attendance_frontmatter(&page.frontmatter)
+        && item
+            .rows
+            .iter()
+            .any(|row| opt(&row.link_type) == "attended")
+    {
+        return Err(invalid_state(
+            "attendance_retired",
+            "Canonical attendance requires a live non-retired origin",
+        ));
     }
     let reversed: Vec<&LinkBatchInput> = item
         .rows
@@ -981,6 +1080,15 @@ impl Store {
     /// `replaceDerivedLinks` and `replaceDerivedLinksBatch`: every origin in order, in one write
     /// transaction; any failure rolls every origin back. Returns `[{ created, removed }]`.
     pub fn replace_derived_links(&self, items: &[DerivedItem]) -> Result<Vec<Value>> {
+        self.replace_derived_links_with_refresh(items, &RefreshContext::default())
+    }
+
+    /// The served writer's per-call semantics and public classification policy.
+    pub fn replace_derived_links_with_refresh(
+        &self,
+        items: &[DerivedItem],
+        ctx: &RefreshContext,
+    ) -> Result<Vec<Value>> {
         for item in items {
             for row in &item.rows {
                 crate::links::no_nul(
@@ -1008,7 +1116,26 @@ impl Store {
             let now = self.env.now_micros();
             let mut out = Vec::with_capacity(items.len());
             for (i, item) in items.iter().enumerate() {
+                let mut touched = Vec::new();
+                // Match publication's canonical slug lookup before collecting affected keys.
+                let origin = derived_origin_page(&*tx, &item.origin)?;
+                if let Some(p) = &origin {
+                    touched.extend(link_temporal::keys_for_origin(
+                        &*tx,
+                        p.id,
+                        &ctx.temporal_types(),
+                    )?);
+                }
                 out.push(publish(tx, i, item, now)?);
+                if let Some(p) = &origin {
+                    touched.extend(link_temporal::keys_for_origin(
+                        &*tx,
+                        p.id,
+                        &ctx.temporal_types(),
+                    )?);
+                }
+                // SQL refreshes each origin in order, including remove/recreate history.
+                relationship_refresh::refresh(tx, touched, ctx, now)?;
             }
             Ok(out)
         })
@@ -1044,6 +1171,7 @@ impl Store {
                 return Ok(0);
             };
             let mut removed = 0u64;
+            let mut touched = Vec::new();
             for from in scope {
                 for link in out_links(&*tx, from)? {
                     if link.link_source.as_deref() != Some(link_source) {
@@ -1054,10 +1182,12 @@ impl Store {
                     {
                         continue;
                     }
+                    touched.push(relationship_refresh::key(&link));
                     delete_link(tx, &link)?;
                     removed += 1;
                 }
             }
+            relationship_refresh::refresh(tx, touched, &options.refresh, self.env.now_micros())?;
             Ok(removed)
         })
     }
@@ -1423,7 +1553,7 @@ impl Store {
         let mut incident: HashMap<u64, Vec<LinkRecord>> = HashMap::new();
         while let Some(row) = stack.pop() {
             if row.depth > 0 {
-                let page = pages.get(row.id)?.expect("walked page exists");
+                let page = walked_page(&mut pages, row.id)?;
                 let node = nodes.entry(row.id).or_insert_with(|| FanoutNode {
                     source_id: page.source_id.clone(),
                     slug: page.slug.clone(),
@@ -1448,7 +1578,7 @@ impl Store {
             if row.depth >= options.depth {
                 continue;
             }
-            let w = pages.get(row.id)?.expect("walked page exists");
+            let w = walked_page(&mut pages, row.id)?;
             let links = match incident.get(&row.id) {
                 Some(links) => links.clone(),
                 None => {
@@ -1823,5 +1953,53 @@ mod tests {
             ..GraphScope::default()
         };
         assert!(ids.source_ok("b") && !ids.source_ok("a"));
+    }
+
+    fn origin(page_type: &str, subtype: &str) -> bool {
+        let mut frontmatter = serde_json::Map::new();
+        frontmatter.insert("subtype".into(), Value::String(subtype.into()));
+        is_attendance_origin_page(page_type, "sources/x", &frontmatter)
+    }
+
+    #[test]
+    fn js_trim_removes_exactly_the_javascript_whitespace_set() {
+        for c in [
+            '\u{0009}', '\u{000A}', '\u{000B}', '\u{000C}', '\u{000D}', '\u{0020}', '\u{00A0}',
+            '\u{1680}', '\u{2000}', '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}',
+            '\u{3000}', '\u{FEFF}',
+        ] {
+            assert_eq!(
+                js_trim(&format!("{c}x{c}")),
+                "x",
+                "U+{:04X} is trimmed",
+                c as u32
+            );
+        }
+        // U+0085 and U+180E are not JavaScript whitespace, U+200B is a zero-width space.
+        for c in ['\u{0085}', '\u{180E}', '\u{200B}'] {
+            let kept = format!("{c}x{c}");
+            assert_eq!(js_trim(&kept), kept, "U+{:04X} is kept", c as u32);
+        }
+    }
+
+    #[test]
+    fn attendance_origin_trims_and_lowercases_like_javascript() {
+        assert!(origin("source", "meeting"));
+        assert!(origin("source", " \u{FEFF}Meeting\u{FEFF} "));
+        assert!(origin("source", "\u{00A0}TRANSCRIPT\u{2028}"));
+        assert!(origin("\u{FEFF}Meeting", ""));
+        assert!(!origin("source", "\u{0085}meeting"));
+        assert!(!origin("source", "meeting\u{0085}"));
+        assert!(!origin("\u{0085}meeting", ""));
+        // U+0130 lowercases to "i" plus a combining dot, which is not an ASCII "i".
+        assert!(!origin("source", "transcr\u{0130}pt"));
+        // The slug check stays ASCII, as in TypeScript.
+        let none = serde_json::Map::new();
+        assert!(is_attendance_origin_page("source", "Meetings/x", &none));
+        assert!(!is_attendance_origin_page(
+            "source",
+            "meetings\u{0130}/x",
+            &none
+        ));
     }
 }

@@ -17,7 +17,7 @@ import { openRustEngine, RustEngine } from '../src/core/rust-engine.ts';
 import { RUST_ENGINE_MEMBERS } from '../src/core/rust-engine/members.ts';
 import { servedCapabilities } from '../src/core/rust-engine/store-capabilities.ts';
 import { STORE_MEMBERS } from '../src/core/rust-engine/store-members/index.ts';
-import { toGetPage, toListPage } from '../src/core/rust-engine/store-codec.ts';
+import { toCreatedVersion, toGetPage, toListPage, toVersion } from '../src/core/rust-engine/store-codec.ts';
 import { PageRevisionConflictError } from '../src/core/page-state/types.ts';
 import { OperationError } from '../src/core/ops/contract.ts';
 import { ENGINE_CAPABILITIES } from '../src/core/engine-capabilities.ts';
@@ -67,6 +67,33 @@ afterEach(async () => {
 const page = { type: 'note', title: 'A', compiled_truth: 'Body.', timeline: '' } as const;
 
 describe('Rust engine on the store', () => {
+  withAddon('seeded en_US remember guards and insertFact agree without cross-fold expiry', async () => {
+    const { engine } = await open();
+    const store = engine.openStore('withdrawal-locale-test');
+    const seed = 'withdrawal-locale-test';
+    await store.configureSeedFingerprintContext(seed, 'en-us-v1');
+    await store.importRelation(seed, 'fact_withdrawals', [{
+      source_id: 'default', visibility: 'private', subject: 'memory/members/member-example',
+      fact_hash: 'aa0ba198c62bb24a1ec70caff7f8a53d7e423117ac7cb452e1d5e77251bba9ec',
+      withdrawn_at: '2026-03-04 05:06:07+00',
+    }]);
+    const fact = 'Alpha\u0085Beta.';
+    const page = 'memory/members/member-example';
+    expect(await store.brain.isFactWithdrawn('default', 'private', fact, null, page)).toBe(true);
+    expect(await store.brain.readMemberPageWithdrawal({
+      sourceId: 'default', visibility: 'private', fact, page,
+      policy: { honorAliases: true, entityPrivacy: true },
+    })).toMatchObject({ subject: page, visibility: 'private' });
+    await store.importRelation(seed, 'fact_withdrawals', [{
+      source_id: 'default', visibility: 'private', subject: '*',
+      fact_hash: 'aa0ba198c62bb24a1ec70caff7f8a53d7e423117ac7cb452e1d5e77251bba9ec',
+      withdrawn_at: '2026-03-04 05:06:07+00',
+    }]);
+    const saved = await engine.insertFact({ fact, visibility: 'private', source: 'chat' }, { source_id: 'default' });
+    expect(await store.brain.readWithdrawalAnchor({ factId: saved.id, sourceId: 'default' })).toEqual({ withdrawn: true });
+    expect(await store.brain.isFactWithdrawn('default', 'private', 'Alpha\u1680Beta.', null, null)).toBe(false);
+  });
+
   withAddon('opens a brain, serves a page and config, closes, and finds both after reopening', async () => {
     const first = await open();
     await first.engine.putPage('notes/a', page);
@@ -287,5 +314,61 @@ describe('Rust store page codec', () => {
     expect(page.compiled_truth).toBe('body');
     expect(page.timeline).toBe('');
     expect(page.content_hash).toBe('abc');
+  });
+});
+
+describe('Rust store version codec', () => {
+  const segHash = '4a631b3a'.repeat(8);
+  const baseVersion = {
+    id: 7, page_id: 2, title: 'Big', type: 'note', tags: [], frontmatter: {}, source_path: null,
+    knowledge_revision: '11111111-1111-4111-8111-111111111111', is_deleted: false,
+    snapshot_at: '2026-01-01T00:00:00.000000Z',
+  };
+
+  test('segmented versions keep content_hash on createVersion and getVersions (with and without body, and null on shells)', () => {
+    const segRaw = {
+      ...baseVersion, body_storage: 'segmented', body_generation: 1, body_bytes: 136,
+      content_hash: segHash, compiled_truth: null, timeline: null,
+    };
+    const created = toCreatedVersion(segRaw) as Record<string, unknown>;
+    expect(Object.hasOwn(created, 'content_hash')).toBe(true);
+    expect(created.content_hash).toBe(segHash);
+    expect(created.body_storage).toBe('segmented');
+
+    const withBody = toVersion(segRaw) as Record<string, unknown>;
+    expect(Object.hasOwn(withBody, 'content_hash')).toBe(true);
+    expect(withBody.content_hash).toBe(segHash);
+    expect(withBody.compiled_truth).toBeNull();
+    expect(withBody.timeline).toBeNull();
+
+    const { compiled_truth: _ct, timeline: _tl, ...noBodyRaw } = segRaw;
+    const withoutBody = toVersion(noBodyRaw) as Record<string, unknown>;
+    expect(Object.hasOwn(withoutBody, 'content_hash')).toBe(true);
+    expect(withoutBody.content_hash).toBe(segHash);
+    expect(Object.hasOwn(withoutBody, 'compiled_truth')).toBe(false);
+    expect(Object.hasOwn(withoutBody, 'timeline')).toBe(false);
+
+    const shellRaw = { ...noBodyRaw, body_generation: 0, body_bytes: 0, content_hash: null };
+    const shellVersion = toVersion(shellRaw) as Record<string, unknown>;
+    expect(Object.hasOwn(shellVersion, 'content_hash')).toBe(true);
+    expect(shellVersion.content_hash).toBeNull();
+  });
+
+  test('inline versions keep content_hash null on createVersion and omit it on getVersions', () => {
+    const inlineRaw = {
+      ...baseVersion, content_hash: segHash, compiled_truth: 'inline body', timeline: '',
+    };
+    const created = toCreatedVersion(inlineRaw) as Record<string, unknown>;
+    expect(Object.hasOwn(created, 'content_hash')).toBe(true);
+    expect(created.content_hash).toBeNull();
+    expect(created.body_storage).toBe('inline');
+
+    const listedWithBody = toVersion(inlineRaw) as Record<string, unknown>;
+    expect(Object.hasOwn(listedWithBody, 'content_hash')).toBe(false);
+    expect(Object.hasOwn(listedWithBody, 'body_storage')).toBe(false);
+
+    const { compiled_truth: _ct, timeline: _tl, ...inlineNoBodyRaw } = inlineRaw;
+    const listedNoBody = toVersion(inlineNoBodyRaw) as Record<string, unknown>;
+    expect(Object.hasOwn(listedNoBody, 'content_hash')).toBe(false);
   });
 });

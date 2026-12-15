@@ -12,6 +12,7 @@
  * repo-less brain gets it unchanged.
  */
 import { randomUUID } from 'node:crypto';
+import { requireLegacyPart5Sql } from '../legacy-part5-surface.ts';
 import type { BrainEngine, PageSnapshot } from '../engine.ts';
 import type { MaintenanceAuthority } from './prepared-maintenance.ts';
 import type { ClaimPhaseClock } from './claim-phase.ts';
@@ -81,7 +82,7 @@ const CARRY_LINKS_SQL = `WITH fresh AS (SELECT id FROM pages WHERE source_id = $
   SELECT id, (SELECT count(*)::int FROM carried) AS carried FROM fresh`;
 
 /** Frontmatter keys synthesis and its write path set on a concept (synthesize-concepts.ts, serializeMarkdown, the trust stamp); any other key keeps it hidden. */
-const SYNTHESIS_KEYS: readonly string[] = ['type', 'title', 'trust_tier', 'tier', 'mention_count', 'composite_score', 'synthesis_mode', 'member_hash',
+const SYNTHESIS_KEYS: readonly string[] = ['type', 'title', 'created', 'trust_tier', 'tier', 'mention_count', 'composite_score', 'synthesis_mode', 'member_hash',
   'synthesized_at', 'synthesized_by', 'visibility', 'unverified_claims'];
 
 const WIDER = 'its current members are all world-readable and the hidden concept was not';
@@ -304,6 +305,7 @@ export async function submitHeldConceptPurge(engine: BrainEngine, authority: Mai
  * whether a synthesis model is configured; without one a concept built from many atoms is not rebuilt.
  */
 export async function readHeldConcepts(engine: Sql, model: boolean): Promise<{ held: Array<{ source_id: string; slug: string }>; kept: RebuildKept[] }> {
+  requireLegacyPart5Sql(engine, 'readHeldConceptRows');
   // Report-only: a failed read leaves the previews without it, never the purge or the status that asked for it.
   return readHeldConceptRows(engine, model).catch((e: unknown) => {
     console.warn(`[purge] held-concept report skipped: ${e instanceof Error ? e.message : String(e)}`);

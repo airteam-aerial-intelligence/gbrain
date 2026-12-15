@@ -42,10 +42,8 @@ const SELF = 'scripts/check-orphan-modules.mjs';
 // even tests. SHRINK-ONLY: a stale entry (module became reachable or was
 // deleted) fails the guard so the list can't rot.
 const ALLOWLIST = new Map([
-  ['src/core/engine-sql/retrieval-coverage.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
   ['src/core/engine-sql/writer-status.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
   ['src/core/shared-skills/rust-publication.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
-  ['src/core/engine-sql/memory-mutation-reads.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
   ['src/core/engine-sql/projection-backlog.ts', 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry'],
   // Empty: every module is reachable from an entrypoint or a test.
 ]);
@@ -58,9 +56,15 @@ const ALLOWLIST = new Map([
 // string in a reviewer-visible edit. Modules reached from `scripts/**` carry
 // reason 'script-reachable', which the guard verifies.
 const PERMITTED_TEST_ONLY = [
-  { path: 'src/core/engine-sql/persistence-admission.ts', reason: 'held: lands ahead of its caller as a Rust engine landing part; the landing part that wires it in removes this entry' },
   { path: 'src/core/bootstrap/template-repo.ts', reason: 'script-reachable' },
   { path: 'src/core/google/provenance.ts', reason: 'held: Google provenance lister (GST-3849 PR 1) lands ahead of its callers, the per-account purge and eval suppression in the approved Google Workspace plan; the PR that wires the first caller removes this entry' },
+  { path: 'src/core/oidc/config.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/discovery.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/errors.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/grant-projection.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/index.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/jwt.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
+  { path: 'src/core/oidc/verifier.ts', reason: 'held: external OIDC library (GST-6451 PR 1) lands inert ahead of PR 2 POST /mcp and HTTP routing wiring; PR 2 removes these entries when wiring the first caller' },
   { path: 'src/eval/longmemeval/diagnostics.ts', reason: 'script-reachable' },
   { path: 'src/eval/longmemeval/evidence-brief.ts', reason: 'held: eval-only wave 1 brief builder (10x memory advantage plan A3), loaded by path from gbrain-evals eval/runner/pilot; product wiring is plan item A8, conditional on the A5 pilot' },
   { path: 'src/eval/longmemeval/evidence-packet.ts', reason: 'script-reachable' },

@@ -190,14 +190,35 @@ function factCellsDiffer(stored: ExistingPageFact, desired: FenceExtractedFact):
     || (desiredActive && timeOf(stored.valid_until) !== timeOf(desired.valid_until));
 }
 
-/** Resolve one fence row's `superseded by #N` against the page's row -> id map. */
+/** forget's marker for a supersession by a fact on another page (no `#N`): the row's stored link is the only record of the target. */
+const BARE_SUPERSEDED_MARKER = /^superseded\s*(\||$)/i;
+
+/** A struck fence row that keeps its stored link under the bare marker. */
+const keepsCrossPageLink = (f: FenceExtractedFact, stored: number | null) =>
+  stored != null && f.expired_at != null && f.superseded_by_row === undefined && BARE_SUPERSEDED_MARKER.test(f.context?.trim() ?? '');
+
+/**
+ * `chain` plus each row superseded by a fact on another page, so a row that names it (`superseded by #N`) resolves as it
+ * would to any superseded row. Such a row's next hop is off the page; -1 is no fence row number, so the walk ends there.
+ */
+function withCrossPageLinks(chain: SupersessionChain, desired: readonly FenceExtractedFact[], storedOf: (row: number) => number | null): SupersessionChain {
+  const linked = new Map(chain);
+  for (const f of desired) if (!linked.has(f.row_num) && keepsCrossPageLink(f, storedOf(f.row_num))) linked.set(f.row_num, -1);
+  return linked;
+}
+
+/**
+ * Resolve one fence row's `superseded by #N` against the page's row -> id map. A struck row whose context opens with the
+ * bare `superseded` marker keeps its `stored` link; removing the marker or the strike clears it.
+ */
 function resolveSupersession(
   desired: FenceExtractedFact,
   byRow: ReadonlyMap<number, SupersedeTarget>,
   chain: SupersessionChain,
   slug: string,
+  stored: number | null,
 ): { superseded_by: number | null; warning: string | null } {
-  if (desired.superseded_by_row === undefined) return { superseded_by: null, warning: null };
+  if (desired.superseded_by_row === undefined) return { superseded_by: keepsCrossPageLink(desired, stored) ? stored : null, warning: null };
   return resolveSupersededByRow(desired.row_num, desired.superseded_by_row, byRow.get(desired.superseded_by_row), slug, chain);
 }
 
@@ -223,17 +244,23 @@ async function syncSupersession(
   );
   const rows = new Map(current.map(r => [Number(r.row_num), r]));
   const byRow = new Map([...rows].map(([row, r]) => [row, { id: Number(r.id), struck: r.expired_at != null }]));
+  const storedOf = (rowNum: number) => { const link = rows.get(rowNum)?.superseded_by; return link == null ? null : Number(link); };
+  const links = withCrossPageLinks(chain, desired, storedOf);
   const warnings: string[] = [];
   const changed: number[] = [];
   for (const f of desired) {
     const row = rows.get(f.row_num);
     if (!row) continue;
-    const { superseded_by, warning } = resolveSupersession(f, byRow, chain, slug);
-    const differs = superseded_by !== (row.superseded_by == null ? null : Number(row.superseded_by));
+    // A plan that read the row active while a forget expired it since (a reconcile with only inserts runs without the
+    // page lock) does not judge the row's link: an active fence row is reactivated above, under the lock, before this.
+    if (f.expired_at == null && row.expired_at != null) continue;
+    const stored = storedOf(f.row_num);
+    const { superseded_by, warning } = resolveSupersession(f, byRow, links, slug, stored);
+    const differs = superseded_by !== stored;
     if (warning && (differs || inserted.has(f.row_num))) warnings.push(warning);
     if (!differs) continue;
     changed.push(f.row_num);
-    await tx.executeRaw('UPDATE facts SET superseded_by = $1 WHERE id = $2 AND source_id = $3', [superseded_by, row.id, sourceId]);
+    await tx.setFactSupersededBy(sourceId, row.id, superseded_by);
   }
   return { warnings, changed };
 }
@@ -515,10 +542,9 @@ async function planFenceReconcile(db: BrainEngine, page: PageFenceInput, slug: s
   let inSync = false;
   if (retired.length === 0 && updates.length === 0 && toInsert.length === 0) {
     const byRow = new Map([...matched].map(([row, fact]) => [row, { id: Number(fact.id), struck: fact.expired_at != null }]));
-    inSync = extracted.every(f => {
-      const stored = matched.get(f.row_num)!.superseded_by;
-      return resolveSupersession(f, byRow, chain, slug).superseded_by === (stored == null ? null : Number(stored));
-    });
+    const storedOf = (row: number) => { const raw = matched.get(row)?.superseded_by; return raw == null ? null : Number(raw); };
+    const links = withCrossPageLinks(chain, extracted, storedOf);
+    inSync = extracted.every(f => resolveSupersession(f, byRow, links, slug, storedOf(f.row_num)).superseded_by === storedOf(f.row_num));
   }
   const read: FenceRead = segmented ? fenceReadOf(segmented.blocks) : readFenceBlocks(page, 'facts');
   return { fenceRows: parsed.facts.length, read, extracted, matched, stale: retired, updates, toInsert, kept, chain, inSync };
@@ -567,29 +593,21 @@ async function writeFenceReconcile(tx: BrainEngine, sourceId: string, slug: stri
   const derivation = await deriveTrust(tx, [{ table: 'pages', sourceId, slug }], { channel: 'derive:facts_fence', projection: true });
   return withWriteTrust(tx, derivation.trust, async () => {
   for (const fact of writes.expireInPlace) {
-    await tx.executeRaw('UPDATE facts SET expired_at = COALESCE(expired_at, now()) WHERE id = $1 AND source_id = $2', [fact.id, sourceId]);
+    await tx.expireFactInPlace(sourceId, fact.id);
   }
   for (const fact of writes.detach) {
-    await tx.executeRaw(
-      `UPDATE facts SET expired_at = COALESCE(expired_at, now()), row_num = NULL
-        WHERE id = $1 AND source_id = $2`,
-      [fact.id, sourceId],
-    );
+    await tx.expireAndDetachFact(sourceId, fact.id);
   }
   for (const f of plan.updates) {
-    await tx.executeRaw(
-      `UPDATE facts SET kind = $3, visibility = $4, notability = $5, context = $6,
-          valid_from = CASE WHEN $7::timestamptz IS NULL OR valid_from = $7::timestamptz OR date_trunc('second', valid_from) = $7::timestamptz THEN valid_from ELSE $7::timestamptz END,
-          valid_until = CASE WHEN $8::boolean THEN $9::timestamptz ELSE valid_until END,
-          expired_at = CASE WHEN $10::timestamptz IS NULL THEN NULL ELSE COALESCE(expired_at, $10::timestamptz) END,
-          source = $11, confidence = $12,
-          claim_metric = $13, claim_value = $14, claim_unit = $15, claim_period = $16
-        WHERE id = $1 AND source_id = $2`,
-      [plan.matched.get(f.row_num)!.id, sourceId, f.kind ?? 'fact', f.visibility ?? 'private', f.notability ?? 'medium',
-        reconciledContext(plan.matched.get(f.row_num)!, f), f.valid_from?.toISOString() ?? null, f.expired_at == null,
-        f.valid_until?.toISOString() ?? null, f.expired_at?.toISOString() ?? null, f.source, f.confidence ?? 1.0,
-        f.claim_metric ?? null, f.claim_value ?? null, f.claim_unit ?? null, f.claim_period ?? null],
-    );
+    const matched = plan.matched.get(f.row_num)!;
+    await tx.updateFenceFactCells(sourceId, matched.id, {
+      kind: f.kind ?? 'fact', visibility: f.visibility ?? 'private', notability: f.notability ?? 'medium',
+      context: reconciledContext(matched, f), validFrom: f.valid_from?.toISOString() ?? null,
+      setValidUntil: f.expired_at == null, validUntil: f.valid_until?.toISOString() ?? null,
+      expiredAt: f.expired_at?.toISOString() ?? null, source: f.source, confidence: f.confidence ?? 1.0,
+      claimMetric: f.claim_metric ?? null, claimValue: f.claim_value ?? null,
+      claimUnit: f.claim_unit ?? null, claimPeriod: f.claim_period ?? null,
+    });
   }
   await moveKeptRows(tx, sourceId, slug, plan.kept, writes.inserts.map(f => f.row_num));
   const { inserted, allowed } = await insertReconciledFacts(tx, sourceId, slug, writes.inserts, derivation, tally);
@@ -723,8 +741,7 @@ async function expireDeletedPageFacts(tx: BrainEngine, sourceId: string, slug: s
   const generation = await publishFenceGeneration(tx, { kind: FACT_FENCE_KIND, sourceId, slug, read: stored ? readFenceBlocks(stored, 'facts') : { state: 'absent' }, items: [], originGone: true,
     retire: (await factPreimages(tx, sourceId, ids)).map(factRetireItem), writer: 'deleted_page' });
   if (generation.state !== 'published') return [];
-  return (await tx.executeRaw<{ id: number }>('UPDATE facts SET expired_at = now() WHERE source_id = $1 AND id = ANY($2::bigint[]) AND expired_at IS NULL RETURNING id',
-    [sourceId, ids])).map(r => Number(r.id));
+  return (await tx.expireFactsByIds(sourceId, ids)).map(r => Number(r.id));
 }
 
 export interface ExtractFactsOpts {

@@ -28,6 +28,7 @@ import { rangedRelationLines } from '../link-effective.ts';
 import type { TemporalBody } from '../link-temporal-apply.ts';
 import { PageRegexBudget } from '../schema-pack/redos-guard.ts';
 import { collectPlainColonSpeakerKeys, isAttendanceOriginPage, isTranscriptLikeOrigin, transcriptSectionLevelFromHeadings } from '../attendance-extraction.ts';
+import { isRetiredPageFrontmatter } from '../entities/resolve.ts';
 import type { PageType } from '../types.ts';
 import { bodyBlocks, detachedValue, segmentedPassWork, type BodyBlock, type BodyBlockOptions } from './segment-blocks.ts';
 import { commitRuns, derivationScope, keyDigest, planRuns, readRuns, runIdentity, SEGMENT_PIPELINE_VERSIONS, type DeriveRun } from './segment-derive.ts';
@@ -143,7 +144,8 @@ export async function extractSegmentedPageLinks(engine: BrainEngine, page: Segme
   opts: ExtractPageLinksOptions & BodyBlockOptions & { temporal?: boolean; onBlock?: (block: BodyBlock) => void } = {}): Promise<PageLinksResult & { temporalBody?: TemporalBody }> {
   const roleText = opts.roleText ?? await segmentedRoleText(engine, page, opts);
   let plainColonMinSpeakers = opts.plainColonMinSpeakers;
-  if (plainColonMinSpeakers === undefined && resolver.resolveAttendance
+  if (!opts.skipBodyLinks && plainColonMinSpeakers === undefined && resolver.resolveAttendance
+    && !isRetiredPageFrontmatter(page.frontmatter)
     && isAttendanceOriginPage({ type: page.type, slug: page.slug, frontmatter: page.frontmatter })) {
     const isTranscriptLike = isTranscriptLikeOrigin({ type: page.type, slug: page.slug, frontmatter: page.frontmatter });
     const speakers = new Set<string>();
@@ -159,20 +161,24 @@ export async function extractSegmentedPageLinks(engine: BrainEngine, page: Segme
   const temporalBody: TemporalBody = { lines: [], narrative: [], ranged: [] };
   let seq = 0;
   let attendanceComplete = true;
-  for await (const w of bodyWindows(engine, page, opts)) {
-    const body = await extractBodyLinks(page.slug, w.text, page.type, resolver,
-      { ...opts, frontmatter: page.frontmatter, plainColonMinSpeakers, roleText, regexBudget, window: { start: w.start, end: w.end, offset: w.offset } });
-    attendanceComplete &&= body.attendanceComplete;
-    opts.onBlock?.(w.block);
-    for (const link of body.links) {
-      const key = candidateKey(link.candidate);
-      const prior = kept.get(key);
-      if (!prior || link.pass < prior.pass || (link.pass === prior.pass && link.index < prior.index)) kept.set(key, { ...detachedValue(link), seq: seq++ });
+  if (!opts.skipBodyLinks || opts.onBlock || opts.temporal) {
+    for await (const w of bodyWindows(engine, page, opts)) {
+      if (!opts.skipBodyLinks) {
+        const body = await extractBodyLinks(page.slug, w.text, page.type, resolver,
+          { ...opts, frontmatter: page.frontmatter, plainColonMinSpeakers, roleText, regexBudget, window: { start: w.start, end: w.end, offset: w.offset } });
+        attendanceComplete &&= body.attendanceComplete;
+        for (const link of body.links) {
+          const key = candidateKey(link.candidate);
+          const prior = kept.get(key);
+          if (!prior || link.pass < prior.pass || (link.pass === prior.pass && link.index < prior.index)) kept.set(key, { ...detachedValue(link), seq: seq++ });
+        }
+      }
+      opts.onBlock?.(w.block);
+      if (!opts.temporal) continue;
+      temporalBody.lines.push(...detachedValue(datedLines(w.block.text)));
+      if (w.block.region === 'truth') temporalBody.narrative.push(...detachedValue(narrativeRefs(w.block.text)));
+      for (const line of rangedRelationLines(w.text)) if (line.start >= w.start && line.start < w.end) temporalBody.ranged.push(detachedValue({ ...line, start: line.start + w.offset }));
     }
-    if (!opts.temporal) continue;
-    temporalBody.lines.push(...detachedValue(datedLines(w.block.text)));
-    if (w.block.region === 'truth') temporalBody.narrative.push(...detachedValue(narrativeRefs(w.block.text)));
-    for (const line of rangedRelationLines(w.text)) if (line.start >= w.start && line.start < w.end) temporalBody.ranged.push(detachedValue({ ...line, start: line.start + w.offset }));
   }
   const fm = await frontmatterLinks(page.slug, page.frontmatter, page.type, resolver, opts);
   const body = [...kept.values()].sort((a, b) => a.pass - b.pass || a.index - b.index || a.seq - b.seq).map(link => link.candidate);
@@ -262,7 +268,8 @@ export async function openSegmentedLinkSession(engine: BrainEngine, page: Segmen
 
   // The chain: each run's chars, role phrases, headings and context digests, read only where no stored output holds
   // for the headings open before it.
-  const attendanceOrigin = isAttendanceOriginPage({ type: page.type, slug: page.slug, frontmatter: page.frontmatter });
+  const retiredOrigin = isRetiredPageFrontmatter(page.frontmatter);
+  const attendanceOrigin = !retiredOrigin && isAttendanceOriginPage({ type: page.type, slug: page.slug, frontmatter: page.frontmatter });
   const transcriptLike = isTranscriptLikeOrigin({ type: page.type, slug: page.slug, frontmatter: page.frontmatter });
   const info = new Map<number, RunInfo>();
   let open: Array<string | null> = [];
@@ -274,8 +281,8 @@ export async function openSegmentedLinkSession(engine: BrainEngine, page: Segmen
     into.headsOut = heads(open);
     into.head = keyDigest(head);
     into.tail = keyDigest(JSON.stringify([heads(tailHeads), tail, !shifted && run.index === 0 && run.region === 'truth']));
-    into.plainSpeakers = [...speakers];
-    into.plainSpeakersTranscriptLike = transcriptLike;
+    into.plainSpeakers = attendanceOrigin ? [...speakers] : undefined;
+    into.plainSpeakersTranscriptLike = attendanceOrigin ? transcriptLike : undefined;
     info.set(run.index, into);
     reading = null;
   };
@@ -283,11 +290,11 @@ export async function openSegmentedLinkSession(engine: BrainEngine, page: Segmen
     close();
     const output = stored.get(run.index);
     if (output && sameJson(output.headsIn, heads(open)) && (!attendanceOrigin || (Array.isArray(output.plainSpeakers) && output.plainSpeakersTranscriptLike === transcriptLike))) {
-      info.set(run.index, { chars: output.chars, roles: output.roles, headsIn: output.headsIn, headsOut: output.headsOut, head: output.head, tail: output.tail, plainSpeakers: output.plainSpeakers ?? [], plainSpeakersTranscriptLike: output.plainSpeakersTranscriptLike });
+      info.set(run.index, { chars: output.chars, roles: output.roles, headsIn: output.headsIn, headsOut: output.headsOut, head: output.head, tail: output.tail, plainSpeakers: output.plainSpeakers, plainSpeakersTranscriptLike: output.plainSpeakersTranscriptLike });
       open = [...output.headsOut];
       return false;
     }
-    reading = { run, info: { chars: 0, roles: [null, null, null], headsIn: heads(open), headsOut: [], head: '', tail: '', plainSpeakers: [], plainSpeakersTranscriptLike: transcriptLike },
+    reading = { run, info: { chars: 0, roles: [null, null, null], headsIn: heads(open), headsOut: [], head: '', tail: '', plainSpeakers: undefined, plainSpeakersTranscriptLike: undefined },
       speakers: new Set(), head: '', tail: [], tailChars: 0, tailHeads: heads(open), shifted: false };
     return true;
   }, (run, block) => {
@@ -329,7 +336,7 @@ export async function openSegmentedLinkSession(engine: BrainEngine, page: Segmen
   for (const run of scope.runs) for (const s of info.get(run.index)!.plainSpeakers ?? []) allPlainSpeakers.add(s);
   const sessionPlainColonMinSpeakers = attendanceOrigin && allPlainSpeakers.size >= 2 ? 1 : 2;
   const pageInputs = { extractor: LINK_EXTRACTOR_VERSION_TS, slug: page.slug, type: page.type,
-    attendanceOrigin, transcriptLike, plainColonMinSpeakers: sessionPlainColonMinSpeakers,
+    attendanceOrigin, ...(retiredOrigin ? { retiredOrigin } : {}), transcriptLike, plainColonMinSpeakers: sessionPlainColonMinSpeakers,
     pack: base.pack ? keyDigest(canonicalJson(base.pack)) : null,
     globalBasename: !!base.globalBasename, lineGrammar: base.lineGrammar ?? null, roleText, separator };
   // A run's windows read the last blocks of the first run in its range (with the headings open before them), every run

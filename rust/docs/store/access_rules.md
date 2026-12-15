@@ -6,7 +6,7 @@ Folder rules keep whole folders of a source to named members (`src/core/access/f
 PGLite and Postgres the applied rulebook is four tables from schema migration v283: `access_policy_state` (one row per
 source with a rulebook), `access_rules`, `access_policy_revisions` and `access_pending_coverage`. The store keeps the
 same state under key tag `z` (`crates/gbrain-store/src/access_rules.rs`). The byte after the tag names the table;
-these additive records need no format bump of their own; this build writes store format 25 (26 for a shadow store) and opens formats 1-9, 12, 13, 14, 19, 20, 25 and 26 ([format.md](format.md)).
+these additive records need no format bump of their own; this build writes native store format 25 (28 for a validated shadow store) and opens formats 1-9, 12, 13, 14, 19, 20, 25, 26, 27 and 28 with the context checks ([format.md](format.md)).
 
 | Key | Value | Table |
 | --- | --- | --- |
@@ -172,7 +172,9 @@ a Postgres server whose collation is not `C` gives the byte order PGLite and the
   `folderAccessForAll`, `appliedAccessSummary`, `isFolderRestricted` and `listAppliedPolicyRevisions` on every arm, and
   a private folder that refuses a caller its rule does not name (no rule satisfied, the folder's page hidden from
   `findPagesByTitles`). The `restrictFolder` and `seedAccessPolicy` fixtures (`test/engine-parity/harness.ts`) write
-  the state.
+  the state (on the Rust arm through the store's own rule writes, since part 6b).
+- `test/engine-parity/access-identity-direct.test.ts`: `readFolderAccess` on every arm — the rules the readers meet,
+  the pending coverage, and no rule read for an empty readers list.
 - `crates/gbrain-store/src/access_policy.rs` (unit tests): a revision number or operation id refuses a second write,
   a refused rule change leaves no rule, the restamp counts drifted pages, a page written or renamed under a rule is
   stamped in its write, page prefixes cover one page, and invalid coverage is replaced and cleared.

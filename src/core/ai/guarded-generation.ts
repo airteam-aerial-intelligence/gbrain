@@ -10,7 +10,7 @@ export function chatInvocation(operation: string, model: string, maxOutputTokens
 
 /** Each SDK attempt has its own durable hold; local calls keep SDK retries. */
 export function createGuardedGeneration(defaultMaxOutputTokens: () => number, operation = 'gateway.generate') {
-  return async function guardedGeneration<T>(model: string, transport: (opts: any) => Promise<T>, opts: any): Promise<T> {
+  return async function guardedGeneration<T>(model: string, transport: (opts: any) => Promise<T>, opts: any, ttl?: AIInvocation['cacheWriteTtl']): Promise<T> {
     if (!hasAIInvocationGuard()) {
       // Airteam fork: this branch skips invokeAI, so check the model ban here; the
       // others reach invokeAI, which refuses it as an observed `refused` call.
@@ -24,7 +24,7 @@ export function createGuardedGeneration(defaultMaxOutputTokens: () => number, op
     }
     const maxOutputTokens = opts.maxOutputTokens ?? defaultMaxOutputTokens();
     return invokeAI({ ...chatInvocation(operation, model, maxOutputTokens),
-      cacheWriteTtl: opts.providerOptions?.anthropic?.cacheControl?.ttl ?? '5m' },
+      cacheWriteTtl: ttl ?? opts.providerOptions?.anthropic?.cacheControl?.ttl ?? '5m' },
       () => transport({ ...opts, maxOutputTokens, maxRetries: 0 }), sdkInvocationUsage);
   };
 }

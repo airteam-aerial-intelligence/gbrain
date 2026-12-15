@@ -263,7 +263,7 @@ own `fix` and a link to this section:
 
 | `reason` | Cause | Next step |
 | --- | --- | --- |
-| `file_database_drift` | The file was edited outside a coordinated write, or it is older than the database copy. | Run the `fix` (a reconcile preview), then resolve and apply it as described in [Repair a file/database disagreement](#repair-a-filedatabase-disagreement). A source with `persistence.adopt_local_edits.source.<id>` on adopts a one-sided edit for `remember`, `capture` and `add_timeline_entry` instead ([file_database_drift](write-refusals.md#file_database_drift)). |
+| `file_database_drift` | The file was edited outside a coordinated write, or it is older than the database copy. | Run the `fix` (a reconcile preview), then resolve and apply it as described in [Repair a file/database disagreement](#repair-a-filedatabase-disagreement). A source with `persistence.adopt_local_edits.source.<id>` on adopts a one-sided edit for `remember`, `capture`, `add_timeline_entry` and `append_page` instead ([file_database_drift](write-refusals.md#file_database_drift)). |
 | `held_file` | Sync holds the file because it cannot import it. | Run the hold repair in `fix` (for example `gbrain repair frontmatter --source workspace`), as in [held files](repair.md#held-files). |
 | `canonical_file_missing` | The file was removed while lint ran. | Recover the file or import the deletion; reconciliation does not restore missing files. |
 | `revision_changed` | Another write published the page while lint ran. | Nothing; the next cycle lints the current revision. `fix` reads the page as it is now. |
@@ -364,8 +364,8 @@ timestamp; it does not claim that a cached row is current.
 
 | Observation | Recommended polling |
 | --- | ---: |
-| No known blocker, younger than 30 seconds | 1 second |
-| No known blocker, 30 seconds to under 2 minutes | 5 seconds |
+| No known blocker or unreleased refresh wait, younger than 30 seconds | 1 second |
+| No known blocker or unreleased refresh wait, 30 seconds to under 2 minutes | 5 seconds |
 | Ordinary contention or an earlier write | 5 seconds |
 | At least 2 minutes old, or an operator-required blocker | 30 seconds; inspect the existing owner |
 
@@ -375,6 +375,18 @@ Request age starts at durable acceptance; lease renewals do not reset it.
 `cause_unknown` is an honest lack of evidence. `waiting_on_earlier_write` never
 identifies another caller's request. Recovery, owner binding, native capability
 and pool-capacity reasons can require inspection without granting repair authority.
+
+For a `queued` receipt with `deferred.refresh_id`, poll the original request.
+When the linked refresh can be read, `deferred.refresh_state` shows its phase
+(`draining`, `fenced`, `merged`, `syncing`, `recovery_required`, `completed`,
+or `aborted`) and `deferred.refresh_released` says whether that barrier has
+lifted.
+`deferred.refresh_resumed: true` means a resume attempt was recorded, even
+if the phase stayed `syncing`. It does not guarantee success. An
+unreleased refresh can report `blocked` / `writer_busy` even after two minutes.
+That means the worktree is reserved, not that the process is alive. Compare
+phases across polls; an unchanged phase alone does not prove a stall. Release
+is not a commit, and missing refresh details do not prove release.
 
 **Say to your agent:** *“Keep the original request ID. Tell me whether this write
 is committed or needs the existing owner's inspection; don't submit a duplicate.”*
@@ -1067,12 +1079,18 @@ notice is not a refusal" and its fix is the read-only `gbrain doctor --only pers
 `gbrain config set` command stays in doctor's finding for the brain host. Write and sync receipts carry it at most once an
 hour per engine per scope (a remote client sees only the brain and its own
 principal); `gbrain sync status`, doctor and autopilot cycle output carry it
-every time. `gbrain notices mute write_capacity_low` mutes it on receipts;
-doctor still reports it. When a cap passes
+every time. `gbrain notices mute write_capacity_low` mutes it and skips the 7-day
+forecast walk on receipts, `gbrain sync status` and cycle output;
+doctor and `/metrics` still read live. When a cap passes
 `persistence.capacity.background_pause_pct` (default 80) background
 producers pause and `[gbrain notice write_capacity_backpressure]` (kind
-`degraded`) fires once when the pause starts. Every notice reads a capacity
-snapshot that refreshes at most once a minute; no write computes a forecast.
+`degraded`, never muted) still fires once when the pause starts via a
+lightweight counter-only check. Every notice reads a capacity
+snapshot that refreshes at most once a minute in-process, and one-shot CLI
+processes share it across invocations through a mode-`0600`
+`capacity-snapshot.json` file under `GBRAIN_HOME` (TTL controlled by
+`GBRAIN_CAPACITY_SHARED_TTL_MS`, default 5 minutes, `0` disables); no write
+computes a forecast.
 
 **Alerting (hosted operators).** For a cap you set, the admin `/metrics` endpoint exports
 `gbrain_write_capacity_used`, `gbrain_write_capacity_limit` and

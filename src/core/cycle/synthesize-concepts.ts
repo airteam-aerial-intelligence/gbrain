@@ -39,7 +39,7 @@ import { privatePagesFilterFragment, strictestVisibility, type Visibility } from
 import { maintenancePreflight } from '../persistence/prepared-maintenance.ts';
 import { derivedWriteThrough, reportDerivedWriteThrough } from './derived-write-through.ts';
 import { addSpellingRedirects, canonicalConceptStem, loadConceptRedirects, loadLiveConceptStems } from './concept-redirects.ts';
-import { conceptProvenanceCovers, conceptPublicationHold, stripFenceSections } from './concept-publication.ts';
+import { conceptProvenanceCovers, conceptPublicationHold, conceptPublishesDatabaseOnly, stripFenceSections } from './concept-publication.ts';
 import { conceptWriter, type ConceptWrite } from './concept-writes.ts';
 import { heldConceptRebuild, keptReason, submitHeldConceptPurge, type ConceptRebuild, type RebuildKept } from '../persistence/concept-rebuild.ts';
 import { readPhaseConfigNumber, SYNTHESIZE_CONCEPTS_BUDGET_KEY, SYNTHESIZE_CONCEPTS_DEFAULT_BUDGET_USD } from './phase-config-values.ts';
@@ -174,6 +174,11 @@ async function conceptRebuildFor(engine: BrainEngine, sourceId: string, snapshot
   const held = dryRun ? null : await heldConceptRebuild(engine, sourceId, snapshot, group.atomSlugs, group.atomRevisions, group.visibility);
   if (held && 'kept' in held) kept.push(held.kept);
   return held && 'rebuild' in held ? held.rebuild : null;
+}
+
+function resolveConceptCreated(prior: { frontmatter?: Record<string, unknown>; created_at?: Date } | null | undefined, synthesizedAt: string): string {
+  if (typeof prior?.frontmatter?.created === 'string' && prior.frontmatter.created.trim()) return prior.frontmatter.created;
+  return prior?.created_at instanceof Date ? prior.created_at.toISOString() : synthesizedAt;
 }
 
 export async function runPhaseSynthesizeConcepts(
@@ -426,7 +431,7 @@ export async function runPhaseSynthesizeConcepts(
       continue;
     }
     // #6643 (B1): a drifted concept would only add a conflict receipt per publication; checked live before any spend.
-    if (!rebuild && await driftSkips.skip(conceptSlug, existingSnapshot)) continue;
+    if (!rebuild && !conceptPublishesDatabaseOnly(conceptSlug, existingSnapshot, opts.brainDir) && await driftSkips.skip(conceptSlug, existingSnapshot)) continue;
     const held = existing && conceptPublicationHold(existing); // checked before any spend
     if (held) { publicationHeld.push({ concept: group.conceptSlug, reason: held }); continue; }
     // A page hashed by the pre-D-N3 formula (full atom bodies) whose inputs are
@@ -542,7 +547,9 @@ export async function runPhaseSynthesizeConcepts(
       // the page is chunked (+ embedded when a provider is configured) —
       // mirrors put_page's isAvailable('embedding') → noEmbed gate.
       const synthesizedAt = grandfathered ? String(existing!.frontmatter.synthesized_at ?? new Date().toISOString()) : new Date().toISOString();
+      const created = resolveConceptCreated(prior, synthesizedAt);
       const synthesized = (pageVisibility: Visibility) => ({
+        created,
         tier: group.tier,
         mention_count: group.atomTitles.length,
         composite_score: group.atomTitles.length,

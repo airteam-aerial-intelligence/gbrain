@@ -15,7 +15,7 @@ import { validateSlug, warnOncePerProcess } from '../../utils.ts';
 import { isAbortedTransaction, storeErrorCode } from '../store-errors.ts';
 import type { StoreBrain } from '../store.ts';
 import { refuseMember, storeCall, takeOptions, type StoreMember } from './common.ts';
-import { storePagePolicy } from './private-provenance.ts';
+import { refuseUnmodelledLineage, storePagePolicy } from './private-provenance.ts';
 
 type AliasRef = { slug: string; source_id: string };
 type SlugAliasMatch = { canonical_slug: string; source_id: string; matches: number };
@@ -45,9 +45,8 @@ export const updateSlug: StoreMember<[oldSlug: string, newSlug: string, opts?: {
   const slug = validateSlug(newSlug);
   const o = takeOptions('updateSlug', opts, ['sourceId']);
   const sourceId = o.sourceId as string | undefined;
-  // A segmented page is refused (the store answers `invalid_state` before it writes): the SQL engines version it as a
-  // reference to its live body generation before the move, which the Rust store does not keep (see createVersion). A
-  // transaction left rollback-only rejects with its own `invalid_state`, which passes through.
+  // The store snapshots the live segmented generation before the move. It refuses a NULL body with no
+  // generation behind it; a rollback-only transaction's `invalid_state` passes through unchanged.
   return storeCall({ member: 'updateSlug', slug: oldSlug, sourceId }, () => brain.updateSlug(oldSlug, slug, sourceId ?? null)
     .catch((error: unknown) => {
       if (storeErrorCode(error) === 'invalid_state' && !isAbortedTransaction(error)) refuseMember('updateSlug', 'a segmented page');
@@ -72,7 +71,8 @@ export const resolveAliases: StoreMember<[aliasNorms: string[], opts?: PageReadS
   const o = takeOptions('resolveAliases', opts, ['sourceId', 'sourceIds'], ['requireSafeChunks', 'excludePrivate', ...ALIAS_HOP_KEYS]);
   if (aliasNorms.length === 0) return new Map();
   // `excludePrivate` is the page policy `readAliases` adds for the page an alias names and for a title that shadows one.
-  const excludePrivate = storePagePolicy('resolveAliases', opts?.excludePrivate);
+  const excludePrivate = await storePagePolicy(brain, 'resolveAliases', opts?.excludePrivate);
+  await refuseUnmodelledLineage(brain, 'resolveAliases', excludePrivate);
   const rows: Array<[string, AliasRef[]]> = await storeCall({ member: 'resolveAliases', sourceId: o.sourceId as string | undefined }, () =>
     brain.resolveAliases(aliasNorms, excludePrivate ? { ...o, excludePrivate } : o));
   return new Map(rows);
@@ -100,8 +100,12 @@ export const aliasCanonicalRefs: StoreMember<[refs: AliasRef[], policy?: PageRea
     if (refs.length === 0) return [];
     if (policy?.minTrust) refuseMember('aliasCanonicalRefs', 'option minTrust');
     if (policy?.suppressFlagged) refuseMember('aliasCanonicalRefs', 'option suppressFlagged');
+    if (Array.isArray(policy?.sourceIds) && policy.sourceIds.length === 0) {
+      refuseMember('aliasCanonicalRefs', 'an explicit empty sourceIds scope: the store cannot represent it without widening to sourceId or every source', 'empty_source_scope');
+    }
     const sourceIds = policy?.sourceIds?.length ? [...policy.sourceIds] : policy?.sourceId ? [policy.sourceId] : null;
-    const excludePrivate = storePagePolicy('aliasCanonicalRefs', policy?.excludePrivate);
+    const excludePrivate = await storePagePolicy(brain, 'aliasCanonicalRefs', policy?.excludePrivate);
+    await refuseUnmodelledLineage(brain, 'aliasCanonicalRefs', excludePrivate);
     return storeCall({ member: 'aliasCanonicalRefs' }, () => brain.aliasCanonicalRefs({
       refs: refs.map((r) => ({ slug: r.slug, source_id: r.source_id })),
       source_ids: sourceIds,
@@ -109,3 +113,8 @@ export const aliasCanonicalRefs: StoreMember<[refs: AliasRef[], policy?: PageRea
       exclude_private: excludePrivate ?? null,
     }));
   };
+
+export const recordRenameAlias: StoreMember<[sourceId: string, oldSlug: string, newSlug: string], void> = async (brain, sourceId, oldSlug, newSlug) => {
+  if (oldSlug === newSlug) return;
+  await storeCall({ member: 'recordRenameAlias', sourceId }, () => brain.recordRenameAlias(sourceId, oldSlug, newSlug));
+};

@@ -6,7 +6,7 @@ import { gitDurabilityPolicy } from './git-durability-policy.ts';
 import type { WorktreeBinding } from './ownership.ts';
 import { OperationError, opError } from '../ops/contract.ts';
 import { readFix } from '../ops/op-fix.ts';
-import { adoptedBy, type GitCommitNote } from './effect-model.ts';
+import { adoptedBy, sameGitHeadPin, type GitCommitNote, type GitHeadPin } from './effect-model.ts';
 import { persistenceHome } from './identity.ts';
 import { nativeFileTarget } from './native-file-target.ts';
 import { gitChildEnv, literalPathspecs } from '../git-env.ts';
@@ -306,9 +306,108 @@ export function commitMessageArgs(paragraphs: string[], dir: string | (() => str
  * #9227: `commits` receives, for each requested path this call committed, the commit's oid, which the Git effect
  * records in its outcome so a receipt read later can name it.
  */
+const gitPinMismatch = (path: string, why: string) => opError('git_target_changed',
+  `HEAD moved away from the prepared baseline for ${path}, so the Git effect did not commit over it.`,
+  `${why} Inspect git status and gbrain sources writer status --json on the brain host; the database copy stays intact and the effect is parked rather than overwriting Git.`,
+  { detail: 'head_pin_mismatch', fix: effectStatusFix });
+
+/**
+ * GST-5715 (Loop 3 #1): read exact non-recursive tree entries for `paths` at `commit` (relative to `root`).
+ * Uses plain `ls-tree --full-name -z` (no `-r`, no `-d`) so nested blobs print as `<mode> blob <oid>` and
+ * directory collisions print as `040000 tree <oid>`, never mistaken for absent.
+ */
+async function readExactTreeEntries(session: GitSession, commit: string | null, prefix: string, paths: string[]): Promise<Map<string, { mode: string; type: string; oid: string }> | null> {
+  if (!commit || !paths.length) return new Map();
+  const out = await git(session, ['ls-tree', '--full-name', '-z', commit, '--', ...literalPathspecs(paths)]);
+  if (out.code !== 0) return null;
+  const map = new Map<string, { mode: string; type: string; oid: string }>();
+  for (const rec of out.stdout.split('\0').filter(Boolean)) {
+    const tab = rec.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode = '', type = '', oid = ''] = rec.slice(0, tab).split(' ');
+    const full = rec.slice(tab + 1);
+    const local = full.startsWith(prefix) ? full.slice(prefix.length) : full;
+    if (mode && type && oid) map.set(local, { mode, type, oid });
+  }
+  return map;
+}
+
+function pinMatchesTreeEntry(pin: GitHeadPin, entry: { mode: string; type: string; oid: string } | undefined): boolean {
+  if (pin.mode === 'absent') return entry === undefined;
+  if (!entry || entry.type !== 'blob') return false;
+  const normMode = /^100[0-7]{3}$/.test(entry.mode) ? (parseInt(entry.mode, 8) & 0o100 ? '100755' : '100644') : entry.mode;
+  return normMode === pin.mode && entry.oid === pin.head_blob_before;
+}
+
+export async function captureGitHeadPins(
+  root: string,
+  relativePaths: readonly string[],
+  signal?: AbortSignal,
+): Promise<Record<string, GitHeadPin> | null> {
+  const paths = [...new Set(relativePaths)].filter(Boolean);
+  if (!paths.length) return {};
+  return withSession(root, signal, undefined, false, async session => {
+    const prefix = (await git(session, ['rev-parse', '--show-prefix'])).stdout.replace(/\n$/, '');
+    const baseline = await git(session, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    const baselineSha = baseline.code === 0 ? baseline.stdout.trim() : null;
+    let treeEntries: Map<string, { mode: string; type: string; oid: string }> | null = null;
+    if (baselineSha !== null) {
+      treeEntries = await readExactTreeEntries(session, baselineSha, prefix, paths);
+    } else {
+      const sym = await git(session, ['symbolic-ref', '--quiet', 'HEAD']);
+      const symRef = sym.code === 0 ? sym.stdout.trim() : '';
+      if (symRef) {
+        const exists = await git(session, ['show-ref', '--exists', '--', symRef]);
+        if (exists.code === 2) treeEntries = new Map();
+      }
+    }
+    if (!treeEntries) return null;
+    const pins: Record<string, GitHeadPin> = {};
+    for (const p of paths) {
+      const entry = treeEntries.get(p);
+      if (!entry) {
+        pins[p] = { mode: 'absent', head_blob_before: 'absent' };
+      } else if (entry.type === 'blob') {
+        const mode: '100644' | '100755' = /^100[0-7]{3}$/.test(entry.mode)
+          ? (parseInt(entry.mode, 8) & 0o100 ? '100755' : '100644')
+          : '100644';
+        pins[p] = { mode, head_blob_before: entry.oid };
+      } else {
+        return null;
+      }
+    }
+    return pins;
+  // silent-read-ok: null is the fail-closed signal that refuses skill-bundle publication when Git HEAD is unreadable
+  }).catch(() => null);
+}
+
+/**
+ * #10357: reads the SHA-256 hash of `relativePath` at `HEAD` (or `null` when absent at `HEAD`, `undefined` if `HEAD` is
+ * unborn or unreadable). Used to confirm whether an unexplained working-tree mismatch is already durable in `HEAD`.
+ */
+export async function gitHeadFileHash(
+  root: string,
+  relativePath: string,
+  signal?: AbortSignal,
+): Promise<string | null | undefined> {
+  return withSession(root, signal, undefined, false, async session => {
+    const prefix = (await git(session, ['rev-parse', '--show-prefix'])).stdout.replace(/\n$/, '');
+    const baseline = await git(session, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+    if (baseline.code !== 0) return undefined;
+    const treeEntries = await readExactTreeEntries(session, baseline.stdout.trim(), prefix, [relativePath]);
+    if (!treeEntries) return undefined;
+    const entry = treeEntries.get(relativePath);
+    if (!entry) return null;
+    if (entry.type !== 'blob') return undefined;
+    const bytes = await gitBytes(session, ['cat-file', 'blob', entry.oid]);
+    return bytes ? createHash('sha256').update(bytes).digest('hex') : undefined;
+  // silent-read-ok: undefined keeps working-tree mismatches fail-closed when Git HEAD cannot be verified
+  }).catch(() => undefined);
+}
+
 export async function commitGitTargets(root: string, relativePaths: string[], signal?: AbortSignal,
   notes?: ReadonlyMap<string, GitCommitNote>, owner?: GitEffectOwner, expected?: ReadonlyMap<string, string | null>,
-  commits?: Map<string, string>): Promise<Map<string, GitOutcome | OperationError>> {
+  commits?: Map<string, string>, headPins?: ReadonlyMap<string, GitHeadPin | 'conflict'>, atomic = false): Promise<Map<string, GitOutcome | OperationError>> {
   const results = new Map<string, GitOutcome | OperationError>();
   await withSession(root, signal, owner, true, async session => {
     // One ls-files, one status, one add and one diff for the group; targets
@@ -330,8 +429,100 @@ export async function commitGitTargets(root: string, relativePaths: string[], si
     const prefix = paths.length ? (await git(session, ['rev-parse', '--show-prefix'])).stdout.replace(/\n$/, '') : '';
     // GST-2552: the HEAD the group stages against; a commit landing after it that touches a target wins over the staged blob.
     const baseline = paths.length ? await git(session, ['rev-parse', '--verify', '--quiet', 'HEAD']) : null;
+    const baselineSha = baseline?.code === 0 ? baseline.stdout.trim() : null;
+    // GST-5715 (Loop 3 #1): verify pre-publication Git HEAD baseline pins BEFORE staging or returning unchanged.
+    const normalizedPins = new Map<string, GitHeadPin | 'conflict'>();
+    if (headPins?.size) {
+      for (const [requested, path] of normalized) {
+        const pin = headPins.get(requested);
+        if (pin === undefined) continue;
+        const prev = normalizedPins.get(path);
+        if (prev === undefined) normalizedPins.set(path, pin);
+        else if (prev === 'conflict' || pin === 'conflict' || !sameGitHeadPin(prev, pin)) normalizedPins.set(path, 'conflict');
+      }
+    }
+    const pinFailed = new Set<string>();
+    let pinnedTreeEntries: Map<string, { mode: string; type: string; oid: string }> | null = null;
+    let pinnedObjectFormat = 'sha1';
+    let pinnedFileModeTrusted = true;
+    if (normalizedPins.size) {
+      const pinnedPaths = [...normalizedPins.keys()];
+      let unbornHead = false;
+      if (baselineSha === null && baseline !== null) {
+        const sym = await git(session, ['symbolic-ref', '--quiet', 'HEAD']);
+        const symRef = sym.code === 0 ? sym.stdout.trim() : '';
+        if (symRef) {
+          const exists = await git(session, ['show-ref', '--exists', '--', symRef]);
+          unbornHead = exists.code === 2;
+        }
+      }
+      const [treeEntries, fmt, fm] = await Promise.all([
+        baselineSha !== null ? readExactTreeEntries(session, baselineSha, prefix, pinnedPaths) : (unbornHead ? Promise.resolve(new Map<string, { mode: string; type: string; oid: string }>()) : Promise.resolve(null)),
+        git(session, ['rev-parse', '--show-object-format']),
+        git(session, ['config', '--type=bool', '--default=true', 'core.fileMode']),
+      ]);
+      pinnedTreeEntries = treeEntries;
+      pinnedObjectFormat = fmt.code === 0 ? fmt.stdout.trim() : 'sha1';
+      const fileModeTrusted = fm.stdout.trim() !== 'false';
+      pinnedFileModeTrusted = fileModeTrusted;
+      for (const [requested, path] of normalized) {
+        const pin = normalizedPins.get(path);
+        if (!pin) continue;
+        if (pin === 'conflict') {
+          results.set(requested, gitPinMismatch(path, 'Conflicting pre-publication HEAD pins reached the same Git batch.'));
+          pinFailed.add(path);
+          continue;
+        }
+        if (!treeEntries) {
+          results.set(requested, gitPinMismatch(path, 'Could not read HEAD tree entry to verify the pre-publication baseline pin.'));
+          pinFailed.add(path);
+          continue;
+        }
+        const entry = treeEntries.get(path);
+        if (pinMatchesTreeEntry(pin, entry)) continue;
+        // Allow already-landed exact after-state (local commit landed before DB ack or push) to settle/push without false park.
+        const wantedHash = expected?.get(requested);
+        const fullPath = join(root, path);
+        const alreadyLanded = wantedHash === null
+          ? (!entry && !existsSync(fullPath))
+          : (typeof wantedHash === 'string' && wantedHash.length > 0 && entry?.type === 'blob' && existsSync(fullPath)
+            && fileDigests(fullPath, pinnedObjectFormat) === `${wantedHash} ${entry.oid}`
+            && (!fileModeTrusted || ((statSync(fullPath).mode & 0o111) !== 0) === (entry.mode === '100755')));
+        if (!alreadyLanded) {
+          results.set(requested, gitPinMismatch(path, 'Another commit modified this path in HEAD after publication prepared its baseline.'));
+          pinFailed.add(path);
+        }
+      }
+    }
     const indexBefore = await indexSnapshot(session, paths);
     session.undoStaging = () => restoreIndex(session, prefix, paths, indexBefore);
+    // GST-5715 (p3/outside-voice#3): refuse to overwrite uncoordinated staged index edits on pinned paths.
+    if (normalizedPins.size && pinnedTreeEntries) {
+      for (const [requested, path] of normalized) {
+        if (!normalizedPins.has(path) || pinFailed.has(path)) continue;
+        const idxEntry = indexBefore.entries.get(`${prefix}${path}`);
+        const headEntry = pinnedTreeEntries.get(path);
+        const expectedIdx = headEntry && headEntry.type === 'blob' ? `${headEntry.mode} ${headEntry.oid} 0` : undefined;
+        if (idxEntry === expectedIdx) continue;
+        const wantedHash = expected?.get(requested);
+        const fullPath = join(root, path);
+        const idxParts = idxEntry?.split(' ');
+        const expectedMode = pinnedFileModeTrusted
+          ? (existsSync(fullPath) && (statSync(fullPath).mode & 0o111) !== 0 ? '100755' : '100644')
+          : (headEntry?.type === 'blob' ? headEntry.mode : '100644');
+        const matchesPlanned = wantedHash === null
+          ? (idxEntry === undefined && !existsSync(fullPath))
+          : (idxParts?.length === 3 && idxParts[2] === '0'
+            && idxParts[0] === expectedMode
+            && typeof wantedHash === 'string' && wantedHash.length > 0 && existsSync(fullPath)
+            && fileDigests(fullPath, pinnedObjectFormat) === `${wantedHash} ${idxParts[1]}`);
+        if (!matchesPlanned) {
+          results.set(requested, gitPinMismatch(path, 'The Git index contains staged changes that differ from the prepared HEAD baseline.'));
+          pinFailed.add(path);
+        }
+      }
+    }
+    if (atomic && (pinFailed.size > 0 || results.size > 0)) return;
     const tracked = new Set((await list(['ls-files', '-z'])).split('\0').filter(Boolean));
     const dirty = new Set((await list(['status', '--porcelain', '-z', '--no-renames', '--untracked-files=all'])).split('\0').filter(Boolean)
       .map(entry => entry.slice(3)).map(path => path.startsWith(prefix) ? path.slice(prefix.length) : path));
@@ -339,9 +530,9 @@ export async function commitGitTargets(root: string, relativePaths: string[], si
     const staged: string[] = [];
     // #6665: a tracked path absent on disk is staged as a removal without trusting status, which can
     // still list a delete-pending file on Windows (core.fscache), so status said clean and nothing was committed.
-    const removed = new Set(paths.filter(path => tracked.has(path) && !existsSync(join(root, path))));
+    const removed = new Set(paths.filter(path => !pinFailed.has(path) && tracked.has(path) && !existsSync(join(root, path))));
     for (const [requested, path] of normalized) {
-      if (removed.has(path)) continue;
+      if (pinFailed.has(path) || removed.has(path)) continue;
       if (!tracked.has(path) && !(existsSync(join(root, path)) && dirty.has(path))) {
         try {
           const target = await stageTarget(session, requested);
@@ -404,6 +595,10 @@ export async function commitGitTargets(root: string, relativePaths: string[], si
         else results.set(requested, { git: 'unchanged' });
       }
     }
+    if (atomic && [...results.values()].some(v => v instanceof OperationError)) {
+      await restoreIndex(session, prefix, paths, indexBefore);
+      return;
+    }
     if (!changed.length) return;
     // Only these paths are committed; unrelated staged paths stay staged. After a lost
     // database acknowledgment the same HEAD/file state is an exact no-op.
@@ -418,11 +613,16 @@ export async function commitGitTargets(root: string, relativePaths: string[], si
     mkdirSync(persistenceHome(), { recursive: true, mode: 0o700 });
     const scratch = mkdtempSync(join(persistenceHome(), 'effect-commit-'));
     let commit: EffectCommit;
+    const commitPins = new Map<string, GitHeadPin>();
+    for (const p of commitPaths) {
+      const pin = normalizedPins.get(p);
+      if (pin && pin !== 'conflict') commitPins.set(p, pin);
+    }
     try {
       commit = await effectCommit(session, root, prefix, scratch, commitPaths, wanted, commitMessage(commitPaths, noted).map(stripspace).filter(Boolean), noted,
-        baseline?.code === 0 ? baseline.stdout.trim() : null);
+        baselineSha, commitPins);
     } finally { rmSync(scratch, { recursive: true, force: true }); }
-    const { sha, moved, superseded, foreign } = commit;
+    const { sha, moved, superseded, foreign, pinMismatched } = commit;
     // A moved path's index entry another writer replaced stays theirs; one this effect still staged goes back to HEAD's, so
     // no later commit from the index reverts the other commit (a retry stages the file again). Only the rest is restored.
     if (!sha) await restoreIndex(session, prefix, paths.filter(path => !moved.includes(path)), indexBefore);
@@ -433,7 +633,9 @@ export async function commitGitTargets(root: string, relativePaths: string[], si
       : gitFailure('Cannot commit the canonical Git target.',
         `git commit failed for ${commitPaths.length} file(s); a missing Git identity (user.name, user.email) in that checkout is one cause to check.`);
     for (const c of changed) {
-      const result = reset && superseded.includes(c.path) ? { git: 'superseded', reason: 'committed_by_another_writer' } : outcome;
+      const result = pinMismatched.includes(c.path)
+        ? gitPinMismatch(c.path, 'HEAD changed away from the prepared baseline during ref update.')
+        : reset && superseded.includes(c.path) ? { git: 'superseded', reason: 'committed_by_another_writer' } : outcome;
       results.set(c.requested, result);
       if (sha && result === outcome) commits?.set(c.requested, sha);
     }
@@ -519,12 +721,13 @@ export function stripspace(paragraph: string): string {
  * stays the parent, so the other commit stays) and the path is `moved`. A path the other commit changed whose file no
  * longer holds the staged bytes was superseded by it, and the next sync imports its version; the rest fail and retry.
  */
-interface EffectCommit { sha: string | null; moved: string[]; superseded: string[]; foreign: string[] }
+interface EffectCommit { sha: string | null; moved: string[]; superseded: string[]; foreign: string[]; pinMismatched: string[] }
 export const effectSeams: { beforeUpdateRef?: (root: string, attempt: number) => Promise<void> | void } = {};
 
 async function effectCommit(session: GitSession, root: string, prefix: string, scratch: string, paths: string[],
-  wanted: ReadonlyMap<string, string | null>, paragraphs: string[], noted: ReadonlyMap<string, GitCommitNote>, baseline: string | null): Promise<EffectCommit> {
-  const failed: EffectCommit = { sha: null, moved: [], superseded: [], foreign: [] };
+  wanted: ReadonlyMap<string, string | null>, paragraphs: string[], noted: ReadonlyMap<string, GitCommitNote>, baseline: string | null,
+  headPins?: ReadonlyMap<string, GitHeadPin>): Promise<EffectCommit> {
+  const failed: EffectCommit = { sha: null, moved: [], superseded: [], foreign: [], pinMismatched: [] };
   const indexed = async () => {
     const listed = await git(session, ['ls-files', '-s', '-z', '--', ...literalPathspecs(paths)]);
     return listed.code !== 0 ? null : new Map(listed.stdout.split('\0').filter(Boolean).map(entry => {
@@ -546,7 +749,7 @@ async function effectCommit(session: GitSession, root: string, prefix: string, s
   const base = await committed(baseline);
   if (!base) return failed;
   const reset = paths.filter(path => { const record = staged.get(path); return (record && `${record.mode} blob ${record.oid}`) === base.get(path); });
-  if (reset.length) return { sha: null, moved: reset, superseded: [], foreign: reset };
+  if (reset.length) return { sha: null, moved: reset, superseded: [], foreign: reset, pinMismatched: [] };
   const entry = (record?: { mode: string; oid: string; stage: string }) => record && `${record.mode} ${record.oid} ${record.stage}`;
   // Whether the file still holds what the effect staged: its recorded sha256 when known (clean filters change the blob id).
   const holds = (path: string) => {
@@ -578,7 +781,23 @@ async function effectCommit(session: GitSession, root: string, prefix: string, s
       };
       const foreign = paths.filter(path => entry(index.get(path)) !== entry(staged.get(path)));
       const moved = paths.filter(path => foreign.includes(path) || committedAway(path));
-      if (moved.length) return { sha: null, moved, superseded: moved.filter(path => committedAway(path) && !holds(path)), foreign };
+      // GST-5715 (Loop 3 #1): reverify every pinned path against the moved HEAD on ref-CAS retry.
+      let pinMismatched: string[] = [];
+      if (headPins?.size) {
+        const pinnedNow = await readExactTreeEntries(session, head, prefix, [...headPins.keys()]);
+        if (!pinnedNow) return failed;
+        pinMismatched = [...headPins.entries()].filter(([path, pin]) => {
+          const cur = pinnedNow.get(path);
+          if (pinMatchesTreeEntry(pin, cur)) return false;
+          const rec = staged.get(path);
+          const exactStaged = rec ? (cur?.type === 'blob' && cur.mode === rec.mode && cur.oid === rec.oid) : !cur;
+          return !exactStaged;
+        }).map(([path]) => path);
+      }
+      if (moved.length || pinMismatched.length) {
+        const allMoved = [...new Set([...moved, ...pinMismatched])];
+        return { sha: null, moved: allMoved, superseded: moved.filter(path => !pinMismatched.includes(path) && committedAway(path) && !holds(path)), foreign, pinMismatched };
+      }
     }
     await recordIntentAsync(root, { writer: 'effect', head_before: head, message: paragraphs.join('\n\n') });
     // update-index reads --cacheinfo paths from the toplevel and --force-remove paths from the working directory (root).
@@ -601,7 +820,7 @@ async function effectCommit(session: GitSession, root: string, prefix: string, s
     if (updated.code === 0) {
       const detached = await git(session, ['maintenance', 'run', '--auto', '--quiet', '--detach']).catch(() => null);
       if (detached?.code === 129) await git(session, ['maintenance', 'run', '--auto', '--quiet']).catch(() => undefined);
-      return { sha: created, moved: [], superseded: [], foreign: [] };
+      return { sha: created, moved: [], superseded: [], foreign: [], pinMismatched: [] };
     }
     if (attempt) return failed;
   }
@@ -826,10 +1045,11 @@ export const DURABILITY_NOT_ENABLED = { git: 'skipped', reason: 'durability_not_
  */
 export async function publishGitEffect(root: string, relativePath: string, signal?: AbortSignal,
   hardened?: boolean, note?: GitCommitNote, binding?: Pick<WorktreeBinding, 'git_durability'> | null, owner?: GitEffectOwner,
-  expectedHash?: string | null, commits?: Map<string, string>): Promise<Record<string, unknown>> {
+  expectedHash?: string | null, commits?: Map<string, string>, headPin?: GitHeadPin): Promise<Record<string, unknown>> {
   if (!(hardened ?? (await gitDurabilityPolicy(binding, root)).durable)) return { ...DURABILITY_NOT_ENABLED };
   const outcome = (await commitGitTargets(root, [relativePath], signal, note ? new Map([[relativePath, note]]) : undefined, owner,
-    expectedHash === undefined ? undefined : new Map([[relativePath, expectedHash]]), commits)).get(relativePath)!;
+    expectedHash === undefined ? undefined : new Map([[relativePath, expectedHash]]), commits,
+    headPin ? new Map([[relativePath, headPin]]) : undefined)).get(relativePath)!;
   if (outcome instanceof OperationError) throw outcome;
   if (outcome.reason === 'target_absent' && !(await gitRootAhead(root, signal))) return outcome;
   const pushed = await pushGitRoot(root, signal);

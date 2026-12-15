@@ -38,6 +38,8 @@ SETUP
   integrations [subcommand]          Manage integration recipes (senses + reflexes)
   telemetry [status|show|off|anonymous|community|forget|pulse]
                                      Opt-in usage telemetry: off unless you say yes; show prints what is sent
+  usage [summary|sessions|session|timeseries|cache-health|runs|status|ingest|import-alphaclaw|import-claude-code]
+                                     Box-local multi-harness usage, spend, and prompt-cache ledger (~/.gbrain/usage.sqlite)
 
 MEMORY (facts agents recall; MEMORY_VERBS v1)
   remember "<fact>" --entity <slug>  Save a fact the user stated, with --provenance; world-visible
@@ -136,6 +138,7 @@ TOOLS
         [--budget N] [--check]       file (claude-code | codex | openclaw)
   decide <status|probe|enable|...>   System One decision support (Jev); every slot off by default
   apple-contacts <write|status>      Change Apple Contacts through GBrain Helper; writes off by default
+  works <feeds|add|import|list|...>  Manage first-party published works catalog (alias: published-works)
   memory-proposals list|show|approve|deny  QM's proposed timeline entries and links awaiting your decision
   policy init|show|allow|ask|deny|edit|accept|check  When agents may send, spend, delete or sign up for you (advisory)
   ledger [add|confirm|digest]        What your agents did outside the brain, with evidence and totals
@@ -228,6 +231,7 @@ ADMIN
                                      certification, local usage stats + TTHW
   storage status [--repo <path>]     Storage tier status and health
         [--json]                     (git-tracked vs supabase-only)
+  relay <serve|listen|token|grant|session|attach|worker|webhook|mailbox|canary>  Standalone isolated MCP relay surfaces (v1 & v2)
   serve                              MCP server (stdio)
     --surface verbs|core|starter|full  Tool surface: 7 memory verbs, 25-tool core
                                      memory profile (<5K tokens), starter, or full

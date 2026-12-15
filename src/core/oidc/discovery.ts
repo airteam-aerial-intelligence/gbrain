@@ -1,123 +1,227 @@
-/**
- * Issuer discovery and signing keys for external OIDC (docs/mcp/EXTERNAL_OIDC.md). The discovery document must name
- * exactly the configured issuer and https endpoints. Keys are cached; a token naming an unknown `kid` refetches the
- * key set (key rotation), at most once per MIN_REFETCH_MS so a stream of forged kids cannot hammer the IdP.
- */
-import type { Jwk } from './jwt.ts';
+import {
+  OIDC_MAX_RESPONSE_BYTES,
+  oidcPinnedHttpsGet,
+  type OidcHttpsFetchFn,
+  type OidcHttpsFetchOptions,
+  type OidcHttpsFetchResponse,
+} from '../net-guard.ts';
+import { oidcHttpsUrl, type OidcConfig } from './config.ts';
+import { OidcConfigError, OidcProviderUnavailableError } from './errors.ts';
+import { compileJwkSigningKey, decodeJsonObject, keyMatchesAlg, type CompiledSigningKey } from './jwt.ts';
 
-export interface FetchedJson { status: number; body: unknown }
-/** The one network seam: a JSON GET (tests inject a stub; nothing here talks to the network without it). */
-export type FetchJson = (url: string, headers?: Record<string, string>) => Promise<FetchedJson>;
+export { OIDC_MAX_RESPONSE_BYTES };
+export type { OidcHttpsFetchFn, OidcHttpsFetchOptions, OidcHttpsFetchResponse };
 
-export interface OidcMetadata {
-  issuer: string;
-  jwks_uri: string;
-  authorization_endpoint?: string;
-  token_endpoint?: string;
-  userinfo_endpoint?: string;
-  revocation_endpoint?: string;
-  registration_endpoint?: string;
-  [key: string]: unknown;
+export const META_TTL_MS = 3_600_000;
+export const JWKS_TTL_MS = 600_000;
+export const MIN_REFETCH_MS = 30_000;
+export const MAX_STALE_KEYS_MS = 3_600_000;
+export const MAX_RAW_JWKS_ENTRIES = 256;
+export const MAX_COMPILED_KEYS = 64;
+
+export interface OidcDiscoveryMetadata {
+  readonly issuer: string;
+  readonly jwksUri: string;
+  readonly userinfoEndpoint: string | null;
 }
 
-const METADATA_TTL_MS = 60 * 60 * 1000;
-const KEYS_TTL_MS = 10 * 60 * 1000;
-export const MIN_REFETCH_MS = 30 * 1000;
-const MAX_BODY_BYTES = 512 * 1024;
-
-/** Default FetchJson: https only, no redirects, 10 s timeout, body capped. */
-export const defaultFetchJson: FetchJson = async (url, headers) => {
-  if (!url.startsWith('https://')) throw new Error(`refusing non-https URL ${url}`);
-  const res = await fetch(url, { headers: { Accept: 'application/json', ...headers }, redirect: 'error', signal: AbortSignal.timeout(10_000) });
-  const text = await res.text();
-  if (text.length > MAX_BODY_BYTES) throw new Error(`response from ${url} is larger than ${MAX_BODY_BYTES} bytes`);
-  let body: unknown = null;
-  try { body = text ? JSON.parse(text) : null; } catch { body = null; }
-  return { status: res.status, body };
-};
-
-function httpsEndpoint(meta: Record<string, unknown>, field: string, required: boolean): void {
-  const v = meta[field];
-  if (v === undefined || v === null) {
-    if (required) throw new Error(`discovery document has no ${field}`);
-    return;
-  }
-  if (typeof v !== 'string' || !v.startsWith('https://')) throw new Error(`discovery ${field} must be an https URL`);
+export interface OidcDiscoveryOptions {
+  config: OidcConfig;
+  fetchHttps?: OidcHttpsFetchFn;
+  now?: () => number;
+  onDiagnostic?: (msg: string) => void;
 }
 
-export class OidcDiscovery {
-  private meta: { value: OidcMetadata; at: number } | null = null;
-  private metaInflight: Promise<OidcMetadata> | null = null;
-  private keys: { value: Jwk[]; at: number } | null = null;
-  private keysInflight: Promise<Jwk[]> | null = null;
+export function oidcJsonResponse(
+  response: OidcHttpsFetchResponse, onDiagnostic?: (msg: string) => void, opts?: { allowJwkSet?: boolean },
+): Record<string, unknown> | null {
+  const types = Object.entries(response.headers).filter(([name]) => name.toLowerCase() === 'content-type');
+  if (types.length !== 1 || response.body.length > OIDC_MAX_RESPONSE_BYTES) return null;
+  const type = types[0][1].trim();
+  if (/^application\/jwt(?:\s*;|$)/i.test(type)) onDiagnostic?.('Expected application/json; provider returned application/jwt');
+  const pattern = opts?.allowJwkSet
+    ? /^application\/(?:json|jwk-set\+json)(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?$/i
+    : /^application\/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?$/i;
+  if (!pattern.test(type)) return null;
+  return decodeJsonObject(response.body);
+}
 
-  constructor(private readonly issuer: string, private readonly fetchJson: FetchJson = defaultFetchJson, private readonly now: () => number = Date.now) {}
+function failure(): OidcConfigError {
+  return new OidcConfigError('oidc_invalid_provider', 'Invalid external identity provider response');
+}
 
-  /** The issuer's metadata: OIDC discovery first, then RFC 8414 (path-inserted for an issuer with a path). */
-  async metadata(): Promise<OidcMetadata> {
-    if (this.meta && this.now() - this.meta.at < METADATA_TTL_MS) return this.meta.value;
-    this.metaInflight ??= this.loadMetadata().finally(() => { this.metaInflight = null; });
-    return this.metaInflight;
+const transientCodes = new Set([
+  'request_timeout', 'socket_error', 'connect_failed', 'dns_lookup_failed', 'dns_timeout', 'dns_no_records', 'truncated_response',
+]);
+
+function transportError(error: unknown): OidcConfigError | OidcProviderUnavailableError {
+  if (error instanceof OidcProviderUnavailableError) return error;
+  const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+  if (!(error instanceof OidcConfigError) && typeof code === 'string' && transientCodes.has(code)) {
+    return new OidcProviderUnavailableError();
+  }
+  return new OidcConfigError('oidc_transport_rejected', 'External identity provider request rejected');
+}
+
+class Backoff {
+  private attempts = 0;
+  private retryAt = 0;
+  private error?: OidcConfigError | OidcProviderUnavailableError;
+
+  check(now: number): void {
+    if (this.error && now < this.retryAt) throw this.error;
   }
 
-  private async loadMetadata(): Promise<OidcMetadata> {
-    const base = this.issuer.replace(/\/+$/, '');
-    const url = new URL(this.issuer);
-    const path = url.pathname.replace(/\/+$/, '');
-    const candidates = [`${base}/.well-known/openid-configuration`, `${url.origin}/.well-known/oauth-authorization-server${path}`];
-    let lastError: unknown = null;
-    for (const candidate of candidates) {
-      try {
-        const { status, body } = await this.fetchJson(candidate);
-        if (status !== 200 || !body || typeof body !== 'object' || Array.isArray(body)) { lastError = new Error(`${candidate} answered ${status}`); continue; }
-        const meta = body as Record<string, unknown>;
-        // OIDC Discovery 4.3 / RFC 8414 3.3: the document must name exactly the issuer it was fetched for.
-        if (meta.issuer !== this.issuer) throw new Error(`discovery issuer ${JSON.stringify(meta.issuer)} does not match the configured issuer ${this.issuer}`);
-        httpsEndpoint(meta, 'jwks_uri', true);
-        for (const f of ['authorization_endpoint', 'token_endpoint', 'userinfo_endpoint', 'revocation_endpoint']) httpsEndpoint(meta, f, false);
-        const value = meta as OidcMetadata;
-        this.meta = { value, at: this.now() };
-        return value;
-      } catch (e) {
-        if (e instanceof Error && /does not match|must be an https|has no jwks_uri/.test(e.message)) throw e;
-        lastError = e;
-      }
+  record(now: number, error: unknown): never {
+    this.retryAt = now + [2_000, 4_000, 8_000, 30_000][Math.min(this.attempts++, 3)];
+    this.error = error instanceof OidcConfigError || error instanceof OidcProviderUnavailableError ? error : failure();
+    throw this.error;
+  }
+
+  reset(): void {
+    this.attempts = 0;
+    this.error = undefined;
+  }
+}
+
+type Keys = readonly CompiledSigningKey[];
+
+class KeyState {
+  readonly backoff = new Backoff();
+  snapshot?: { keys: Keys; fetchedAt: number };
+  keysInflight?: Promise<Keys>;
+  lastAttempt = -Infinity;
+
+  constructor(readonly issuer: string, readonly jwksUri: string) {}
+}
+
+export class OidcDiscoveryCache {
+  private readonly now: () => number;
+  private readonly fetchHttps: OidcHttpsFetchFn;
+  private readonly metaBackoff = new Backoff();
+  private meta?: { value: OidcDiscoveryMetadata; fetchedAt: number };
+  private metaInflight?: Promise<OidcDiscoveryMetadata>;
+  private keyState?: KeyState;
+
+  constructor(private readonly opts: OidcDiscoveryOptions) {
+    this.now = opts.now ?? Date.now;
+    this.fetchHttps = opts.fetchHttps ?? oidcPinnedHttpsGet;
+  }
+
+  private async fetch(url: string, accept = 'application/json'): Promise<OidcHttpsFetchResponse> {
+    try {
+      return await this.fetchHttps({
+        url, headers: { Accept: accept }, timeoutMs: 10_000,
+        maxResponseBytes: OIDC_MAX_RESPONSE_BYTES, allowedPrivateCidrs: this.opts.config.allowedPrivateCidrs,
+      });
+    } catch (error) {
+      throw transportError(error);
     }
-    throw new Error(`cannot load the issuer's discovery document: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
   }
 
-  private async loadKeys(): Promise<Jwk[]> {
-    const { jwks_uri } = await this.metadata();
-    const { status, body } = await this.fetchJson(jwks_uri);
-    const keys = status === 200 && body && typeof body === 'object' ? (body as { keys?: unknown }).keys : undefined;
-    if (!Array.isArray(keys)) throw new Error(`${jwks_uri} answered ${status} without a key set`);
-    const value = keys.filter((k): k is Jwk => !!k && typeof k === 'object' && !Array.isArray(k));
-    this.keys = { value, at: this.now() };
+  private document(response: OidcHttpsFetchResponse, allowJwkSet = false): Record<string, unknown> {
+    if (response.statusCode === 429 || (response.statusCode >= 500 && response.statusCode < 600)) {
+      throw new OidcProviderUnavailableError();
+    }
+    if (response.statusCode !== 200) throw failure();
+    const body = oidcJsonResponse(response, this.opts.onDiagnostic, { allowJwkSet });
+    if (!body) throw failure();
+    return body;
+  }
+
+  private endpoint(value: unknown, pinOrigin: boolean): string {
+    if (typeof value !== 'string') throw failure();
+    const url = oidcHttpsUrl(value, 'discovery endpoint');
+    const { issuerOrigin, allowedEndpointOrigins } = this.opts.config;
+    if (pinOrigin && url.origin !== issuerOrigin && !allowedEndpointOrigins.includes(url.origin)) {
+      throw new OidcConfigError('oidc_endpoint_origin', 'External identity provider endpoint origin not allowed');
+    }
     return value;
   }
 
-  private async keySet(force: boolean): Promise<Jwk[]> {
-    const fresh = this.keys && this.now() - this.keys.at < KEYS_TTL_MS;
-    const mayRefetch = !this.keys || this.now() - this.keys.at >= MIN_REFETCH_MS;
-    if (this.keys && (fresh && !force || !mayRefetch)) return this.keys.value;
-    this.keysInflight ??= this.loadKeys().finally(() => { this.keysInflight = null; });
+  private async loadMetadata(): Promise<OidcDiscoveryMetadata> {
+    const config = this.opts.config;
+    let response = await this.fetch(`${config.discoveryBase}/.well-known/openid-configuration`);
+    if ([404, 405, 501].includes(response.statusCode)) {
+      response = await this.fetch(`${config.issuerOrigin}/.well-known/oauth-authorization-server${config.issuerPath}`);
+    }
+    const body = this.document(response);
+    if (body.issuer !== config.issuer) throw new OidcConfigError('oidc_issuer_mismatch', 'External issuer mismatch');
+    const jwksUri = this.endpoint(body.jwks_uri, config.allowedPrivateCidrs.length > 0);
+    const userinfoEndpoint = config.groupsFrom !== 'userinfo'
+      ? null : this.endpoint(body.userinfo_endpoint, true);
+    const value = Object.freeze({ issuer: config.issuer, jwksUri, userinfoEndpoint });
+    if (this.keyState?.issuer !== value.issuer || this.keyState.jwksUri !== value.jwksUri) {
+      this.keyState = new KeyState(value.issuer, value.jwksUri);
+    }
+    this.meta = { value, fetchedAt: this.now() };
+    this.metaBackoff.reset();
+    return value;
+  }
+
+  async getMetadata(opts: { force?: boolean } = {}): Promise<OidcDiscoveryMetadata> {
+    if (this.metaInflight) return this.metaInflight;
+    const now = this.now();
+    if (!opts.force && this.meta && now - this.meta.fetchedAt < META_TTL_MS) return this.meta.value;
+    this.metaBackoff.check(now);
+    this.metaInflight = this.loadMetadata().catch(error => {
+      if (!(error instanceof OidcProviderUnavailableError)) {
+        this.meta = undefined;
+        this.keyState = undefined;
+      }
+      return this.metaBackoff.record(this.now(), error);
+    }).finally(() => { this.metaInflight = undefined; });
+    return this.metaInflight;
+  }
+
+  private async loadKeys(state: KeyState): Promise<Keys> {
+    const body = this.document(await this.fetch(state.jwksUri, 'application/jwk-set+json, application/json'), true);
+    if (!Array.isArray(body.keys)) throw failure();
+    const keys: CompiledSigningKey[] = [];
+    for (const raw of body.keys.slice(0, MAX_RAW_JWKS_ENTRIES)) {
+      const key = compileJwkSigningKey(raw);
+      if (!key || !this.opts.config.algorithms.some(alg => keyMatchesAlg(key, alg))) continue;
+      keys.push(Object.freeze(key));
+      if (keys.length === MAX_COMPILED_KEYS) break;
+    }
+    if (!keys.length) throw failure();
+    if (state !== this.keyState) throw new OidcProviderUnavailableError();
+    state.snapshot = { keys: Object.freeze(keys), fetchedAt: this.now() };
+    state.backoff.reset();
+    return keys;
+  }
+
+  async getSigningKeys(opts: { forceRefetchForUnknownKid?: boolean } = {}): Promise<Keys> {
     try {
-      return await this.keysInflight;
-    } catch (e) {
-      // An unreachable IdP must not lock out tokens signed by keys we already hold; with none held it fails closed.
-      if (this.keys) { this.keys.at = this.now(); return this.keys.value; }
-      throw e;
+      const meta = await this.getMetadata();
+      const state = this.keyState;
+      if (!state || state.issuer !== meta.issuer || state.jwksUri !== meta.jwksUri) throw failure();
+      const now = this.now();
+      if (!opts.forceRefetchForUnknownKid && state.snapshot && now - state.snapshot.fetchedAt < JWKS_TTL_MS) {
+        return state.snapshot.keys;
+      }
+      if (state.keysInflight) return await state.keysInflight;
+      const force = opts.forceRefetchForUnknownKid && now - state.lastAttempt >= MIN_REFETCH_MS;
+      if (!force && state.snapshot && now - state.snapshot.fetchedAt < JWKS_TTL_MS) return state.snapshot.keys;
+      state.backoff.check(now);
+      state.lastAttempt = now;
+      state.keysInflight = this.loadKeys(state).catch(error => {
+        if (!force && !(error instanceof OidcProviderUnavailableError)) state.snapshot = undefined;
+        return state.backoff.record(this.now(), error);
+      }).finally(() => { state.keysInflight = undefined; });
+      return await state.keysInflight;
+    } catch (error) {
+      const snapshot = this.keyState?.snapshot;
+      if (error instanceof OidcProviderUnavailableError && snapshot && this.now() - snapshot.fetchedAt <= MAX_STALE_KEYS_MS) {
+        return snapshot.keys;
+      }
+      throw error;
     }
   }
 
-  /**
-   * The keys that may verify a token with this `kid` (all keys when the token names none). An unknown kid refetches
-   * the key set once (rotation), rate-limited by MIN_REFETCH_MS.
-   */
-  async candidateKeys(kid: string | undefined): Promise<Jwk[]> {
-    const pick = (keys: Jwk[]) => kid === undefined ? keys : keys.filter(k => k.kid === kid);
-    const found = pick(await this.keySet(false));
-    if (found.length || kid === undefined) return found;
-    return pick(await this.keySet(true));
+  async warmStartup(): Promise<OidcDiscoveryMetadata> {
+    const metadata = await this.getMetadata();
+    await this.getSigningKeys();
+    return metadata;
   }
 }

@@ -43,13 +43,21 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { canonicalLookup, priceAtPromptSize } from '../model-pricing.ts';
-import { overrideFor, priceFor, type PricingOverrides } from '../budget/reservation-cost.ts';
+import { priceChatUsage, uncachedTokens, type CacheWriteTtl } from '../budget/chat-pricing.ts';
+import { overrideFor, type PricingOverrides } from '../budget/reservation-cost.ts';
 import { embeddedEngineInScope } from '../engine-scope.ts';
 import { engineKey } from '../engine-key.ts';
 import { installUsageObservability } from './usage-observability.ts';
 
-export interface ChatUsageRecord {
+interface ChatTokenDetails {
+  uncached_input_tokens?: number;
+  cache_write_5m_tokens?: number;
+  cache_write_1h_tokens?: number;
+  cache_write_ttl?: CacheWriteTtl;
+  unknown_usage?: boolean;
+}
+
+export interface ChatUsageRecord extends ChatTokenDetails {
   /** "provider:modelId" of the model that actually answered. */
   model: string;
   /** Recipe/provider id when known (e.g. 'anthropic'). */
@@ -188,27 +196,14 @@ export function setChatUsageSink(sink: ChatUsageSink | null): void {
  */
 export function estimateChatCostUsd(
   model: string,
-  usage: {
-    input_tokens: number;
-    output_tokens: number;
-    cache_read_tokens?: number;
-    cache_write_tokens?: number;
-  },
+  usage: ChatTokenDetails & { input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_write_tokens?: number; overrides?: PricingOverrides },
+  overrides = usage.overrides,
 ): number | null {
-  const row = canonicalLookup(model);
-  if (!row) return null;
-  const cacheRead = usage.cache_read_tokens ?? 0;
-  const cacheWrite = usage.cache_write_tokens ?? 0;
-  // #6448 item 1: the prompt size that selects a long-prompt tier is the
-  // whole prompt — uncached input plus both cache buckets.
-  const p = priceAtPromptSize(row, usage.input_tokens + cacheRead + cacheWrite);
-  return (
-    (usage.input_tokens * p.input +
-      usage.output_tokens * p.output +
-      cacheRead * (p.cache_read ?? p.input) +
-      cacheWrite * (p.cache_write ?? p.input)) /
-    1_000_000
-  );
+  if (usage.unknown_usage) return null;
+  return priceChatUsage({ modelId: model, uncachedInputTokens: usage.uncached_input_tokens ?? usage.input_tokens,
+    outputTokens: usage.output_tokens, cacheReadTokens: usage.cache_read_tokens, cacheWriteTokens: usage.cache_write_tokens,
+    cacheWrite5mTokens: usage.cache_write_5m_tokens, cacheWrite1hTokens: usage.cache_write_1h_tokens,
+    cacheWriteTtl: usage.cache_write_ttl, overrides });
 }
 
 /**
@@ -244,7 +239,7 @@ export function recordChatUsage(input: {
   phase?: string;
   /** The call's known cost (a batch answer, billed at the batch rate), over the table price. */
   cost_usd?: number;
-  usage: {
+  usage: ChatTokenDetails & {
     input_tokens: number;
     output_tokens: number;
     cache_read_tokens?: number;
@@ -256,14 +251,13 @@ export function recordChatUsage(input: {
   meter.calls++;
   if (meter.cost_usd === undefined) return;
   try {
-    const { input_tokens, output_tokens, cache_read_tokens = 0, cache_write_tokens = 0 } = input.usage;
-    const uncached = Math.max(0, input_tokens - cache_read_tokens - cache_write_tokens);
     // Airteam fork: rows come from recordProviderCall; this feeds the meter only. A known call cost (batch rate) wins.
-    const cost_usd = input.cost_usd ?? estimateChatCostUsd(input.model, { ...input.usage, input_tokens: uncached });
-    const price = priceFor(input.model, 'chat', meter.pricing_overrides);
-    const meterCost = input.cost_usd !== undefined ? input.cost_usd : price === null ? null
-      : price.source === 'table' && cost_usd !== null ? cost_usd
-      : (input_tokens * price.pricing.input + output_tokens * price.pricing.output) / 1_000_000;
+    const usage = input.usage;
+    const uncached = usage.uncached_input_tokens ?? uncachedTokens(usage.input_tokens, {
+      cacheReadTokens: usage.cache_read_tokens, cacheWriteTokens: usage.cache_write_tokens,
+      cacheWrite5mTokens: usage.cache_write_5m_tokens, cacheWrite1hTokens: usage.cache_write_1h_tokens });
+    const tokens = { ...usage, uncached_input_tokens: uncached };
+    const meterCost = usage.unknown_usage ? null : input.cost_usd ?? estimateChatCostUsd(input.model, tokens, meter.pricing_overrides);
     if (meterCost === null) meter.unpriced_calls = (meter.unpriced_calls ?? 0) + 1;
     else meter.cost_usd = (meter.cost_usd ?? 0) + meterCost;
   } catch {
@@ -315,9 +309,12 @@ export function makeEngineChatUsageSink(engine: {
   };
   const pending = new Set<Promise<void>>();
   const write = async (record: ChatUsageRecord): Promise<void> => {
-    const override = overrideFor(record.model, await pricingOverrides());
-    const r = override
-      ? { ...record, cost_usd: (record.input_tokens * override.input + record.output_tokens * override.output) / 1_000_000 }
+    const overrides = await pricingOverrides();
+    const uncached = record.uncached_input_tokens ?? uncachedTokens(record.input_tokens, {
+      cacheReadTokens: record.cache_read_tokens, cacheWriteTokens: record.cache_write_tokens,
+      cacheWrite5mTokens: record.cache_write_5m_tokens, cacheWrite1hTokens: record.cache_write_1h_tokens });
+    const r = record.unknown_usage ? { ...record, cost_usd: null } : overrideFor(record.model, overrides)
+      ? { ...record, cost_usd: estimateChatCostUsd(record.model, { ...record, uncached_input_tokens: uncached }, overrides) }
       : record;
     const base = [
       r.model,

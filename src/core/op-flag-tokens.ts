@@ -19,6 +19,13 @@ import type { OperationMeta } from './ops/contract.ts';
 export const isBooleanLiteral = (tok: string | undefined): boolean =>
   tok === 'true' || tok === 'false';
 
+export function hasDryRunFlag(args: readonly string[]): boolean {
+  return args.some((arg, i) => {
+    const flag = /^--dry[-_]?run(?:=(.*))?$/is.exec(arg);
+    return flag !== null && (flag[1] ?? args[i + 1]) !== 'false';
+  });
+}
+
 /**
  * #5700: the ONE definition of "a flag this command knows" — an op-contract
  * param, one of the CLI-locals parseOpArgs/findUnknownOpFlag handle by name
@@ -46,6 +53,7 @@ export const isKnownOpFlag = (op: OperationMeta, tok: string | undefined): boole
   if (raw === 'json' || raw === 'dry_run' || raw === 'source' || raw === 'explain' || raw === 'help') {
     return true;
   }
+  if (op.name === 'edit_page' && (raw === 'edits_file' || raw === 'section_file')) return true;
   if (op.params[raw]) return true;
   if (raw.startsWith('no_') && op.params[raw.slice(3)]?.type === 'boolean') return true;
   return false;

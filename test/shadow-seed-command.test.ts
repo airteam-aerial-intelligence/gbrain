@@ -12,7 +12,7 @@
  * Not covered elsewhere: test/shadow-seed.test.ts covers the finished, budget and reseed paths; test/shadow-seed-cli.test.ts
  * runs the real executable; test/shadow-seed-pieces.test.ts drives the piece runner as a library.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -303,7 +303,7 @@ describe('stops', () => {
   });
 
   for (const withFormat of [true, false]) {
-    withAddon(`a partial store an older build wrote is refused as incompatible_build and keeps every byte${withFormat ? '' : ', also with no FORMAT file'}`, async () => {
+    withAddon(`a partial seed without verified text rules refuses and keeps every byte${withFormat ? '' : ', also with no FORMAT file'}`, async () => {
       await inHome(async (dir, run) => {
         // A partial seed of this build: Ctrl-C after the first import call leaves a progress file beside the store.
         let fire: (() => void) | null = null;
@@ -328,9 +328,8 @@ describe('stops', () => {
         if (format) expect(readFileSync(join(store, 'FORMAT')).equals(format)).toBe(true);
         else expect(existsSync(join(store, 'FORMAT'))).toBe(false);
         const doc = JSON.parse(r.out);
-        expect(doc.error).toMatchObject({ code: 'seed_progress_mismatch', reason: 'incompatible_build' });
-        expect(doc.seed).toMatchObject({ store_format: 7, build_format: 25 }); // the store's records and this build's native number
-        expect(r.code).toBe(exitCodeForCode('seed_progress_mismatch', 'incompatible_build'));
+        expect(doc.error).toMatchObject({ code: 'seed_progress_mismatch', reason: 'fingerprint_context_missing' });
+        expect(r.code).toBe(exitCodeForCode('seed_progress_mismatch', 'fingerprint_context_missing'));
         expect(r.errLines.at(-1)).toContain('--restart');
       });
     });
@@ -356,7 +355,7 @@ describe('stops', () => {
       expect(restarted.code).toBe(0);
       expect(restarted.err).toContain('--restart deleted the partial Rust store');
       expect(readSeedRecord(dir)).not.toBeNull();
-      expect(JSON.parse(readFileSync(join(store, 'FORMAT'), 'utf8')).format_version).toBe(26);
+      expect(JSON.parse(readFileSync(join(store, 'FORMAT'), 'utf8')).format_version).toBe(28);
     });
   });
 
@@ -396,19 +395,24 @@ describe('stops', () => {
 describe('the budget covers sizing', () => {
   withAddon('a budget used up while the brain is being sized stops before the next count, and says no run can copy a row', async () => {
     let counted = 0;
+    let nowMs = 1_000;
     await inHome(async (dir, run) => {
-      const r = await run(['seed', '--json', '--budget-minutes', '0.001']);
-      expect(r.code).toBe(1);
-      const doc = JSON.parse(r.out);
-      expect(doc.error).toMatchObject({ code: 'seed_budget', reason: 'no_progress' });
-      expect(doc.error.suggestion).toStartWith('The budget ended before the brain was sized. Raise the budget');
-      expect(counted).toBe(1);
-      expect(existsSync(join(dir, 'store'))).toBe(false);
+      const clock = spyOn(performance, 'now').mockImplementation(() => nowMs);
+      try {
+        const r = await run(['seed', '--json', '--budget-minutes', '0.001']);
+        expect(r.code).toBe(1);
+        const doc = JSON.parse(r.out);
+        expect(doc.error).toMatchObject({ code: 'seed_budget', reason: 'no_progress' });
+        expect(doc.error.suggestion).toStartWith('The budget ended before the brain was sized. Raise the budget');
+        expect(counted).toBe(1);
+        expect(existsSync(join(dir, 'store'))).toBe(false);
+      } finally {
+        clock.mockRestore();
+      }
     }, () => view(primary, sql => {
       if (!/SELECT count\(\*\)::bigint AS n FROM/.test(sql)) return undefined;
       counted++;
-      const until = performance.now() + 120; // the first count outlasts the 60 ms budget
-      while (performance.now() < until) { /* a slow count */ }
+      nowMs += 120; // the first count outlasts the 60 ms budget without racing wall-clock setup
       return undefined;
     }));
   });

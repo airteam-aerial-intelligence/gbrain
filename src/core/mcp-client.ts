@@ -213,6 +213,8 @@ export function extractToolErrorDetail(message: string): RemoteMcpErrorDetail {
     if (typeof envelope.why === 'string') detail.why = envelope.why;
     if (envelope.fix && typeof envelope.fix === 'object' && !Array.isArray(envelope.fix)) detail.fix = envelope.fix as Record<string, unknown>;
     if (Array.isArray(envelope.notices)) detail.notices = envelope.notices.filter(n => n && typeof n === 'object') as Array<Record<string, unknown>>;
+    if (typeof envelope.retryable === 'boolean') detail.retryable = envelope.retryable;
+    if (envelope.not_admitted === true) detail.not_admitted = true;
     if (envelope.contract_version === 1) detail.contract_version = 1;
     if (isWriteReceipt(envelope.write_request)) detail.write_request = publicWriteReceipt(envelope.write_request);
     if (isWriteErrorCode(envelope.write_error)) detail.write_error = envelope.write_error;
@@ -806,6 +808,8 @@ export interface UploadPageOptions {
   retries?: number;
   /** commit_page_upload's wait_ms. */
   wait_ms?: number;
+  /** commit_page_upload's content_origin. */
+  content_origin?: string;
   /** begin_page_upload's reply when the caller already began the session (with this body's total_bytes and sha256). */
   begun?: Record<string, unknown>;
 }
@@ -883,5 +887,9 @@ export async function uploadPageBody(call: UploadToolCall, begin: Record<string,
     if (!transient(error) && code !== 'idempotency_conflict') await call('abort_page_upload', { upload_id: uploadId }).catch(() => undefined);
     throw error;
   }
-  return retry(() => call('commit_page_upload', { upload_id: uploadId, ...(opts.wait_ms !== undefined ? { wait_ms: opts.wait_ms } : {}) }));
+  return retry(() => call('commit_page_upload', {
+    upload_id: uploadId,
+    ...(opts.wait_ms !== undefined ? { wait_ms: opts.wait_ms } : {}),
+    ...(opts.content_origin !== undefined ? { content_origin: opts.content_origin } : {}),
+  }));
 }

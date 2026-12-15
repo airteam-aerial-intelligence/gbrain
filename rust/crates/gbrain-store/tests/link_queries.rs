@@ -5,6 +5,7 @@
 mod common;
 
 use common::TempDir;
+use gbrain_store::error::STORE_CORRUPT;
 use gbrain_store::link_queries::{
     ChainHopOptions, DerivedItem, FanoutOptions, GraphScope, LinkSourcesOptions, OrphanOptions,
     PageRef, RemoveBySourceOptions,
@@ -13,12 +14,13 @@ use gbrain_store::links::{AddLinkOptions, LinkScope};
 use gbrain_store::pages::{PageInput, PutPageOptions};
 use gbrain_store::redb_kv::RedbKv;
 use gbrain_store::sources::SourceInput;
-use gbrain_store::{OpenOptions, Store, SystemEnv};
+use gbrain_store::{Kv, OpenOptions, Store, SystemEnv, keys};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
 struct Brain {
     _dir: TempDir,
+    kv: Arc<RedbKv>,
     store: Store,
 }
 
@@ -26,8 +28,13 @@ impl Brain {
     fn new(name: &str) -> Self {
         let dir = TempDir::new(name);
         let kv = Arc::new(RedbKv::open_path(&dir.path().join("records.redb")).unwrap());
-        let store = Store::open_kv(kv, Arc::new(SystemEnv), OpenOptions::default()).unwrap();
-        Brain { _dir: dir, store }
+        let store =
+            Store::open_kv(kv.clone(), Arc::new(SystemEnv), OpenOptions::default()).unwrap();
+        Brain {
+            _dir: dir,
+            kv,
+            store,
+        }
     }
 
     fn source(&self, id: &str) {
@@ -332,6 +339,200 @@ fn replace_derived_links_accepts_meeting_and_transcript_attendance_origins_only(
 }
 
 #[test]
+fn retired_attendance_origins_refuse_forward_and_reversed_rows_without_persisting_a_batch() {
+    let b = Brain::new("lq-retired-attendance");
+    let (_, person_rev) = b.page("people/alice-example", "default", "person");
+    b.page("notes/good-target", "default", "note");
+    let inc = b.incarnation("default");
+    let put = |slug: &str, frontmatter: Value| -> String {
+        let input: PageInput = serde_json::from_value(json!({
+            "type": "meeting", "title": slug, "compiled_truth": "Attendees: Alice Example",
+            "frontmatter": frontmatter,
+        }))
+        .unwrap();
+        let options: PutPageOptions =
+            serde_json::from_value(json!({"sourceId": "default", "index": false})).unwrap();
+        b.store.put_page(slug, &input, &options).unwrap()["knowledge_revision"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let item = |origin: &str, revision: &str, reversed: bool| -> DerivedItem {
+        let (from_slug, to_slug) = if reversed {
+            ("people/alice-example", origin)
+        } else {
+            (origin, "people/alice-example")
+        };
+        serde_json::from_value(json!({
+            "origin": {"slug": origin, "sourceId": "default", "expectedRevision": revision, "sourceIncarnation": inc},
+            "producers": ["markdown"],
+            "rows": [{
+                "from_slug": from_slug, "to_slug": to_slug, "from_source_id": "default", "to_source_id": "default",
+                "link_type": "attended", "link_source": "markdown", "origin_slug": origin, "origin_source_id": "default",
+            }],
+            "expectedEndpoints": [{"slug": "people/alice-example", "sourceId": "default", "revision": person_rev}],
+        }))
+        .unwrap()
+    };
+    let good = |origin: &str, revision: &str| {
+        derived(origin, revision, &inc, &[("notes/good-target", "cites")])
+    };
+
+    for (name, frontmatter, reversed, should_refuse) in [
+        (
+            "canonical-false-forward",
+            json!({"canonical": false}),
+            false,
+            true,
+        ),
+        (
+            "canonical-no-forward",
+            json!({"canonical": "No"}),
+            false,
+            true,
+        ),
+        (
+            "superseded-by-reversed",
+            json!({"superseded_by": "meetings/live"}),
+            true,
+            true,
+        ),
+        (
+            "merged-into-reversed",
+            json!({"merged_into": "meetings/live"}),
+            true,
+            true,
+        ),
+        (
+            "status-alias-forward",
+            json!({"status": "historical-retired-alias"}),
+            false,
+            true,
+        ),
+        (
+            "status-redirect-reversed",
+            json!({"status": "Redirected to meetings/live"}),
+            true,
+            true,
+        ),
+        (
+            "status-unicode-i-alias-forward",
+            json!({"status": "\u{0130}alias"}),
+            false,
+            true,
+        ),
+        (
+            "status-unicode-k-alias-reversed",
+            json!({"status": "\u{212A}alias"}),
+            true,
+            true,
+        ),
+        (
+            "status-unicode-i-within-word-live",
+            json!({"status": "al\u{0130}as"}),
+            false,
+            false,
+        ),
+        (
+            "status-unicode-k-within-word-live",
+            json!({"status": "al\u{212A}as"}),
+            true,
+            false,
+        ),
+        (
+            "canonical-boolean-false-forward",
+            json!({"canonical": false}),
+            false,
+            true,
+        ),
+        (
+            "canonical-array-live",
+            json!({"canonical": [false]}),
+            true,
+            false,
+        ),
+        (
+            "superseded-by-number-forward",
+            json!({"superseded_by": 0}),
+            false,
+            true,
+        ),
+        (
+            "merged-into-object-reversed",
+            json!({"merged_into": {}}),
+            true,
+            true,
+        ),
+        (
+            "status-array-alias-forward",
+            json!({"status": ["alias"]}),
+            false,
+            true,
+        ),
+        ("status-null-live", json!({"status": null}), true, false),
+        (
+            "status-boundary-live",
+            json!({"status": "redirects"}),
+            false,
+            false,
+        ),
+        (
+            "space-only-merged-live",
+            json!({"merged_into": "   "}),
+            true,
+            false,
+        ),
+    ] {
+        let retired = format!("meetings/{name}");
+        let good_origin = format!("notes/{name}");
+        let retired_rev = put(&retired, frontmatter);
+        let (_, good_rev) = b.page(&good_origin, "default", "note");
+        let result = b.store.replace_derived_links(&[
+            good(&good_origin, &good_rev),
+            item(&retired, &retired_rev, reversed),
+        ]);
+        if should_refuse {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.message,
+                "attendance_retired: Canonical attendance requires a live non-retired origin",
+                "{name}"
+            );
+            assert!(
+                b.out(&retired).is_empty(),
+                "{name}: rejected attendance persisted"
+            );
+            assert!(
+                b.out(&good_origin).is_empty(),
+                "{name}: prior batch item persisted"
+            );
+        } else {
+            assert_eq!(
+                result.unwrap(),
+                vec![json!({"created": 1, "removed": 0}); 2],
+                "{name}"
+            );
+            let persisted_from = if reversed {
+                "people/alice-example"
+            } else {
+                &retired
+            };
+            let persisted_to = if reversed {
+                &retired
+            } else {
+                "people/alice-example"
+            };
+            assert!(
+                b.out(persisted_from)
+                    .iter()
+                    .any(|row| row.contains(&format!(">{persisted_to}:attended:"))),
+                "{name}: live attendance was refused"
+            );
+        }
+    }
+}
+
+#[test]
 fn remove_by_pages_and_source_and_list_link_sources() {
     let b = Brain::new("lq-sources");
     b.source("other");
@@ -485,6 +686,76 @@ fn relational_fanout_walks_typed_edges() {
         )
         .unwrap();
     assert!(scoped.is_empty());
+}
+
+/// A page record whose id key is gone (an old or damaged store) is a corrupt record, not a program
+/// bug: the walk refuses with `store_corrupt` instead of panicking.
+#[test]
+fn relational_fanout_refuses_a_seed_whose_id_key_is_missing() {
+    let b = Brain::new("lq-fanout-dangling");
+    let (seed, _) = b.page("seed", "default", "note");
+    b.page("inv-a", "default", "note");
+    b.link("seed", "inv-a", "invested_in", "markdown");
+
+    let mut tx = b.kv.begin_write().unwrap();
+    tx.delete(&keys::page_id(seed)).unwrap();
+    tx.commit().unwrap();
+
+    let options = FanoutOptions {
+        link_types: Some(vec!["invested_in".into()]),
+        direction: Some("out".into()),
+        depth: 1,
+        limit: 50,
+        ..FanoutOptions::default()
+    };
+    let error = b
+        .store
+        .relational_fanout(&["seed".into()], &options)
+        .expect_err("a seed page with no id key is refused");
+    assert_eq!(error.code, STORE_CORRUPT);
+    assert!(
+        error.message.contains(&format!("id {seed}")),
+        "the message names the seed id {seed}: {}",
+        error.message
+    );
+}
+
+/// An id key that points at a record key nothing holds is also a corrupt store, but the id key is
+/// there: the refusal must not say it is missing.
+#[test]
+fn relational_fanout_refuses_a_seed_whose_id_key_points_at_no_record() {
+    let b = Brain::new("lq-fanout-unresolved");
+    let (seed, _) = b.page("seed", "default", "note");
+    b.page("inv-a", "default", "note");
+    b.link("seed", "inv-a", "invested_in", "markdown");
+
+    let mut tx = b.kv.begin_write().unwrap();
+    tx.put(&keys::page_id(seed), b"no-such-page-record-key")
+        .unwrap();
+    tx.commit().unwrap();
+
+    let options = FanoutOptions {
+        link_types: Some(vec!["invested_in".into()]),
+        direction: Some("out".into()),
+        depth: 1,
+        limit: 50,
+        ..FanoutOptions::default()
+    };
+    let error = b
+        .store
+        .relational_fanout(&["seed".into()], &options)
+        .expect_err("a seed page whose id key points at no record is refused");
+    assert_eq!(error.code, STORE_CORRUPT);
+    assert!(
+        error.message.contains(&format!("id {seed}")),
+        "the message names the seed id {seed}: {}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("missing its id key"),
+        "the id key exists, so the message must not say it is missing: {}",
+        error.message
+    );
 }
 
 #[test]
@@ -944,16 +1215,16 @@ fn long_page_sizes_count_served_bodies_in_characters_and_bytes() {
     assert_eq!(
         sizes(true, default_scope.clone()),
         json!([
-            { "id": euro, "chars": 2 + 21 + 2, "bytes": 2 + 21 + 4 },
             { "id": spaces, "chars": 5, "bytes": 6 },
+            { "id": euro, "chars": 2 + 21 + 2, "bytes": 2 + 21 + 4 },
             { "id": nbsp, "chars": 21 + 1, "bytes": 21 + 2 },
         ])
     );
     assert_eq!(
         sizes(false, default_scope),
         json!([
-            { "id": euro, "chars": 2, "bytes": 2 + 4 },
             { "id": spaces, "chars": 5, "bytes": 6 + 3 },
+            { "id": euro, "chars": 2, "bytes": 2 + 4 },
             { "id": nbsp, "chars": 0, "bytes": 2 },
         ])
     );
