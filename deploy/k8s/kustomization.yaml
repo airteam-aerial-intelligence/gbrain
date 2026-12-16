@@ -22,4 +22,4 @@ resources:
   - gbrain-slack-sync.yaml
 images:
   - name: ghcr.io/airteam-aerial-intelligence/gbrain
-    newTag: v0.60.817.0-airteam-ci.2
+    newTag: v0.60.851.0-airteam-ci.3
