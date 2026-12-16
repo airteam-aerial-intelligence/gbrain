@@ -24,7 +24,10 @@ import { _resetAuditWriterForTests, currentAuditFilename } from '../../src/core/
 import type { SkillOptOpts } from '../../src/core/skillopt/types.ts';
 
 const SKILL = 'outcome-skill';
-const THINKING = 'anthropic:claude-fable-5-1';
+// Airteam fork: Fable models are banned (src/core/ai/model-deny.ts), so the tests that reach the optimizer use another
+// Claude 5 thinking model. FABLE keeps the budget-abort test's pricing; it aborts before any model call.
+const THINKING = 'anthropic:claude-opus-5-5';
+const FABLE = 'anthropic:claude-fable-5-1';
 const PLAIN = 'anthropic:claude-opus-4-7';
 const TARGET = 'anthropic:claude-sonnet-4-6';
 
@@ -282,7 +285,7 @@ describe('must-abort classification', () => {
     // Preflight admits the run (heuristic ~$8; one 178k-token fable reservation
     // alone is ~$8.90 < $9), but the baseline spend plus that reservation
     // cannot fit the $9 cap at the first reflect call.
-    const res = await run({ optimizerModel: THINKING, reflectMaxTokens: 178_000, maxCostUsd: 9 });
+    const res = await run({ optimizerModel: FABLE, reflectMaxTokens: 178_000, maxCostUsd: 9 });
 
     expect(optimizerCalls).toHaveLength(0);
     expect(res.outcome).toBe('aborted');
