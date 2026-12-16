@@ -1,8 +1,14 @@
 # Continuous delivery for `master` (the airteam fork's main line): build the image from
 # deploy/Dockerfile, push it to ghcr.io, then pin the new tag in
 # deploy/k8s/kustomization.yaml and push that one-line commit back to
-# `master`. A GitOps controller watching deploy/k8s on `master` rolls it out;
+# `master`, then fast-forward the deploy branch (DEPLOY_BRANCH, `airteam`) to
+# that commit. A GitOps controller watching deploy/k8s on the deploy branch
+# rolls it out, so every merge to master is deployed without a manual step;
 # other deployments pick the newest -airteam-ci.<N> tag from ghcr.
+#
+# The deploy branch only ever fast-forwards to master. If it has commits master
+# lacks, the last step fails instead of overwriting them: merge those into
+# master, and the next run (or workflow_dispatch) moves the branch.
 #
 # The bump commit is pushed with GITHUB_TOKEN, which never triggers another
 # workflow run; paths-ignore and [skip ci] are belt and braces.
@@ -25,6 +31,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/${{ github.repository_owner }}/gbrain
+  DEPLOY_BRANCH: airteam
 
 jobs:
   deploy:
@@ -105,3 +112,22 @@ jobs:
           done
           echo "could not push the tag bump" >&2
           exit 1
+
+      - name: Fast-forward the deploy branch to master
+        run: |
+          set -euo pipefail
+          git fetch origin master "${DEPLOY_BRANCH}"
+          target="$(git rev-parse origin/master)"
+          current="$(git rev-parse "origin/${DEPLOY_BRANCH}")"
+          if [ "${target}" = "${current}" ]; then
+            echo "${DEPLOY_BRANCH} already at master (${target})"
+            exit 0
+          fi
+          if ! git merge-base --is-ancestor "${current}" "${target}"; then
+            echo "::error::${DEPLOY_BRANCH} has commits master lacks; not overwriting them. Merge ${DEPLOY_BRANCH} into master, then re-run this workflow." >&2
+            git log --oneline "${target}..${current}" >&2
+            exit 1
+          fi
+          # Plain push (no --force): GitHub refuses it unless it is a fast-forward.
+          git push origin "${target}:refs/heads/${DEPLOY_BRANCH}"
+          echo "${DEPLOY_BRANCH}: ${current} -> ${target}"

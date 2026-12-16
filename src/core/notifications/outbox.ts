@@ -18,7 +18,8 @@ export type OutboxStatus = 'pending' | 'delivered' | 'skipped' | 'failed';
 /**
  * The table, created by idempotent DDL on first use rather than a numbered schema migration: the migration runner
  * applies versions above the recorded one, so a fork-only version would make a brain skip upstream migrations of the
- * same or lower number after a later upgrade. Upstream carries the same DDL as a migration.
+ * same or lower number after a later upgrade. test/fork-only-schema-guard.test.ts fails if a migration or schema file
+ * ever defines this table too, so that is reconciled on purpose.
  */
 export const NOTIFICATION_OUTBOX_DDL = [
   `CREATE TABLE IF NOT EXISTS notification_outbox (
@@ -45,13 +46,29 @@ export const NOTIFICATION_OUTBOX_DDL = [
 END $rls$`,
 ];
 
+/** Every column the outbox code reads or writes. A table missing one was created by some other schema, not NOTIFICATION_OUTBOX_DDL. */
+export const NOTIFICATION_OUTBOX_COLUMNS = ['id', 'sink', 'event', 'subject', 'payload', 'status', 'attempts', 'next_attempt_at',
+  'lease_until', 'last_error', 'delivery', 'created_at', 'delivered_at'] as const;
+
 const outboxReady = new WeakSet<BrainEngine>();
+/**
+ * Create the table when it is absent; when it is present, check it has the shape this module writes. `CREATE TABLE IF
+ * NOT EXISTS` would otherwise keep a same-named table of another shape (say, one a later schema migration defines) and
+ * every delivery would fail later on a missing column; this fails once, up front, naming the columns.
+ */
 export async function ensureNotificationOutbox(engine: BrainEngine): Promise<void> {
   if (outboxReady.has(engine)) return;
-  const present = await engine.executeRaw<{ n: number }>(
-    `SELECT count(*)::int AS n FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'notification_outbox'`);
-  if (Number(present[0]?.n ?? 0) === 0) {
+  const columns = await engine.executeRaw<{ column_name: string }>(
+    `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'notification_outbox'`);
+  if (columns.length === 0) {
     for (const statement of NOTIFICATION_OUTBOX_DDL) await engine.executeRaw(statement);
+  } else {
+    const have = new Set(columns.map(c => c.column_name));
+    const missing = NOTIFICATION_OUTBOX_COLUMNS.filter(c => !have.has(c));
+    if (missing.length > 0) {
+      throw new Error(`notification_outbox exists but lacks column(s) ${missing.join(', ')}: it was created by another schema, not this module's DDL. `
+        + 'Reconcile src/core/notifications/outbox.ts with that schema before delivering notifications.');
+    }
   }
   outboxReady.add(engine);
 }

@@ -12,7 +12,12 @@ import type { TrustTier } from '../core/trust/tier.ts';
 import { bindCredential, type BindingPatch, type BindingResult } from '../core/access/members.ts';
 import { checkBindingTarget } from './auth-binding.ts';
 
-export interface MintTokenOpts { takesHolders?: string[]; scopes?: string[]; minTrust?: TrustTier; binding?: BindingPatch | null; sources?: GrantSources; readShared?: boolean }
+/** `auth create --like` (auth-like.ts), re-exported so `auth create` takes its mint path from one module. */
+export { applyLike, parseLikeFlag } from './auth-like.ts';
+
+export interface MintTokenOpts { takesHolders?: string[]; scopes?: string[]; minTrust?: TrustTier; binding?: BindingPatch | null; sources?: GrantSources; readShared?: boolean;
+  /** null/omitted = every operation the scopes allow; set only when copying another token's grant (`auth create --like`). */
+  allowedOperations?: string[] | null }
 export interface MintedToken { token: string; id: string; takesHolders: string[]; bound: BindingResult | null }
 
 export async function mintToken(engine: BrainEngine, name: string, opts: MintTokenOpts = {}): Promise<MintedToken> {
@@ -27,7 +32,7 @@ export async function mintToken(engine: BrainEngine, name: string, opts: MintTok
   // grandfathered full-access grant.
   const [row] = await insertUnifiedToken(engine, {
     name, tokenHash: hashToken(token), ...(opts.scopes !== undefined ? { scopes: opts.scopes } : {}),
-    grant: { sources: opts.sources ?? { kind: 'default' }, takesHolders, allowedOperations: null },
+    grant: { sources: opts.sources ?? { kind: 'default' }, takesHolders, allowedOperations: opts.allowedOperations ?? null },
     readShared: opts.readShared === true,
   });
   // #5575 (CEO-18): the read floor; the CLI is the only writer of it.

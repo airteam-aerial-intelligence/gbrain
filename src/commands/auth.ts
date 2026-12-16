@@ -42,7 +42,7 @@ import { assertActiveSourceIds, clientReadsChange, parseCreateSourceFlags, readS
 import { migrateLegacyTokens, parseRescopeTokenArgs, renderLegacyGrantAxis, rescopeLegacyToken, resolveRescopeTarget, type MigrateLegacyResult, type RescopeTokenResult } from '../core/grants/legacy-token.ts';
 import { bindCredential, type BindingPatch, type BindingResult } from '../core/access/members.ts';
 import { bindingLine, checkBindingTarget, takeBindingFlags } from './auth-binding.ts';
-import { mintToken } from './auth-mint.ts';
+import { applyLike, mintToken, parseLikeFlag } from './auth-mint.ts';
 import { assertCredentialScoped, logReadsUnscopedChange } from '../core/access/requester-scope.ts';
 import { exitCliError } from '../cli/cli-error.ts';
 export { listClientRows, renderPrivateFacts };
@@ -84,8 +84,8 @@ async function withConfiguredSql<T>(
 /** GBRA-585 E: the scopes a token bound to a member gets when --scopes is not given; an explicit --scopes always wins. */
 export const MEMBER_TOKEN_SCOPES: readonly string[] = ['read', 'write'];
 
-async function create(name: string, opts: { takesHolders?: string[]; scopes?: string[]; minTrust?: TrustTier; binding?: BindingPatch | null; sources?: string[]; readShared?: boolean } = {}) {
-  if (!name) { console.error('Usage: auth create <name> [--takes-holders world,garry] [--scopes read,write] [--min-trust <tier>] [--sources <write-source>,...] [--read-shared on|off] [--member <id>] [--reads-unscoped --yes]'); process.exit(1); }
+async function create(name: string, opts: { takesHolders?: string[]; scopes?: string[]; minTrust?: TrustTier; binding?: BindingPatch | null; sources?: string[]; readShared?: boolean; like?: string } = {}) {
+  if (!name) { console.error('Usage: auth create <name> [--takes-holders world,garry] [--scopes read,write] [--min-trust <tier>] [--sources <write-source>,...] [--read-shared on|off] [--member <id>] [--reads-unscoped --yes] [--like <token name|id>]'); process.exit(1); }
   // #4043 least-privilege: validate scopes at mint time — the verify path
   // treats a filtered-empty scopes array as DENY, so a typo must fail loudly
   // here, never silently brick (or widen) the token.
@@ -98,14 +98,14 @@ async function create(name: string, opts: { takesHolders?: string[]; scopes?: st
       process.exit(1);
     }
   }
-  const memberDefault = opts.scopes === undefined && !!opts.binding?.member;
+  const memberDefault = opts.scopes === undefined && !!opts.binding?.member && !opts.like;
   if (memberDefault) opts = { ...opts, scopes: [...MEMBER_TOKEN_SCOPES] };
   try {
     await withConfiguredSql(async (_sql, engine) => {
       await assertCredentialScoped(engine, opts.binding ?? null, 'token', name);
       if (opts.sources) await assertActiveSourceIds(engine, opts.sources);
-      const sources = opts.sources ? { kind: 'federated' as const, writeSource: opts.sources[0]!, readSources: opts.sources } : undefined;
-      const { token, id, takesHolders, bound } = await mintToken(engine, name, { takesHolders: opts.takesHolders, scopes: opts.scopes, minTrust: opts.minTrust, binding: opts.binding, sources, readShared: opts.readShared });
+      const like = await applyLike(engine, opts), sources = like.sources; opts = like.opts; // --like: another token's grant (auth-like.ts)
+      const { token, id, takesHolders, bound } = await mintToken(engine, name, { takesHolders: opts.takesHolders, scopes: opts.scopes, minTrust: opts.minTrust, binding: opts.binding, sources, readShared: opts.readShared, allowedOperations: like.allowedOperations }); like.report();
       if (bound) auditReadsUnscoped(bound, `token ${name}`, false);
       const scopeLine = memberDefault
         ? `scopes=${JSON.stringify(opts.scopes)} (the default for a token bound to a member; pass --scopes read,write,admin for admin access)`
@@ -1264,7 +1264,7 @@ async function clientsCmd(args: string[]) {
  * register-client #3990 normalization precedent). Validation against the
  * allowed scope set happens in create() so the error path exits cleanly.
  */
-export function parseAuthCreateArgs(rest: string[]): { name: string; takesHolders?: string[]; scopes?: string[]; minTrust?: TrustTier; sources?: string[]; readShared?: boolean; error?: string } {
+export function parseAuthCreateArgs(rest: string[]): { name: string; takesHolders?: string[]; scopes?: string[]; minTrust?: TrustTier; sources?: string[]; readShared?: boolean; like?: string; error?: string } {
   const takesIdx = rest.indexOf('--takes-holders');
   const takesValue = takesIdx >= 0 ? rest[takesIdx + 1] : undefined;
   // Fail closed on a missing/flag-like value: `--scopes` as the last arg
@@ -1291,10 +1291,11 @@ export function parseAuthCreateArgs(rest: string[]): { name: string; takesHolder
   }
   const shared = parseCreateSourceFlags(rest);
   if (shared.error) return { name: '', error: shared.error };
-  const flagValueAt = new Set(['--takes-holders', '--scopes', '--min-trust', '--sources', '--read-shared'].map(flag => rest.indexOf(flag)).filter(i => i >= 0).map(i => i + 1));
+  const like = parseLikeFlag(rest); if (like.error) return { name: '', error: like.error };
+  const flagValueAt = new Set(['--takes-holders', '--scopes', '--min-trust', '--sources', '--read-shared', '--like'].map(flag => rest.indexOf(flag)).filter(i => i >= 0).map(i => i + 1));
   const positional = rest.find((a, i) => !a.startsWith('--') && !flagValueAt.has(i));
   return { name: positional || '', takesHolders, ...(scopes !== undefined ? { scopes } : {}), ...(isTrustTier(minValue) ? { minTrust: minValue } : {}),
-    ...(shared.sources ? { sources: shared.sources } : {}), ...(shared.readShared ? { readShared: true } : {}) };
+    ...(shared.sources ? { sources: shared.sources } : {}), ...(shared.readShared ? { readShared: true } : {}), ...(like.like !== undefined ? { like: like.like } : {}) };
 }
 
 const AUTH_USAGE = `GBrain Token Management
@@ -1307,7 +1308,7 @@ Admin dashboard login (running HTTP server):
   This does not create an MCP bearer token. See docs/mcp/DEPLOY.md.
 
 Usage:
-  gbrain auth create <name> [--takes-holders world,garry,brain] [--scopes read,write] [--min-trust <tier>] [--sources <id,...>] [--read-shared on|off] [--member <id>] [--reads-unscoped --yes]
+  gbrain auth create <name> [--takes-holders world,garry,brain] [--scopes read,write] [--min-trust <tier>] [--sources <id,...>] [--read-shared on|off] [--member <id>] [--reads-unscoped --yes] [--like <token>]
                                                           Create a legacy bearer token. v0.28: --takes-holders
                                                           sets the per-token allow-list for the takes.holder
                                                           field (default: ["world"]). MCP-bound calls to
@@ -1325,6 +1326,7 @@ Usage:
                                                           --sources names the write source first (and any other
                                                           sources it reads); --read-shared on also reads every
                                                           shared source (see auth rescope)
+                                                          --like <token>: copy an active token's grant (rotation)
   gbrain auth set-min-trust <client|token> <tier|none>    Set or clear the read floor of an OAuth client (id)
                                                           or legacy token (id or name). Local CLI only.
   gbrain auth list [--json]                                List all tokens (id, scopes, usage, private facts and pages)
@@ -1463,7 +1465,7 @@ export async function runAuth(args: string[]): Promise<void> {
         console.error(`Error: ${parsed.error}`);
         process.exit(1);
       }
-      await create(parsed.name, { takesHolders: parsed.takesHolders, scopes: parsed.scopes, minTrust: parsed.minTrust, binding: binding.patch, sources: parsed.sources, readShared: parsed.readShared });
+      await create(parsed.name, { takesHolders: parsed.takesHolders, scopes: parsed.scopes, minTrust: parsed.minTrust, binding: binding.patch, sources: parsed.sources, readShared: parsed.readShared, like: parsed.like });
       return;
     }
     case 'set-min-trust': await setMinTrustCmd(rest); return;
