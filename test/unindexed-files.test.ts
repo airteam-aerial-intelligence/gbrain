@@ -309,6 +309,48 @@ test('the maintenance phase stores the result and schedules the paths; a dry run
   expect((await engine.getPage('notes/b', { sourceId: s.id }))?.title).toBe('B');
 }), 240_000);
 
+test('plain-directory source is skipped as sync_not_applicable without warning or error in unindexed_files phase', () => each(async engine => {
+  const id = `unidx-plain-${randomUUID().replace(/-/g, '').slice(0, 12)}`, root = join(home, id);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'note.md'), note('Plain Dir Note'));
+  await unmanaged(engine, async () => {
+    await engine.executeRaw('INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,$3::text::jsonb)', [id, root, '{}']);
+    await claimWorktree(engine, id, root);
+  });
+  try {
+    await expect(resolveManagedSyncContext(engine, { sourceId: id, noPull: true } as SyncOpts)).rejects.toMatchObject({ code: 'sync_not_applicable' });
+    const phase = await runUnindexedFilesPhase(engine, { dryRun: false });
+    expect(phase.details.skipped).toContainEqual({ source_id: id, reason: 'sync_not_applicable' });
+    expect(phase.details.errors).toEqual([]);
+    expect(phase.details.complete).toBe(true);
+    expect(phase.status).toBe('ok');
+  } finally {
+    await unmanaged(engine, async () => {
+      await engine.executeRaw('DELETE FROM persistence_source_bindings WHERE source_id=$1', [id]);
+      await engine.executeRaw('DELETE FROM sources WHERE id=$1', [id]);
+    });
+  }
+}), 240_000);
+
+test('a previously synced Git source that lost its .git directory still reports an error and warn status in unindexed_files phase', () => each(async engine => {
+  const s = await source(engine, { 'notes/a.md': note('Lost Git') });
+  try {
+    await s.sync();
+    rmSync(join(s.repo, '.git'), { recursive: true, force: true });
+    const phase = await runUnindexedFilesPhase(engine, { dryRun: false });
+    expect(phase.status).toBe('warn');
+    expect(phase.details.complete).toBe(false);
+    expect(phase.details.errors).toContainEqual({ source_id: s.id, code: 'sync_not_applicable' });
+    expect(phase.details.skipped).not.toContainEqual({ source_id: s.id, reason: 'sync_not_applicable' });
+  } finally {
+    await unmanaged(engine, async () => {
+      await engine.executeRaw('DELETE FROM persistence_source_bindings WHERE source_id=$1', [s.id]);
+      await engine.executeRaw('DELETE FROM pages WHERE source_id=$1', [s.id]);
+      await engine.executeRaw('DELETE FROM sources WHERE id=$1', [s.id]);
+    });
+  }
+}), 240_000);
+
 test('retry-held --unindexed refuses a connector source with invalid_params', () => each(async engine => {
   const id = `unidx-conn-${randomUUID().slice(0, 8)}`;
   await unmanaged(engine, () => engine.executeRaw(`INSERT INTO sources(id,name,config) VALUES($1,$1,'{"kind":"github"}'::jsonb)`, [id]));
@@ -325,5 +367,63 @@ test('#8887: a source whose scan errors leaves the phase incomplete, so the run 
   expect(phase.status).toBe('warn');
   expect(phase.details.errors).toEqual([{ source_id: s.id, code: expect.any(String) }]);
   expect(phase.details.complete).toBe(false);
+}), 240_000);
+
+test('#9546/#8886: doctor omits plain-directory sources and retry-held --unindexed refuses plain_directory without checkpoints', () => each(async engine => {
+  const id = `unidx-plain-doc-${randomUUID().replace(/-/g, '').slice(0, 12)}`, root = join(home, id);
+  mkdirSync(root, { recursive: true });
+  writeFileSync(join(root, 'note.md'), note('Plain Dir'));
+  await unmanaged(engine, async () => {
+    await engine.executeRaw('INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,$3::text::jsonb)', [id, root, '{}']);
+    await claimWorktree(engine, id, root);
+  });
+  try {
+    const [check] = await unindexedFilesEntry.run({ engine, sourceIds: [id] } as unknown as DoctorContext) as Check[];
+    expect(check).toMatchObject({ name: 'unindexed_files', status: 'ok', severity: 'info', readiness_state: 'not_applicable' });
+    await expect(retryUnindexed(engine, id, { dryRun: true })).rejects.toMatchObject({ code: 'sync_not_applicable', reason: 'plain_directory' });
+    await expect(retryUnindexed(engine, id, { dryRun: false })).rejects.toMatchObject({ code: 'sync_not_applicable', reason: 'plain_directory' });
+    expect((await readUnindexedFiles(engine, [id])).size).toBe(0);
+    const [row] = await engine.executeRaw<{ incarnation: string }>('SELECT incarnation::text AS incarnation FROM sources WHERE id=$1', [id]);
+    expect(await readGitHoldRetryPaths(engine, id, row.incarnation)).toEqual([]);
+  } finally {
+    await unmanaged(engine, async () => {
+      await engine.executeRaw('DELETE FROM persistence_source_bindings WHERE source_id=$1', [id]);
+      await engine.executeRaw('DELETE FROM sources WHERE id=$1', [id]);
+    });
+  }
+}), 240_000);
+
+test('#9546/#8886: never-synced broken .git directory or missing root stays on the error/unknown path (never treated as plain_directory)', () => each(async engine => {
+  const brokenId = `unidx-broken-git-${randomUUID().replace(/-/g, '').slice(0, 12)}`, brokenRoot = join(home, brokenId);
+  const missingId = `unidx-missing-root-${randomUUID().replace(/-/g, '').slice(0, 12)}`, missingRoot = join(home, missingId);
+  mkdirSync(join(brokenRoot, '.git'), { recursive: true });
+  writeFileSync(join(brokenRoot, 'note.md'), note('Broken Git'));
+  mkdirSync(missingRoot, { recursive: true });
+  await unmanaged(engine, async () => {
+    await engine.executeRaw('INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,$3::text::jsonb)', [brokenId, brokenRoot, '{}']);
+    await claimWorktree(engine, brokenId, brokenRoot);
+    await engine.executeRaw('INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,$2,$3::text::jsonb)', [missingId, missingRoot, '{}']);
+    await claimWorktree(engine, missingId, missingRoot);
+  });
+  rmSync(missingRoot, { recursive: true, force: true });
+  try {
+    const [docBroken] = await unindexedFilesEntry.run({ engine, sourceIds: [brokenId] } as unknown as DoctorContext) as Check[];
+    expect(docBroken.readiness_state).toBe('unknown');
+    expect((docBroken.details as { sources: Array<{ source_id: string }> }).sources.map(s => s.source_id)).toEqual([brokenId]);
+
+    const [docMissing] = await unindexedFilesEntry.run({ engine, sourceIds: [missingId] } as unknown as DoctorContext) as Check[];
+    expect(docMissing.readiness_state).toBe('unknown');
+    expect((docMissing.details as { sources: Array<{ source_id: string }> }).sources.map(s => s.source_id)).toEqual([missingId]);
+
+    const phase = await runUnindexedFilesPhase(engine, { dryRun: true });
+    expect(phase.status).toBe('warn');
+    expect(phase.details.complete).toBe(false);
+    expect((phase.details.errors as Array<{ source_id: string }>).map(e => e.source_id)).toEqual(expect.arrayContaining([brokenId, missingId]));
+  } finally {
+    await unmanaged(engine, async () => {
+      await engine.executeRaw('DELETE FROM persistence_source_bindings WHERE source_id IN ($1,$2)', [brokenId, missingId]);
+      await engine.executeRaw('DELETE FROM sources WHERE id IN ($1,$2)', [brokenId, missingId]);
+    });
+  }
 }), 240_000);
 

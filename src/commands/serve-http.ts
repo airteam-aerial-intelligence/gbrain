@@ -31,7 +31,7 @@ import { createAdminLimiters } from './serve-http-admin-limits.ts';
 import { mountOAuth, mountOAuthConsent, mountOwnerLoginLinks } from './serve-http-oauth.ts';
 import { createRequireAdmin, mountAdminApi, mountAdminLogin } from './serve-http-admin-api.ts';
 import { mountSpa } from './serve-http-spa.ts';
-import { mountMcp } from './serve-http-mcp.ts';
+import { mountMcp, type ScopedGrantStore, type RelayAuditSink } from './serve-http-mcp.ts';
 import { createWebhookLimiters, mountWebhooks } from './serve-http-webhooks.ts';
 import { mountSlackInteractions } from './serve-http-slack.ts';
 import type { BrainEngine } from '../core/engine.ts';
@@ -413,6 +413,8 @@ interface ServeHttpOptions {
   printAdminToken?: boolean;
   /** A status-only serve's bound listener: recovery swaps its handler to this app instead of binding (serve-http-listen.ts). */
   adoptServer?: AdoptableServer;
+  /** Optional GBRAIN_HOME override for loopback /admin/api/usage/* sidecar reads (tests/isolated instances). */
+  usageGbrainHome?: string; scopedGrants?: ScopedGrantStore; relayAudit?: RelayAuditSink;
 }
 
 /**
@@ -509,6 +511,7 @@ export interface ServeHttpContext {
   metricsCounters: MetricsCounters;
   sseClients: Set<express.Response>;
   broadcastEvent: (event: Record<string, unknown>) => void;
+  usageGbrainHome?: string; scopedGrants?: ScopedGrantStore; relayAudit?: RelayAuditSink;
 }
 
 /**
@@ -708,7 +711,7 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   }
 
   // External OIDC: off unless GBRAIN_OIDC_CONFIG is set; misconfiguration refuses to start (serve-http-oidc.ts).
-  const externalOidc = await createExternalOidc(sql, mcpResourceUrl, process.env);
+  const externalOidc = await createExternalOidc(sql, mcpResourceUrl, process.env, { ownIssuerUrl: issuerUrl });
 
   // Sweep expired tokens on startup (non-blocking)
   try {
@@ -830,13 +833,14 @@ export async function buildServeHttpApp(app: express.Express, engine: BrainEngin
   const requireAdmin = createRequireAdmin(adminSessions);
   const { ingestRateLimiter, githubWebhookLimiter } = createWebhookLimiters();
   const ctx: ServeHttpContext = {
-    noticeLedger: new NoticeLedger(), advisoryDedup: createSessionAdvisoryDedup(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase,
+    noticeLedger: new NoticeLedger(), advisoryDedup: createSessionAdvisoryDedup(), readinessCache: createReadinessCache(), engine, config, sql, bind, enableDcr, logFullParams, surface: options.surface, advertise: options.advertise ?? null, mcpOperationsBase, ...(options.scopedGrants ? { scopedGrants: options.scopedGrants } : {}), ...(options.relayAudit ? { relayAudit: options.relayAudit } : {}),
     issuerUrl, mcpResourceUrl, resourceMetadataUrl, oauthProvider, resourceVerifier, externalOidc,
     bootstrapHash, adminSessions, adminCookie,
     magicLinkNonces: new Map<string, number>(),
     consumedNonces: new Set<string>(),
     requireAdmin, adminLimits, ccRateLimiter, ingestRateLimiter, githubWebhookLimiter,
     metricsCounters, sseClients, broadcastEvent,
+    usageGbrainHome: options.usageGbrainHome,
   };
 
   mountOAuth(app, ctx);
@@ -936,12 +940,14 @@ ${bootstrapFromEnv
     // Outbound notification sinks (notify.sinks): delivers the outbox; idle while no sink is configured.
     const { startNotificationDispatcher } = await import('../core/notifications/dispatcher.ts');
     const notifier = startNotificationDispatcher(engine, { config: config as GBrainConfig, log: (line) => console.error(line) });
+    const stopDelegatedSync = (timeoutMs?: number) => import('../core/serve-sync-runner.ts').then(m => m.shutdownDelegatedSync(timeoutMs));
     const deregisterEngineCleanup = registerCleanup('pglite-engine-disconnect', async () => {
       await notifier.stop();
       await headWatcher.stop();
       movementWatch.stop();
       await factsDrain.stop();
-      await engine.disconnect();
+      await stopDelegatedSync(1_000);
+      await options.relayAudit?.close().catch(() => {}); await engine.disconnect();
     });
     try {
       await waitForHttpServerLifecycle(httpServer);
@@ -950,6 +956,7 @@ ${bootstrapFromEnv
       await headWatcher.stop();
       movementWatch.stop();
       await factsDrain.stop();
+      await stopDelegatedSync(); await options.relayAudit?.close().catch(() => {});
       // Close the IPC listener + reap the socket file on orderly shutdown
       // (abnormal termination goes through the registered cleanup above).
       ipcBinding.close();

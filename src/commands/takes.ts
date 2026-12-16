@@ -220,14 +220,8 @@ async function cmdSearch(engine: BrainEngine, args: string[]): Promise<void> {
     console.log(JSON.stringify(hits, null, 2));
     return;
   }
-  if (hits.length === 0) {
-    console.log(`No ${semantic ? 'semantic ' : ''}takes match "${query}".`);
-    return;
-  }
-  for (const h of hits) {
-    const score = Number(h.score).toFixed(2);
-    console.log(`${h.page_slug}#${h.row_num} [${h.kind} • ${h.holder} • w=${Number(h.weight).toFixed(2)} • s=${score}]\n  ${h.claim}\n`);
-  }
+  const { formatTakesSearchHits } = await import('./takes-format.ts');
+  console.log(formatTakesSearchHits(hits, query, { semantic }));
 }
 
 async function cmdEmbed(engine: BrainEngine, args: string[]): Promise<void> {
@@ -278,6 +272,7 @@ async function cmdScorecard(engine: BrainEngine, args: string[]): Promise<void> 
     ? args[0]
     : (flagValue(args, '--holder') ?? flagValue(args, '--who'));
   const domainPrefix = flagValue(args, '--domain');
+  const sourceId = flagValue(args, '--source-id');
   const since = flagValue(args, '--since');
   const until = flagValue(args, '--until');
   const groupBy = flagValue(args, '--group-by');
@@ -297,7 +292,7 @@ async function cmdScorecard(engine: BrainEngine, args: string[]): Promise<void> 
   }
 
   const card = await engine.getScorecard(
-    { holder: holderAllowList ? undefined : holder, domainPrefix, since, until },
+    { holder: holderAllowList ? undefined : holder, domainPrefix, since, until, sourceId },
     holderAllowList, // CLI is local + trusted; allowList aggregates owner aliases when rawHolder === 'self'
   );
 
@@ -305,7 +300,6 @@ async function cmdScorecard(engine: BrainEngine, args: string[]): Promise<void> 
   let printGroups = () => {};
   if (groupBy) {
     const { readScorecardGroups, SCORECARD_DEFAULT_MIN_N } = await import('../core/forecast-journal.ts');
-    const sourceId = flagValue(args, '--source-id');
     const query = {
       ...(sourceId ? { sourceId } : {}),
       ...(holderAllowList ? { holders: holderAllowList } : holder ? { holder } : {}),

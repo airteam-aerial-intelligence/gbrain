@@ -15,6 +15,15 @@ import { privatePagesFilterFragment, privateProvenanceFilterFragment, remoteProv
 
 /** file, enclosing top-level declaration, fragment: why it stays plain. */
 const PLAIN: Record<string, string> = {
+  'src/core/rust-engine/relationship-refresh.ts relationshipRefreshContext privatePagesFilterFragment': 'write-side refresh classification: captures caller-independent origin policy before native link writes; the transaction rebuilds relationship state after mutation and serves no remote reader',
+  'src/core/engine-sql/belief-purge-ledger.ts listPurgeCarrierVersions privatePagesFilterFragment': 'purge maintenance: classifies version carriers with the caller-independent world flag under withoutCallerAccess',
+  'src/core/engine-sql/list-reads.ts readChatCensusRows privatePagesFilterFragment': 'world census classification: hidePrivate counts world-readable chat pages under withoutCallerAccess, not a caller-specific remote grant',
+  'src/core/engine-sql/page-visibility.ts readPageWorldVisible privatePagesFilterFragment': 'world-flag read: renders withoutCallerAccess; this is not the caller read gate',
+  'src/core/rust-engine/store-members/belief-purge-ledger.ts listPurgeCarrierVersions privatePagesFilterFragment': 'purge maintenance: native version-carrier world classification renders withoutCallerAccess',
+  'src/core/rust-engine/store-members/link-evidence.ts readLinkRelationshipEvidence privatePagesFilterFragment': 'write-side classification: native relationship evidence renders a caller-independent world flag under withoutCallerAccess; this is not a remote caller grant',
+  'src/core/rust-engine/store-members/list-reads.ts readChatCensusRows privatePagesFilterFragment': 'world census classification: native hidePrivate predicate renders withoutCallerAccess, matching SQL world counts',
+  'src/core/rust-engine/store-members/page-visibility.ts readPageWorldVisible privatePagesFilterFragment': 'world-flag read: explicit restricted anonymous caller replaces ambient access; remote caller gates use readCallerPageAccess',
+
   'src/core/cycle/extract-atoms-page-state.ts renamedPrivateReofferSql privatePagesFilterFragment': 'maintenance: extract_atoms discovery re-offers a page renamed into a private folder; never a remote read',
   'src/core/engine-sql/trust-tier-reads.ts listValidTimeIdentities privatePagesFilterFragment': 'the world flag of the page; the read itself is gated by privatePagesFilterForCaller',
   'src/core/engine-sql/link-temporal.ts readLinkRelationshipEvidence privatePagesFilterFragment': 'write-side: records whether a link origin is public',
@@ -36,6 +45,10 @@ const PLAIN: Record<string, string> = {
   'src/core/persistence/concept-rebuild.ts readHeldConceptRows privatePagesFilterFragment': 'maintenance: classifies a held concept\'s members as private for the purge preview; callers get a count or the local CLI',
   'src/core/persistence/origin-twins.ts readOriginClaimants privatePagesFilterFragment': 'maintenance: classifies twin pages as private',
   'src/core/persistence/rows-behind.ts scanRowsBehind privatePagesFilterFragment': 'maintenance: lineage privacy of rows behind the projection',
+  'src/core/published-works/linker.ts loadLinkableEntities privatePagesFilterFragment': 'write-side: filters candidate link targets for public catalog Markdown to world-visible pages only',
+  'src/core/published-works/linker.ts validateOwnerSlug privatePagesFilterFragment': 'write-side: validates that the configured catalog owner entity is world-visible before writing catalog frontmatter',
+  'src/core/published-works/sync.ts findExistingUrlCollision privatePagesFilterFragment': 'write-side: detects public URL collisions and validates stored alias targets before emitting catalog related links',
+  'src/core/published-works/works-ops.ts worksAdopt privatePagesFilterFragment': 'write-side: verifies the adoption target page is world-visible before copying metadata into a public catalog entry',
 };
 
 const DECL = /^(?:export )?(?:async )?function\*?\s+(\w+)|^(?:export )?(?:const|let)\s+(\w+)\s*[=:]/;

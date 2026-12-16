@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 375627,
-    "stdoutSha256": "1ebe3f43b54675b1b3d34e3f7007b9d0be6290a050421c3d01c66a3f05206d3e",
+    "stdoutBytes": 377359,
+    "stdoutSha256": "3c6387ae8ac5100a0f93dd0653e0bd5a278e4136f3d2cc783621abef6e0690a4",
     "toolNames": [
       "remember",
       "entity",
@@ -602,7 +602,7 @@
               "type": "boolean"
             },
             "context": {
-              "description": "Applies only with grep (ignored without it): paragraphs of context either side (default 1, max 5).",
+              "description": "Applies only with grep (rejected on CLI/direct calls; ignored over MCP without grep): paragraphs of context either side (default 1, max 5).",
               "type": "number"
             },
             "context_lines": {
@@ -726,6 +726,7 @@
           "force": "boolean?",
           "ingested_via": "string?",
           "reason": "string?",
+          "refuse_lowering": "boolean?",
           "request_id": "string?",
           "slug": "string",
           "source_id": "string?",
@@ -776,6 +777,10 @@
             "reason": {
               "description": "Why this change, one line (max 500 chars); kept in page history.",
               "type": "string"
+            },
+            "refuse_lowering": {
+              "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+              "type": "boolean"
             },
             "request_id": {
               "description": "Reuse only to retry.",
@@ -1239,6 +1244,7 @@
           "edits": "array?",
           "expected_revision": "string",
           "reason": "string?",
+          "refuse_lowering": "boolean?",
           "request_id": "string?",
           "section": "object?",
           "slug": "string",
@@ -1281,6 +1287,10 @@
             "reason": {
               "description": "Why this change, one line (max 500 chars); kept in page history.",
               "type": "string"
+            },
+            "refuse_lowering": {
+              "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+              "type": "boolean"
             },
             "request_id": {
               "description": "Reuse only to retry.",
@@ -1368,6 +1378,7 @@
         "parameters": {
           "expected_revision": "string?",
           "expected_tail_sha256": "string?",
+          "refuse_lowering": "boolean?",
           "region": "string?",
           "request_id": "string",
           "separator": "string?",
@@ -1386,6 +1397,10 @@
             "expected_tail_sha256": {
               "description": "Append only while the region's last 4096 bytes have this sha256 (get_page body: 'none' tail_sha256).",
               "type": "string"
+            },
+            "refuse_lowering": {
+              "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+              "type": "boolean"
             },
             "region": {
               "description": "auto (default): the last non-empty region.",
@@ -1442,6 +1457,7 @@
         "name": "put_pages",
         "parameters": {
           "pages": "array?",
+          "refuse_lowering": "boolean?",
           "request_id": "string",
           "source_id": "string?",
           "wait_ms": "number?"
@@ -1478,6 +1494,10 @@
                     "description": "Why this change, one line (max 500 chars); kept in page history.",
                     "type": "string"
                   },
+                  "refuse_lowering": {
+                    "description": "Refuse with trust_lowering_refused if this write would lower the page's trust tier (for example overwriting a user_confirmed or operator_curated page); nothing is written.",
+                    "type": "boolean"
+                  },
                   "slug": {
                     "description": "Page slug.",
                     "type": "string"
@@ -1490,6 +1510,10 @@
                 "type": "object"
               },
               "type": "array"
+            },
+            "refuse_lowering": {
+              "description": "Default refuse_lowering for pages in this batch that omit it.",
+              "type": "boolean"
             },
             "request_id": {
               "description": "Batch id; reuse only to replay or poll.",
@@ -5900,7 +5924,7 @@
         "scope": "write"
       },
       {
-        "description": "Submit a background job. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source, plus subagent when the host lists it in jobs.remote_protected_allow (it runs with your own access and visibility, under a spend cap; brain-wide maintenance kinds and shell are refused). Other kinds require local CLI or a dedicated operation.",
+        "description": "Submit a background job. Non-idempotent — before retrying after an ambiguous error, inspect list_jobs first. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source (queue is clamped to \"default\" and priority to non-urgent 10), plus subagent when the host lists it in jobs.remote_protected_allow (it runs with your own access and visibility, under a spend cap; brain-wide maintenance kinds and shell are refused). Other kinds require local CLI or a dedicated operation.",
         "idempotent": false,
         "local_only": false,
         "mutating": true,
@@ -5944,11 +5968,11 @@
               "type": "string"
             },
             "priority": {
-              "description": "Priority (0 = highest, default: 0)",
+              "description": "Priority (0 = highest, default: 0; clamped to 10 for remote callers so host priority-0 maintenance is never preempted)",
               "type": "number"
             },
             "queue": {
-              "description": "Queue name (default: \"default\")",
+              "description": "Queue name (default: \"default\"; clamped to \"default\" for remote callers)",
               "type": "string"
             },
             "timeout_ms": {
@@ -9219,7 +9243,7 @@
               "type": "string"
             },
             "question": {
-              "description": "Rank facts by relevance.",
+              "description": "Rank facts and search pages (prose).",
               "type": "string"
             },
             "return_unit": {

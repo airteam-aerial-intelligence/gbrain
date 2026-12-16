@@ -17,10 +17,10 @@
  */
 import { execFile, spawn, spawnSync } from './spawn.ts';
 import { promisify } from 'node:util';
-import { lstatSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { once } from 'node:events';
 import type { Writable } from 'node:stream';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { envSafeDirectories, gitChildEnv, safeDirectoryEnv } from './git-env.ts';
 
 export const HARDENED_GIT_ARGS: readonly string[] = ['--no-pager', '--no-optional-locks', '--no-replace-objects',
@@ -71,6 +71,30 @@ async function operatorConfigSafeDirectoriesAsync(): Promise<string[]> {
   if (known) return known;
   const stdout = await promisify(execFile)('git', OPERATOR_CONFIG_ARGS, { ...operatorConfigOptions(), env: { ...gitChildEnv(), LC_ALL: 'C' }, encoding: 'buffer' }).then(run => run.stdout, () => null);
   return rememberOperatorConfig(key, stdout);
+}
+
+const OPERATOR_HOOKS_PATH_ARGS = ['config', '--includes', '--show-scope', '-z', '--get-all', 'core.hooksPath'];
+
+/** Checks whether the operator's global or system Git config sets `core.hooksPath` (run from `/` so repo config never participates). Fails closed (`true`) on error. */
+export async function operatorConfigHasHooksPathAsync(timeoutMs = 5_000, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted || timeoutMs <= 0) return true;
+  try {
+    const { stdout } = await promisify(execFile)('git', OPERATOR_HOOKS_PATH_ARGS, {
+      ...operatorConfigOptions(),
+      timeout: Math.min(timeoutMs, 10_000),
+      env: { ...gitChildEnv(), LC_ALL: 'C' },
+      encoding: 'buffer',
+      signal,
+    });
+    const fields = stdout.toString('utf8').split('\0');
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      if ((fields[i] === 'system' || fields[i] === 'global') && (fields[i + 1] ?? '').trim().length > 0) return true;
+    }
+    return false;
+  } catch (error) {
+    const code = (error as { code?: unknown }).code;
+    return code !== 1;
+  }
 }
 
 const OPERATOR_CONFIG_ARGS = ['config', '--includes', '--show-scope', '-z', '--get-all', 'safe.directory'];
@@ -173,6 +197,7 @@ const ALLOWED_OPTIONS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['check-ignore', new Set(['-z', '--stdin'])],
   ['diff-index', new Set(['--cached', '--quiet'])],
   ['diff-tree', new Set(['-r', '-z', '--no-renames'])],
+  ['rev-list', new Set(['-1', '--stdin'])],
   ['config', new Set(['--no-includes', '--bool', '--get'])],
   ['log', new Set(LOG_SHAPES.flat())],
 ]);
@@ -182,6 +207,7 @@ const REQUIRED_OPTIONS: ReadonlyMap<string, readonly string[]> = new Map([
   ['hash-object', ['--no-filters']],
   ['diff-index', ['--cached']],
   ['diff-tree', ['-r', '-z', '--no-renames']],
+  ['rev-list', ['-1', '--stdin']],
   ['config', ['--no-includes', '--bool', '--get']],
 ]);
 
@@ -220,6 +246,56 @@ export function hardenedGitSync(root: string, args: string[], limits: { timeoutM
 }
 
 /**
+ * Async equivalent of `hardenedGitSync`: runs `git -C <root> <args>` under the
+ * same hardened allowlist and environment without blocking the event loop, and
+ * honours an optional AbortSignal and timeout.
+ */
+export async function hardenedGitAsync(
+  root: string,
+  args: string[],
+  limits: { timeoutMs: number; maxBytes: number; stderr?: boolean; signal?: AbortSignal },
+): Promise<HardenedGitResult> {
+  assertHardenedGitArgs(args);
+  if (limits.signal?.aborted) return { ok: false, reason: 'timeout' };
+  const timeoutMs = Math.max(1, Math.floor(limits.timeoutMs));
+  return await new Promise<HardenedGitResult>((resolveResult) => {
+    execFile(
+      'git',
+      [...HARDENED_GIT_ARGS, '-C', root, ...args],
+      {
+        env: hardenedGitEnvironment(),
+        encoding: 'buffer',
+        timeout: timeoutMs,
+        maxBuffer: limits.maxBytes,
+        killSignal: 'SIGKILL',
+        signal: limits.signal,
+      },
+      (error, stdout, stderr) => {
+        if (!error) {
+          resolveResult({ ok: true, stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout) });
+          return;
+        }
+        const err = error as NodeJS.ErrnoException & { killed?: boolean; code?: string | number };
+        if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || err.code === 'ENOBUFS') {
+          resolveResult({ ok: false, reason: 'too_large' });
+          return;
+        }
+        if (err.code === 'ABORT_ERR' || err.name === 'AbortError' || err.code === 'ETIMEDOUT' || err.killed) {
+          resolveResult({ ok: false, reason: 'timeout' });
+          return;
+        }
+        if (typeof err.code === 'number') {
+          const stderrText = limits.stderr && stderr ? (Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr)) : undefined;
+          resolveResult({ ok: false, reason: 'exit', status: err.code, ...(stderrText ? { stderr: stderrText } : {}) });
+          return;
+        }
+        resolveResult({ ok: false, reason: 'unavailable' });
+      },
+    );
+  });
+}
+
+/**
  * GBRA-706: whether HEAD in `root` is a branch with no commit yet (a fresh `git init`). Only Git's clean signal counts:
  * `rev-parse --verify --quiet HEAD` exits exactly 1 with nothing on stderr. A timeout, a lock or any other failure is
  * not proof the repository is empty (the same rule as sync-git.ts classifyHeadProbeError).
@@ -253,14 +329,16 @@ export type HardenedGitInput = string | Buffer | Iterable<Buffer | string> | Asy
  * asynchronously too (GBRA-133), so the whole read spawns no synchronous Git.
  */
 export function hardenedGitStream(root: string, args: string[],
-  opts: { stdin?: HardenedGitInput; timeoutMs: number; maxBytes?: number; onChunk?: (chunk: Buffer) => void | Promise<void> }): Promise<HardenedGitStreamResult> {
+  opts: { stdin?: HardenedGitInput; timeoutMs: number; maxBytes?: number; onChunk?: (chunk: Buffer) => void | Promise<void>; signal?: AbortSignal }): Promise<HardenedGitStreamResult> {
   try { assertHardenedGitArgs(args); } catch (error) { return Promise.reject(error); }
+  const { timeoutMs, maxBytes, signal: abortSignal } = opts;
+  if (abortSignal?.aborted) return Promise.reject(new DOMException('aborted', 'AbortError'));
   // GBRA-133 / GST-5063: not an async function and no callback below names `opts`, so no timer or listener closes over
   // the caller's options. `stdin` is cleared as soon as handed to `feedStdin`, `onChunk` is cleared on settle, and all
   // child/stdout listeners are detached on settle so a transiently pinned ChildProcess/Readable/WriteStream retains nothing.
-  const { timeoutMs, maxBytes } = opts;
   let { stdin, onChunk } = opts;
   return operatorConfigSafeDirectoriesAsync().then(operator => new Promise<HardenedGitStreamResult>((accept, reject) => {
+    if (abortSignal?.aborted) { reject(new DOMException('aborted', 'AbortError')); return; }
     let input = stdin;
     stdin = undefined;
     const stdinAbort = input !== undefined && typeof input !== 'string' && !Buffer.isBuffer(input) ? new AbortController() : undefined;
@@ -274,10 +352,12 @@ export function hardenedGitStream(root: string, args: string[],
     let exited = false;
     let holding = false;
     let idle: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => { fail(new DOMException('aborted', 'AbortError')); };
     const settle = (outcome: () => void): void => {
       if (settled) return;
       settled = true;
       onChunk = undefined;
+      abortSignal?.removeEventListener('abort', onAbort);
       clearTimeout(timer);
       clearTimeout(idle);
       idle = undefined;
@@ -290,8 +370,9 @@ export function hardenedGitStream(root: string, args: string[],
       child.stdin?.destroy?.();
       outcome();
     };
-    const fail = (error: unknown): void => { if (settled) return; failure ??= { error }; child.kill('SIGKILL'); };
+    const fail = (error: unknown): void => { if (settled) return; failure ??= { error }; stdinAbort?.abort(); child.stdin?.destroy?.(); child.kill('SIGKILL'); };
     const timer = setTimeout(() => { stopped ??= 'timeout'; child.kill('SIGKILL'); }, timeoutMs);
+    abortSignal?.addEventListener('abort', onAbort, { once: true });
     const watchIdle = (): void => {
       clearTimeout(idle);
       idle = undefined;
@@ -422,4 +503,12 @@ export function hardenedPathDirty(root: string, rel: string): boolean | null {
   if (!attrs.ok) return null;
   const values = attrs.stdout.toString('utf8').split('\0').filter((_, i) => i % 3 === 2);
   return values.every(value => value === 'unspecified' || value === 'unset') ? true : null;
+}
+
+/** Whether a `.git` entry (directory or worktree gitfile) sits at `root` or any ancestor directory. */
+export function insideGitCheckout(root: string): boolean {
+  for (let dir = resolve(root); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, '.git'))) return true;
+    if (dirname(dir) === dir) return false;
+  }
 }

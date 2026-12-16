@@ -1,235 +1,265 @@
-/**
- * Validates an access token minted by the configured external OIDC issuer and maps its groups to one existing
- * gbrain OAuth client (first mapping in configured order wins). It answers only "who is this and which client's
- * grant applies"; the grant itself is applied by GBrainOAuthProvider.verifyMappedClient, the same projection the
- * client's own tokens get. Never logs a token.
- */
 import { createHash } from 'node:crypto';
-import type { Jwk } from './jwt.ts';
-import { InsufficientScopeError, InvalidTokenError, ServerError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
-import { ANY_GROUP, type ExternalOidcConfig } from './config.ts';
-import { decodeJwt, verifyJwsSignature } from './jwt.ts';
-import { OidcDiscovery, defaultFetchJson, type FetchJson } from './discovery.ts';
+import { InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { oidcPinnedHttpsGet, type OidcHttpsFetchFn } from '../net-guard.ts';
+import type { OidcAlgorithm, OidcConfig } from './config.ts';
+import {
+  OIDC_MAX_RESPONSE_BYTES, OidcDiscoveryCache, oidcJsonResponse, type OidcDiscoveryOptions,
+} from './discovery.ts';
+import { OIDC_TOKEN_REJECTED_MESSAGE, OidcAccessDeniedError, OidcProviderUnavailableError } from './errors.ts';
+import { keyMatchesAlg, parseUnverifiedJwt, verifyJwsSignature } from './jwt.ts';
 
-/** The verified caller, attached to AuthInfo as metadata (authorization reads only the mapped client's grant). */
-export interface ExternalIdentity {
-  issuer: string;
-  subject: string;
-  /** `oidc:<issuer hash>:<sub>`, the actor id convention of src/core/access/actor.ts. */
-  actor: string;
-  email?: string;
-  name?: string;
-  /** The mapping entry that matched (its group, `*` for the catch-all). */
-  matchedGroup: string;
-  clientId: string;
-  expiresAt: number;
-  issuedAt?: number;
+export interface VerifiedOidcIdentity {
+  readonly issuer: string;
+  readonly subject: string;
+  readonly subjectKey: string;
+  readonly actorTag: string;
+  readonly matchedGroup: string;
+  readonly clientId: string;
+  readonly issuedAt: number;
+  readonly expiresAt: number;
 }
 
-/** Short stable issuer tag for actor ids: the first 8 hex digits of sha256(issuer). */
-export function issuerHash(issuer: string): string {
-  return createHash('sha256').update(issuer).digest('hex').slice(0, 8);
+export const OIDC_MAX_GROUPS = 256;
+export const MAX_UNKEYED_CANDIDATES = 8;
+export const USERINFO_CACHE_MAX_ENTRIES = 1_000;
+export const USERINFO_MAX_INFLIGHT = 64;
+
+const deniedTypes = new Set(['id', 'id-token', 'id_token', 'idtoken', 'refresh', 'offline', 'logout', 'secevent']);
+const forbiddenHeaders = ['crit', 'enc', 'zip', 'cty', 'jwk', 'jku', 'x5u'];
+const nonAccessClaims = ['nonce', 'at_hash', 'c_hash', 's_hash', 'events'];
+
+function reject(): never {
+  throw new InvalidTokenError(OIDC_TOKEN_REJECTED_MESSAGE);
 }
 
-const VISIBLE_ASCII = /^[\x21-\x7e]{1,200}$/;
-const ID_TOKEN_TYPES = new Set(['id-token', 'id_token', 'IDToken']);
-
-function names(value: unknown): string[] {
-  if (typeof value === 'string') return value ? [value] : [];
-  if (Array.isArray(value)) return value.filter((v): v is string => typeof v === 'string' && v.length > 0);
-  // Zitadel's role claim is an object keyed by role name ({"editor": {"<org id>": "<org domain>"}}).
-  if (value && typeof value === 'object') return Object.keys(value);
-  return [];
-}
-
-// `*` matches any run of characters. Matched left to right without a regex: linear in the key, so a claim key
-// from a token cannot make a configured pattern backtrack.
-function keyMatches(pattern: string, key: string): boolean {
-  if (!pattern.includes('*')) return pattern === key;
-  const parts = pattern.split('*');
-  const first = parts[0]!, last = parts[parts.length - 1]!;
-  if (key.length < first.length + last.length || !key.startsWith(first) || !key.endsWith(last)) return false;
-  let pos = first.length;
-  const end = key.length - last.length;
-  for (const part of parts.slice(1, -1)) {
-    const at = key.indexOf(part, pos);
-    if (at < 0 || at + part.length > end) return false;
-    pos = at + part.length;
-  }
-  return true;
-}
-
-/**
- * Group or role names from claims. Each path is a claim name, or a dotted path into nested objects
- * (`realm_access.roles`); a segment may hold `*` wildcards (`urn:zitadel:iam:org:project:*:roles` reads every
- * project's role map). A path that is itself a top-level claim name (a URL-style claim with dots) is read as-is.
- * Values may be a string, a list of strings, or an object whose keys are the names.
- */
-export function groupsFromClaims(claims: Record<string, unknown>, paths: readonly string[]): string[] {
-  const out = new Set<string>();
-  for (const path of paths) {
-    if (Object.prototype.hasOwnProperty.call(claims, path)) { for (const n of names(claims[path])) out.add(n); continue; }
-    let level: unknown[] = [claims];
-    for (const segment of path.split('.')) {
-      const next: unknown[] = [];
-      for (const node of level) {
-        if (!node || typeof node !== 'object' || Array.isArray(node)) continue;
-        for (const [k, v] of Object.entries(node as Record<string, unknown>)) if (keyMatches(segment, k)) next.push(v);
-      }
-      level = next;
+export function matchWildcardLinear(pattern: string, value: string): boolean {
+  let p = 0;
+  let v = 0;
+  let star = -1;
+  let resume = 0;
+  while (v < value.length) {
+    if (pattern[p] === '*') {
+      star = p++;
+      resume = v;
+    } else if (pattern[p] === value[v]) {
+      p++;
+      v++;
+    } else if (star >= 0) {
+      p = star + 1;
+      v = ++resume;
+    } else {
+      return false;
     }
-    for (const v of level) for (const n of names(v)) out.add(n);
   }
-  return [...out];
+  while (pattern[p] === '*') p++;
+  return p === pattern.length;
 }
 
-/** First mapping (configured order) whose group the caller holds; `*` matches anyone. */
-export function matchMapping(config: Pick<ExternalOidcConfig, 'mappings'>, groups: readonly string[]): { group: string; client: string } | null {
-  const held = new Set(groups);
-  return config.mappings.find(m => m.group === ANY_GROUP || held.has(m.group)) ?? null;
+export function extractGroupsFromObject(obj: Record<string, unknown>, groupClaims: readonly string[]): string[] {
+  const groups = new Set<string>();
+  function add(group: unknown): void {
+    if (typeof group !== 'string') reject();
+    groups.add(group);
+    if (groups.size > OIDC_MAX_GROUPS) reject();
+  }
+  for (const [name, value] of Object.entries(obj)) {
+    if (!Object.hasOwn(obj, name) || !groupClaims.some(pattern => matchWildcardLinear(pattern, name))) continue;
+    if (typeof value === 'string') add(value);
+    else if (Array.isArray(value)) {
+      for (const group of value) add(group);
+    } else if (value && typeof value === 'object' &&
+        (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
+      for (const group of Object.keys(value)) add(group);
+    } else reject();
+  }
+  return [...groups];
 }
 
-function strClaim(v: unknown): string | undefined {
-  return typeof v === 'string' && v.trim() ? v.trim().slice(0, 200) : undefined;
+function digest(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
 }
 
-interface UserinfoEntry { groups: string[]; email?: string; name?: string; until: number }
-const USERINFO_CACHE_MAX = 1000;
+export function computeOidcSubjectKey(issuer: string, sub: string): string {
+  return 'oidc:' + digest(issuer + '\0' + sub).slice(0, 32);
+}
 
-export interface ExternalOidcVerifierOptions {
-  fetchJson?: FetchJson;
-  now?: () => number;
-  log?: (line: string) => void;
+export function computeOidcActorTag(issuer: string, sub: string): string {
+  return 'oidc:' + digest(issuer).slice(0, 8) + ':' + digest(issuer + '\0' + sub).slice(0, 12);
+}
+
+function numericDate(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 9_999_999_999;
+}
+
+function own(obj: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
+function validateClaims(payload: Record<string, unknown>, config: OidcConfig, nowSec: number) {
+  const iss = own(payload, 'iss');
+  const sub = own(payload, 'sub');
+  const aud = own(payload, 'aud');
+  const exp = own(payload, 'exp');
+  const iat = own(payload, 'iat');
+  const nbf = own(payload, 'nbf');
+  const azp = own(payload, 'azp');
+  const client_id = own(payload, 'client_id');
+  const scope = own(payload, 'scope');
+  const scp = own(payload, 'scp');
+  const skew = config.clockSkewSeconds;
+  if (iss !== config.issuer || typeof sub !== 'string' || !/^[\x21-\x7e]{1,255}$/.test(sub)) reject();
+  if (!numericDate(exp) || !numericDate(iat) || iat > exp || exp + skew <= nowSec || iat - skew > nowSec) reject();
+  if (nbf !== undefined && (!numericDate(nbf) || nbf - skew > nowSec)) reject();
+  const audiences = Array.isArray(aud) ? aud : [aud];
+  if (!audiences.every(item => typeof item === 'string' && item.length > 0) ||
+      !audiences.some(item => config.audiences.includes(item))) reject();
+  if (nonAccessClaims.some(name => Object.hasOwn(payload, name))) reject();
+  for (const type of [own(payload, 'typ'), own(payload, 'type'), own(payload, 'token_type')]) {
+    if (typeof type === 'string' && deniedTypes.has(type.toLowerCase())) reject();
+  }
+  if (config.requiredAzp) {
+    if (typeof azp === 'string' && typeof client_id === 'string' && azp !== client_id) reject();
+    const authorizedParty = typeof azp === 'string' ? azp : client_id;
+    if (typeof authorizedParty !== 'string' || !config.requiredAzp.includes(authorizedParty)) reject();
+  }
+  if (config.requiredClaims) {
+    for (const [name, value] of Object.entries(config.requiredClaims)) {
+      if (!Object.hasOwn(payload, name) || payload[name] !== value) reject();
+    }
+  }
+  if (config.requiredScopes) {
+    const scopes = typeof scope === 'string' ? scope.split(' ').filter(Boolean) : scp;
+    if (!Array.isArray(scopes) || !scopes.every(item => typeof item === 'string') ||
+        !config.requiredScopes.every(item => scopes.includes(item))) reject();
+  }
+  return { sub, exp, iat };
+}
+
+interface Match {
+  matchedClientId: string;
+  matchedGroup: string;
 }
 
 export class ExternalOidcVerifier {
-  readonly discovery: OidcDiscovery;
-  private readonly fetchJson: FetchJson;
+  private readonly discovery: OidcDiscoveryCache;
+  private readonly fetchHttps: OidcHttpsFetchFn;
+  private readonly algorithms: ReadonlySet<string>;
   private readonly now: () => number;
-  private readonly log: (line: string) => void;
-  private readonly userinfo = new Map<string, UserinfoEntry>();
+  private readonly userinfoCache = new Map<string, Match & { until: number }>();
+  private readonly inflight = new Map<string, Promise<Match>>();
 
-  constructor(readonly config: ExternalOidcConfig, opts: ExternalOidcVerifierOptions = {}) {
-    this.fetchJson = opts.fetchJson ?? defaultFetchJson;
+  constructor(private readonly opts: OidcDiscoveryOptions & { discovery?: OidcDiscoveryCache }) {
+    this.discovery = opts.discovery ?? new OidcDiscoveryCache(opts);
+    this.fetchHttps = opts.fetchHttps ?? oidcPinnedHttpsGet;
+    this.algorithms = new Set(opts.config.algorithms);
     this.now = opts.now ?? Date.now;
-    this.log = opts.log ?? (line => console.error(line));
-    this.discovery = new OidcDiscovery(config.issuer, this.fetchJson, this.now);
   }
 
-  /**
-   * Cheap routing test: a JWT whose (still unverified) `iss` is the configured issuer belongs to this verifier.
-   * Every other token goes to gbrain's own verifier unchanged, so enabling OIDC never changes how they are judged.
-   */
   claims(token: string): boolean {
-    const jwt = decodeJwt(token);
-    return jwt !== null && jwt.payload.iss === this.config.issuer;
+    const parsed = parseUnverifiedJwt(token);
+    return parsed !== null && own(parsed.payload, 'iss') === this.opts.config.issuer;
   }
 
-  private reject(reason: string): never {
-    this.log(`[oidc] token rejected: ${reason}`);
-    throw new InvalidTokenError(`External identity token rejected: ${reason}`);
+  private screenHeader(header: Record<string, unknown>) {
+    const { alg, kid, b64, typ } = header;
+    if (typeof alg !== 'string' || !this.algorithms.has(alg)) reject();
+    if (forbiddenHeaders.some(name => Object.hasOwn(header, name)) || (b64 !== undefined && b64 !== true)) reject();
+    if (kid !== undefined && (typeof kid !== 'string' || !kid || kid.length > 256)) reject();
+    if (this.opts.config.requireAtJwt || typ !== undefined) {
+      if (typeof typ !== 'string') reject();
+      const type = typ.toLowerCase();
+      if (type !== 'at+jwt' && type !== 'application/at+jwt' &&
+          (this.opts.config.requireAtJwt || (type !== 'jwt' && type !== 'application/jwt'))) reject();
+    }
+    return { alg: alg as OidcAlgorithm, kid };
   }
 
-  /** Full validation, then group mapping. Throws InvalidTokenError (401), InsufficientScopeError (403) or ServerError. */
-  async verify(token: string): Promise<ExternalIdentity> {
-    const cfg = this.config;
-    const jwt = decodeJwt(token);
-    if (!jwt) this.reject('not a JWT');
-    const { header, payload } = jwt;
-    const alg = header.alg;
-    if (typeof alg !== 'string' || !cfg.algorithms.includes(alg)) this.reject(`algorithm ${JSON.stringify(alg)} is not allowed`);
-    if (header.crit !== undefined) this.reject('unsupported crit header');
-    const kid = header.kid === undefined ? undefined : typeof header.kid === 'string' ? header.kid : this.reject('malformed kid');
-    let keys: Jwk[];
-    try {
-      keys = await this.discovery.candidateKeys(kid);
-    } catch (e) {
-      this.log(`[oidc] cannot load signing keys for ${cfg.issuer}: ${e instanceof Error ? e.message : String(e)}`);
-      throw new ServerError('External identity provider keys unavailable');
-    }
-    if (!keys.length) this.reject(kid === undefined ? 'no signing key' : 'unknown signing key id');
-    if (!keys.some(k => verifyJwsSignature(jwt, k, alg))) this.reject('bad signature');
-
-    // Claims (RFC 9068 / RFC 7519). Only now are any of them trusted.
-    const nowSec = Math.floor(this.now() / 1000);
-    const skew = cfg.clockSkewSeconds;
-    if (payload.iss !== cfg.issuer) this.reject('wrong issuer');
-    const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
-    if (!aud.some(a => typeof a === 'string' && cfg.audiences.includes(a))) this.reject('audience does not name this server');
-    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) this.reject('no exp');
-    if (payload.exp + skew <= nowSec) this.reject('expired');
-    if (payload.nbf !== undefined && (typeof payload.nbf !== 'number' || payload.nbf - skew > nowSec)) this.reject('not yet valid');
-    if (payload.iat !== undefined && (typeof payload.iat !== 'number' || payload.iat - skew > nowSec)) this.reject('issued in the future');
-    if (cfg.requiredAzp) {
-      const azp = payload.azp ?? payload.client_id;
-      if (typeof azp !== 'string' || !cfg.requiredAzp.includes(azp)) this.reject('authorized party not allowed');
-    }
-    // An ID token is not an access token, even when its audience (the client id) is configured. Pocket ID marks its
-    // ID tokens with `type: "id-token"`; any IdP's carry `nonce` or `at_hash` from the authorization request.
-    if (payload.nonce !== undefined || payload.at_hash !== undefined || ID_TOKEN_TYPES.has(String(payload.token_type ?? payload.type ?? '')))this.reject('an ID token is not an access token');
-    const sub = payload.sub;
-    if (typeof sub !== 'string' || !VISIBLE_ASCII.test(sub)) this.reject('missing or malformed sub');
-
-    let groups: string[];
-    let email = strClaim(payload.email) ?? strClaim(payload.preferred_username);
-    let name = strClaim(payload.name);
-    if (cfg.groupsFrom === 'userinfo') {
-      const info = await this.userinfoFor(token, sub, payload.exp);
-      groups = info.groups;
-      email ??= info.email;
-      name ??= info.name;
-    } else {
-      groups = groupsFromClaims(payload, cfg.groupClaims);
-    }
-    const mapping = matchMapping(cfg, groups);
-    if (!mapping) {
-      this.log(`[oidc] denied: no mapping matches iss=${cfg.issuer} sub=${sub} groups=[${groups.slice(0, 20).join(',')}]`);
-      throw new InsufficientScopeError('This identity holds no group or role mapped to a gbrain client');
-    }
-    return {
-      issuer: cfg.issuer, subject: sub, actor: `oidc:${issuerHash(cfg.issuer)}:${sub}`,
-      ...(email ? { email } : {}), ...(name ? { name } : {}),
-      matchedGroup: mapping.group, clientId: mapping.client, expiresAt: payload.exp,
-      ...(typeof payload.iat === 'number' ? { issuedAt: payload.iat } : {}),
-    };
-  }
-
-  /**
-   * Groups from the issuer's userinfo endpoint, for IdPs that keep them out of the access token (Pocket ID's default
-   * claim policy). Cached per token for userinfo_cache_seconds, never past the token's exp; the answer's `sub` must
-   * be the token's.
-   */
-  private async userinfoFor(token: string, sub: string, exp: number): Promise<UserinfoEntry> {
-    const key = createHash('sha256').update(token).digest('hex');
+  async verifyIdentity(token: string): Promise<VerifiedOidcIdentity> {
+    const parsed = parseUnverifiedJwt(token);
+    if (!parsed) reject();
+    const { header, payload, signingInput, signature } = parsed;
+    const { alg, kid } = this.screenHeader(header);
+    const { config } = this.opts;
     const nowMs = this.now();
-    const hit = this.userinfo.get(key);
-    if (hit && hit.until > nowMs) return hit;
-    let endpoint: string | undefined;
-    try { endpoint = (await this.discovery.metadata()).userinfo_endpoint; } catch { endpoint = undefined; }
-    if (!endpoint) throw new ServerError('External identity provider publishes no userinfo endpoint');
-    let res;
-    try {
-      res = await this.fetchJson(endpoint, { Authorization: `Bearer ${token}` });
-    } catch (e) {
-      this.log(`[oidc] userinfo unreachable: ${e instanceof Error ? e.message : String(e)}`);
-      throw new ServerError('External identity provider userinfo unavailable');
+    const nowSec = nowMs / 1000;
+    validateClaims(payload, config, nowSec);
+    let keys = await this.discovery.getSigningKeys();
+    if (kid !== undefined && !keys.some(key => key.kid === kid && keyMatchesAlg(key, alg))) {
+      keys = await this.discovery.getSigningKeys({ forceRefetchForUnknownKid: true });
     }
-    if (res.status === 401 || res.status === 403) this.reject(`userinfo refused the token (${res.status})`);
-    const body = res.body;
-    if (res.status !== 200 || !body || typeof body !== 'object' || Array.isArray(body)) throw new ServerError(`External identity provider userinfo answered ${res.status}`);
-    const info = body as Record<string, unknown>;
-    if (info.sub !== sub) this.reject('userinfo subject does not match the token');
-    const entry: UserinfoEntry = {
-      groups: groupsFromClaims(info, this.config.groupClaims),
-      email: strClaim(info.email) ?? strClaim(info.preferred_username),
-      name: strClaim(info.name),
-      until: Math.min(nowMs + this.config.userinfoCacheSeconds * 1000, exp * 1000),
+    const candidates = kid === undefined
+      ? keys.filter(key => keyMatchesAlg(key, alg)).slice(0, MAX_UNKEYED_CANDIDATES)
+      : keys.filter(key => key.kid === kid && keyMatchesAlg(key, alg));
+    if (!candidates.some(key => verifyJwsSignature(signingInput, signature, alg, key))) reject();
+    const { sub, iat, exp } = validateClaims(payload, config, nowSec);
+    const issuer = config.issuer;
+    const subjectKey = computeOidcSubjectKey(issuer, sub);
+    const match = config.groupsFrom === 'userinfo'
+      ? await this.userinfo(token, sub, subjectKey, nowMs, exp)
+      : this.match(payload, subjectKey);
+    return {
+      issuer, subject: sub, subjectKey, actorTag: computeOidcActorTag(issuer, sub),
+      matchedGroup: match.matchedGroup, clientId: match.matchedClientId, issuedAt: iat, expiresAt: exp,
     };
-    if (this.userinfo.size >= USERINFO_CACHE_MAX) {
-      for (const [k, v] of this.userinfo) if (v.until <= nowMs) this.userinfo.delete(k);
-      if (this.userinfo.size >= USERINFO_CACHE_MAX) this.userinfo.delete(this.userinfo.keys().next().value!);
+  }
+
+  private match(claims: Record<string, unknown>, subjectKey: string): Match {
+    const config = this.opts.config;
+    const groups = extractGroupsFromObject(claims, config.groupClaims);
+    const mapping = config.mappings.find(row => row.group === '*' || groups.includes(row.group));
+    if (!mapping) throw new OidcAccessDeniedError(config.issuer, subjectKey, groups.length);
+    return { matchedClientId: mapping.client, matchedGroup: mapping.group };
+  }
+
+  private async fetchUserinfo(token: string, sub: string, subjectKey: string): Promise<Match> {
+    const { userinfoEndpoint } = await this.discovery.getMetadata();
+    if (!userinfoEndpoint) throw new OidcProviderUnavailableError();
+    let response;
+    try {
+      response = await this.fetchHttps({
+        url: userinfoEndpoint, headers: { Authorization: 'Bearer ' + token, Accept: 'application/json' },
+        timeoutMs: 10_000, maxResponseBytes: OIDC_MAX_RESPONSE_BYTES,
+        allowedPrivateCidrs: this.opts.config.allowedPrivateCidrs,
+      });
+    } catch {
+      throw new OidcProviderUnavailableError();
     }
-    this.userinfo.set(key, entry);
-    return entry;
+    if (response.statusCode === 401 || response.statusCode === 403) reject();
+    if (response.statusCode !== 200) throw new OidcProviderUnavailableError();
+    const info = oidcJsonResponse(response, this.opts.onDiagnostic);
+    if (!info) throw new OidcProviderUnavailableError();
+    if (own(info, 'sub') !== sub) reject();
+    return this.match(info, subjectKey);
+  }
+
+  private async userinfo(token: string, sub: string, subjectKey: string, nowMs: number, exp: number): Promise<Match> {
+    const hash = digest(token);
+    const cached = this.userinfoCache.get(hash);
+    if (cached) {
+      this.userinfoCache.delete(hash);
+      if (cached.until > nowMs) {
+        this.userinfoCache.set(hash, cached);
+        return cached;
+      }
+    }
+    const pending = this.inflight.get(hash);
+    if (pending) return pending;
+    if (this.inflight.size >= USERINFO_MAX_INFLIGHT) throw new OidcProviderUnavailableError();
+    const request = this.fetchUserinfo(token, sub, subjectKey);
+    this.inflight.set(hash, request);
+    try {
+      const match = await request;
+      const until = Math.min(nowMs + this.opts.config.userinfoCacheSeconds * 1000, exp * 1000);
+      if (until > nowMs) {
+        if (this.userinfoCache.size >= USERINFO_CACHE_MAX_ENTRIES) {
+          const oldest = this.userinfoCache.keys().next();
+          if (!oldest.done) this.userinfoCache.delete(oldest.value);
+        }
+        this.userinfoCache.set(hash, { ...match, until });
+      }
+      return match;
+    } finally {
+      this.inflight.delete(hash);
+    }
   }
 }

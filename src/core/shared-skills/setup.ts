@@ -8,6 +8,7 @@ import { claimWorktree, getWorktreeBinding, readPersistenceBrain } from '../pers
 import { unboundBindCommand } from '../persistence/unbound-source.ts';
 import { activateSharedSkillPersistence } from '../persistence/skill-activation.ts';
 import { checkedContentRoot, existingAncestor, resolvedPath } from './setup-files.ts';
+import { sameRootIdentity, serializeFilesystemId, type RootFilesystemIdentity } from './receipt-root.ts';
 import { DEFAULT_SHARED_PACK_ID, packagedSharedSkillPolicy, packagedSharedSkills } from './setup-bundle.ts';
 import { publicationEnabled, setSharedSkillPolicy } from './policy.ts';
 import type { BrainEngine } from '../engine.ts';
@@ -17,9 +18,8 @@ import { initializeLocalPersistence, requestPrincipalForContext } from '../persi
 import { waitForWrite } from '../persistence/service.ts';
 import { isTerminal, type WriteRequest } from '../persistence/model.ts';
 
-export async function isNewContentDatabase(engine: BrainEngine): Promise<boolean> {
-  const [row] = await engine.executeRaw<{ fresh: boolean }>("SELECT to_regclass('public.pages') IS NULL AND to_regclass('public.config') IS NULL AND to_regclass('public.persistence_brain') IS NULL AS fresh");
-  return row?.fresh === true;
+export async function isNewContentDatabase(engine: Pick<BrainEngine, 'readFreshContentDatabase'>): Promise<boolean> {
+  return engine.readFreshContentDatabase();
 }
 
 export interface SharedContentOptions {
@@ -43,7 +43,7 @@ export interface SharedContentReceipt {
   stage: 'root' | 'owner' | 'pack' | 'complete';
   pending_actions: string[];
   owned_root: boolean;
-  root_identity?: { device: number; inode: number };
+  root_identity?: RootFilesystemIdentity;
   fresh_root_activation?: boolean;
 }
 
@@ -80,8 +80,7 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
   }
   const sourceId = options.sourceId ?? ctx.sourceId;
   const brain = await readPersistenceBrain(ctx.engine);
-  const [source] = await ctx.engine.executeRaw<{ id: string; incarnation: string; local_path: string | null }>(
-    'SELECT id,incarnation,local_path FROM sources WHERE id=$1 AND NOT archived', [sourceId]);
+  const source = await ctx.engine.readContentSetupSource(sourceId);
   if (!source) {
     throw opError('source_changed', 'Content setup requires an active selected source.',
       `Source ${sourceId} is archived or not registered. Check the registered sources, then run gbrain init again for an active one.`,
@@ -174,12 +173,13 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
       `${root} already has files. Pass --content-root a new or empty directory, or register that directory as a source with gbrain sources add.`);
   }
   if (prior?.owned_root && existed) {
-    const stat = statSync(root);
-    if (prior.root_identity ? prior.root_identity.device !== stat.dev || prior.root_identity.inode !== stat.ino : readdirSync(root).length > 0) {
+    const stat = statSync(root, { bigint: true });
+    const currentIdentity: RootFilesystemIdentity = { device: serializeFilesystemId(stat.dev), inode: serializeFilesystemId(stat.ino) };
+    if (prior.root_identity ? !sameRootIdentity(prior.root_identity, currentIdentity) : readdirSync(root).length > 0) {
       throw opError('local_conflict', 'The owned root changed or gained unverified files after setup was interrupted.',
         `${root} was replaced or gained files after content setup was interrupted, so setup stopped. Ask the user whether those files belong there before resuming gbrain init.`);
     }
-    receipt.root_identity = { device: stat.dev, inode: stat.ino };
+    receipt.root_identity = currentIdentity;
   }
   if (options.dryRun) {
     receipt.status = 'planned';
@@ -199,8 +199,8 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
     mkdirSync(root, { mode: 0o700 });
   }
   if (receipt.owned_root) {
-    const stat = statSync(root);
-    receipt.root_identity = { device: stat.dev, inode: stat.ino };
+    const stat = statSync(root, { bigint: true });
+    receipt.root_identity = { device: serializeFilesystemId(stat.dev), inode: serializeFilesystemId(stat.ino) };
     await saveContentReceipt(ctx, receipt);
   }
   if (options.git === 'init' && receipt.repository_kind !== 'git') {
@@ -258,7 +258,7 @@ export async function installPackagedSharedSkills(ctx: OperationContext, sourceI
   await initializeLocalPersistence(ctx);
   const principal = await requestPrincipalForContext(ctx);
   const [open] = await ctx.engine.executeRaw<WriteRequest>(`SELECT r.* FROM persistence_requests r JOIN sources s ON s.id=r.source_id AND s.incarnation=r.source_incarnation
-    WHERE r.operation='put_skill' AND r.source_id=$1 AND r.principal_kind=$2 AND r.principal_id=$3 AND r.intent->>'pack_id'=$4
+    WHERE r.operation IN ('put_skill','put_skill_git') AND r.source_id=$1 AND r.principal_kind=$2 AND r.principal_id=$3 AND r.intent->>'pack_id'=$4
       AND r.authority ? 'skillAdoptionPreconditions' AND r.state IN ('queued','deferred','running','recovering','committed') ORDER BY r.sequence DESC LIMIT 1`,
     [sourceId, principal.kind, principal.id, DEFAULT_SHARED_PACK_ID]);
   const resumed = open ? await waitForWrite(ctx.engine, open, ctx.config, ctx.writeWaitMs) : null;

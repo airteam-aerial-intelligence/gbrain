@@ -38,10 +38,14 @@ import { assertPhysicalRoot } from './physical-root.ts';
 import { isConnectorSourceKind } from './connector-identity.ts';
 import { MaintenanceWriteWait } from './maintenance-wait.ts';
 import { auditConflictsCommand, FILE_DRIFT_MESSAGE, liveFileDrift } from './drift-conflicts.ts';
+import { checkMaintenanceDriftAdmission } from './drift-classify.ts';
 import { lowerToDerivedTier, readDerivationDeclaration, recordTaintEdges, type DerivationDeclaration } from '../trust/taint.ts';
 import { derivationWriteTrust, raisePageLabelGuard, recordAgentPageLowering, storedPageTier } from '../trust/page-write.ts';
 import { sameInstantTies } from '../facts/claim-ties.ts';
 import type { LabelEdit } from './label-edit.ts';
+import { activationSuppressedSql } from '../eligibility/sql.ts';
+import { withPendingFenceRows } from '../eligibility/fence-overlay.ts';
+import { isTrustTier, minTrust, type TrustTier } from '../trust/tier.ts';
 import { refuseRuleFactTarget } from '../rules/admission.ts';
 import { factPreimages, recordConsolidationGeneration } from '../generations/adapters/fact-rows.ts';
 
@@ -209,7 +213,10 @@ async function prepareMaintenanceAdmission(engine: BrainEngine, authority: Maint
   // exists, so a producer that runs every cycle stops adding a conflict receipt per cycle. A replay above still returns its receipt.
   if (file && authority.binding && snapshot && !snapshot.page.deleted_at) {
     const live = await liveFileDrift(engine, authority.writer.sourceId, slug, snapshot);
-    if (live.still_present === true) throw maintenanceDriftRefusal(authority.writer.sourceId, slug);
+    if (live.still_present === true && await checkMaintenanceDriftAdmission(engine, {
+      sourceId: authority.writer.sourceId, sourceIncarnation: authority.writer.sourceIncarnation,
+      binding: authority.binding, slug, intent, snapshot, livePath: live.path ?? null,
+    }) === 'refuse') throw maintenanceDriftRefusal(authority.writer.sourceId, slug);
     // #6696 (A12): the recorded canonical file is gone, so publication would refuse source_changed; refuse before a request exists.
     if (live.reason === CANONICAL_FILE_MISSING && !PUBLISHES_WITHOUT_FILE.has(String(intent.kind))) throw maintenanceGhostRefusal(authority.writer.sourceId, slug);
   }
@@ -392,7 +399,7 @@ export async function verifyMaintenanceOutputs(engine: BrainEngine, authority: M
   return authority.binding ? refs.length : 0;
 }
 
-export interface FactSnapshot { id: number; value: Record<string, unknown>; }
+export interface FactSnapshot { id: number; value: Record<string, unknown>; trust_tier?: string | null; flagged?: boolean; }
 
 /**
  * Which members of a consolidation cluster end, and at which later member's effective time: the first one that says
@@ -440,9 +447,9 @@ export async function readFacts(engine: BrainEngine, sourceId: string, ids: numb
       'source',f.source,'source_session',f.source_session,'confidence',f.confidence,
       'claim_metric',f.claim_metric,'claim_value',f.claim_value,'claim_unit',f.claim_unit,'claim_period',f.claim_period,
       'event_type',f.event_type,'dimension',f.dimension,'value',f.value,'dim_status',f.dim_status,'attributed_to',f.attributed_to
-    ) AS value FROM facts f
+    ) AS value,f.trust_tier,${activationSuppressedSql('facts', 'f')} AS flagged FROM facts f
     WHERE f.source_id=$1 AND f.id=ANY($2::bigint[]) ORDER BY f.id${lock ? ' FOR UPDATE' : ''}`, [sourceId, ids]);
-  return rows.map(row => ({ ...row, id: Number(row.id) }));
+  return rows.map(row => ({ ...row, id: Number(row.id), flagged: row.flagged === true }));
 }
 
 export async function submitMaintenanceConsolidation(engine: BrainEngine, authority: MaintenanceAuthority,
@@ -655,10 +662,25 @@ async function prepareFactFenceAdoption(unbounded: BrainEngine, row: WriteReques
     if (occupied.length) throw opError('revision_conflict', 'An adopted fence position is already owned by another fact.',
       `Another fact took a fence row on ${row.slug} in ${row.source_id} before adoption request ${row.request_id} published; nothing was written. The next fact backfill run plans from the current fence.`,
       { fix: receiptFix(row) });
+    return current;
   };
-  await check(engine, false);
+  const checkedFacts = await check(engine, false);
+  const pendingNums: number[] = [];
+  let pendingTier: TrustTier | null = null;
+  let pendingUnconfirmed = false;
+  for (const assignment of facts) {
+    const snap = checkedFacts.find(f => f.id === assignment.id);
+    if (snap && isTrustTier(snap.trust_tier) && snap.trust_tier !== 'user_confirmed') {
+      pendingNums.push(assignment.row_num);
+      pendingTier = pendingTier ? minTrust(pendingTier, snap.trust_tier) : snap.trust_tier;
+      if (snap.flagged === true) pendingUnconfirmed = true;
+    }
+  }
   const pageRow = { ...row, intent: { kind: 'managed_maintenance_page', content: p.content, expected_revision: p.expected_revision } };
-  const prepared = await preparePageMutation(unbounded, pageRow, config, undefined, undefined, { clock });
+  const preparePage = () => preparePageMutation(unbounded, pageRow, config, undefined, undefined, { clock });
+  const prepared = pendingNums.length && pendingTier
+    ? await withPendingFenceRows({ sourceId: row.source_id, slug: row.slug, rowNums: pendingNums, tier: pendingTier, unconfirmed: pendingUnconfirmed }, preparePage)
+    : await preparePage();
   const holding = held ? await prepareFenceRowRetirement(unbounded, pageRow, config, fromSlug, { note: String(p.note), remove: p.note === 'moved',
     rowNum: (await readFacts(engine, row.source_id, facts.map(f => f.id))).map(f => Number(f.value.row_num)), validUntil: null, drop: drop.map(d => d.row_num) }) : null;
   // GST-2492 (A2): a row removed from its holding page (it moved where not every reader of that page can read) leaves the

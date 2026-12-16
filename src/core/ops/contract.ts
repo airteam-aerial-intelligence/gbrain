@@ -166,6 +166,8 @@ export class OperationError extends Error {
       ...(this.fenceIssues?.length ? { fence_issues: this.fenceIssues } : {}),
       ...(this.withdrawn ? { withdrawn: this.withdrawn } : {}),
       ...(this.writableSourceIds ? { writable_source_ids: this.writableSourceIds } : {}),
+      ...(this.retryable !== undefined ? { retryable: this.retryable } : {}),
+      ...(provesNotAdmitted(this) ? { not_admitted: true } : {}),
       ...(this.contractVersion !== undefined ? { contract_version: this.contractVersion } : {}),
     };
   }
@@ -303,7 +305,8 @@ export interface AuthInfo {
    * External OIDC (docs/mcp/EXTERNAL_OIDC.md): the IdP-verified person behind a call whose grant is the mapped
    * OAuth client's (`principal`). Attribution metadata only; nothing that authorizes reads it.
    */
-  externalIdentity?: { issuer: string; subject: string; actor: string; email?: string; name?: string; matchedGroup: string };
+  // Airteam fork wiring sets `actor` (+ email/name); upstream's unwired grant projection sets subjectKey/actorTag.
+  externalIdentity?: { issuer: string; subject: string; matchedGroup: string; actor?: string; email?: string; name?: string; subjectKey?: string; actorTag?: string };
   /**
    * GBRA-218: the live member this credential is bound to and its groups, joined by the verifier
    * (null = unbound). Undefined when no verifier joined it; src/core/access/caller.ts then looks the

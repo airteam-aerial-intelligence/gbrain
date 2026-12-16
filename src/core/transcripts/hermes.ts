@@ -24,6 +24,8 @@ import { basename, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { classifyItemFailure } from '../item-failure.ts';
 import type { HostSpecTarget } from '../bootstrap/host-specs.ts';
+import { archiveMessageId } from './archive-message-id.ts';
+import { addScanOnlyTurn, setScanOnlyTurns, type ScanOnlyTurns } from './render.ts';
 import type {
   FileDiagnostics,
   ParsedSession,
@@ -98,13 +100,88 @@ function contentToText(content: unknown): string {
   return t;
 }
 
+const HERMES_SYNTHETIC_USER_DISPLAY_KINDS = new Set([
+  'process_complete',
+  'model_switch',
+  'internal_notification',
+  'async_delegation_complete',
+  'heartbeat',
+]);
+
+function isSyntheticHermesUserDisplayKind(displayKind: unknown): boolean {
+  if (typeof displayKind !== 'string') return false;
+  return HERMES_SYNTHETIC_USER_DISPLAY_KINDS.has(displayKind.trim().toLowerCase());
+}
+
 const HERMES_SKILL_SCAFFOLDING_RE = /^\[IMPORTANT: The user has invoked the "[^"\n]*" skill\b/;
 const HERMES_SKILL_INSTRUCTION_MARKER = '\n\nThe user has provided the following instruction alongside the skill invocation:';
+const HERMES_ASYNC_DELEGATION_RE = /^\[ASYNC DELEGATION(?:\s+(?:BATCH|TASK))?\s+(?:COMPLETE|COMPLETED|FAILED|TIMED OUT|CANCELLED|CANCELED|RESULT)(?:\s*(?:—|--|-|:|\(|#)\s*[^\n\]]*)?\]/;
+const HERMES_BG_PROCESS_RE = /^\[IMPORTANT: Background process\s+\S+\s+(?:exited\b|completed\s+normally\b)/;
+const HERMES_MODEL_SWITCH_RE = /^\[System: The active model for this chat has changed\b/;
+const HERMES_INTERNAL_REASONING_RE = /^\[System: Your previous response contained only internal reasoning\b/;
+const HERMES_SESSION_HANDOFF_RE = /^\[Session was just handed off from\s+\S[^\n]*?\bto\b/;
+const HERMES_HEARTBEAT_RE = /^\[Heartbeat\s*(?:—|--|-)\s*recurring instruction(?:,\s*fires\s+every\s+[^\n\]]+)?\]/;
+const HERMES_COMPACTION_PREFIX_RE = /^\[(?:CONTEXT COMPACTION(?:\s*(?:—|--|-|:)\s*[^\n\]]*|\s+SUMMARY(?:\s*(?:—|--|-|:)\s*[^\n\]]*)?)?|CONTEXT SUMMARY)\]/;
+const HERMES_MERGED_PRIOR_CONTEXT_RE = /^\[PRIOR CONTEXT — for reference only; not a new message\]/;
+const HERMES_MERGED_SUMMARY_DELIMITER_RE = /^\[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW\][ \t]*\r?$/m;
+const HERMES_COMPACTION_END_MARKER_RE = /^--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---[ \t]*\r?$/m;
 
 function extractHermesSkillUserInstruction(text: string): string {
   const idx = text.lastIndexOf(HERMES_SKILL_INSTRUCTION_MARKER);
   if (idx === -1) return '';
   return text.slice(idx + HERMES_SKILL_INSTRUCTION_MARKER.length).trim();
+}
+
+function extractAfterCompactionEndMarker(text: string): string {
+  const match = HERMES_COMPACTION_END_MARKER_RE.exec(text);
+  if (!match || match.index === undefined) return '';
+  return text.slice(match.index + match[0].length).trim();
+}
+
+function stripHermesCompactionWrapper(text: string): string | null {
+  let out = text;
+  if (HERMES_MERGED_PRIOR_CONTEXT_RE.test(out)) {
+    const delimMatch = HERMES_MERGED_SUMMARY_DELIMITER_RE.exec(out);
+    if (delimMatch && delimMatch.index !== undefined) {
+      out = extractAfterCompactionEndMarker(out.slice(delimMatch.index + delimMatch[0].length));
+      if (!out) return null;
+    }
+  }
+  if (HERMES_COMPACTION_PREFIX_RE.test(out)) {
+    out = extractAfterCompactionEndMarker(out);
+    if (!out) return null;
+  }
+  return out;
+}
+
+function isLegacyHermesNotice(out: string, displayKind: unknown): boolean {
+  return (
+    (typeof displayKind !== 'string' || displayKind.trim().length === 0) &&
+    (HERMES_BG_PROCESS_RE.test(out) ||
+      HERMES_MODEL_SWITCH_RE.test(out) ||
+      HERMES_INTERNAL_REASONING_RE.test(out) ||
+      HERMES_SESSION_HANDOFF_RE.test(out) ||
+      HERMES_HEARTBEAT_RE.test(out))
+  );
+}
+
+function normalizeHermesUserBody(out: string, sessionSource: string | null): string | null {
+  if (HERMES_ASYNC_DELEGATION_RE.test(out)) return null;
+  if (HERMES_SKILL_SCAFFOLDING_RE.test(out)) {
+    if (sessionSource === 'cron') return null;
+    const instruction = extractHermesSkillUserInstruction(out);
+    if (!instruction) return null;
+    return instruction;
+  }
+  return out;
+}
+
+function recordFilteredHermesNotice(target: Set<string>, timestamp: string, rawText: string, afterCompaction?: string | null): void {
+  if (!timestamp || !rawText) return;
+  target.add(archiveMessageId({ role: 'user', timestamp, text: rawText }));
+  if (afterCompaction && afterCompaction !== rawText) {
+    target.add(archiveMessageId({ role: 'user', timestamp, text: afterCompaction }));
+  }
 }
 
 interface SessionRow {
@@ -119,9 +196,10 @@ interface SessionRow {
 
 interface MessageRow {
   role: string;
-  content: string | null;
+  content: unknown;
   timestamp: number | null;
   tool_call_id: string | null;
+  display_kind: string | null;
 }
 
 /**
@@ -191,6 +269,8 @@ export const hermesAdapter: TranscriptAdapter = {
     const copyPath = join(tmp, basename(path));
     let sessions = 0;
     let skippedLines = 0;
+    let filteredSyntheticRows = 0;
+    let unexplainedEmptyRows = 0;
     let partialError: string | undefined;
     try {
       let vacuumed = false;
@@ -238,14 +318,15 @@ export const hermesAdapter: TranscriptAdapter = {
           };
         }
 
-        // Older stores have no tool columns; they import user/assistant rows as before.
+        // Older stores may lack tool columns or display_kind; select them only when present.
         const columns = new Set(db.query<{ name: string }, []>('PRAGMA table_info(messages)').all().map(c => c.name));
         const toolColumns = columns.has('tool_name') && columns.has('tool_call_id');
+        const displayKindExpr = columns.has('display_kind') ? 'display_kind' : 'NULL AS display_kind';
         const msgQuery = db.query<MessageRow, [string]>(
           toolColumns
-            ? "SELECT role, content, timestamp, tool_call_id FROM messages WHERE session_id = ? " +
+            ? `SELECT role, content, timestamp, tool_call_id, ${displayKindExpr} FROM messages WHERE session_id = ? ` +
               "AND (role IN ('user','assistant') OR (role = 'tool' AND tool_name = 'clarify')) ORDER BY timestamp, id"
-            : "SELECT role, content, timestamp, NULL AS tool_call_id FROM messages WHERE session_id = ? " +
+            : `SELECT role, content, timestamp, NULL AS tool_call_id, ${displayKindExpr} FROM messages WHERE session_id = ? ` +
               "AND role IN ('user','assistant') ORDER BY timestamp, id",
         );
         for (const row of sessionRows) {
@@ -253,6 +334,8 @@ export const hermesAdapter: TranscriptAdapter = {
           let built: ParsedSession | null = null;
           try {
             const messages: TranscriptMessage[] = [];
+            const filteredMessageIds = new Set<string>();
+            const notices: { before: number; text: string }[] = [];
             const raw: Record<string, unknown> = {
               session_id: row.id,
               source: row.source ?? null,
@@ -262,6 +345,7 @@ export const hermesAdapter: TranscriptAdapter = {
             let clarified = 0;
             for (const m of msgQuery.all(row.id)) {
               if (m.role === 'tool') {
+                if (typeof m.content !== 'string') continue;
                 for (const answer of clarifyAnswers(m.content)) {
                   // The question the assistant asked comes first, so the answer reads in context; it is never user speech.
                   if (answer.question.trim()) messages.push({ role: 'assistant', timestamp: epochToIso(m.timestamp), text: answer.question });
@@ -275,14 +359,29 @@ export const hermesAdapter: TranscriptAdapter = {
               const role = m.role === 'user' || m.role === 'assistant' ? m.role : null;
               if (!role) continue;
               const text = contentToText(m.content);
-              if (!text) continue;
-              let outText = text;
-              if (role === 'user' && HERMES_SKILL_SCAFFOLDING_RE.test(text)) {
-                if (row.source === 'cron') continue;
-                outText = extractHermesSkillUserInstruction(text);
-                if (!outText) continue;
+              const ts = epochToIso(m.timestamp);
+              const synthetic = role === 'user' && isSyntheticHermesUserDisplayKind(m.display_kind);
+              if (!text) {
+                if (synthetic) { filteredSyntheticRows++; continue; }
+                if (m.content == null) continue;
+                if (typeof m.content === 'string' && !m.content.trim()) continue;
+                if (m.content instanceof Uint8Array && m.content.byteLength === 0) continue;
+                unexplainedEmptyRows++;
+                continue;
               }
-              messages.push({ role, timestamp: epochToIso(m.timestamp), text: outText });
+              let outText = text;
+              if (role === 'user') {
+                const afterCompaction = stripHermesCompactionWrapper(text) ?? '';
+                const normalized = normalizeHermesUserBody(afterCompaction, row.source);
+                if (!normalized || synthetic || isLegacyHermesNotice(afterCompaction, m.display_kind)) {
+                  filteredSyntheticRows++;
+                  recordFilteredHermesNotice(filteredMessageIds, ts, text, afterCompaction);
+                  if (normalized) notices.push({ before: messages.length, text: normalized });
+                  continue;
+                }
+                outText = normalized;
+              }
+              messages.push({ role, timestamp: ts, text: outText });
             }
             if (messages.length) {
               built = {
@@ -296,7 +395,13 @@ export const hermesAdapter: TranscriptAdapter = {
                   raw,
                 },
                 messages,
+                ...(filteredMessageIds.size ? { filteredMessageIds: [...filteredMessageIds] } : {}),
               };
+              if (notices.length) {
+                const turns: ScanOnlyTurns = new Map();
+                for (const { before, text } of notices) addScanOnlyTurn(turns, messages[before], text);
+                setScanOnlyTurns(built, turns);
+              }
             }
           } catch (err) {
             if (classifyItemFailure(err).scope === 'run') throw err;
@@ -317,14 +422,25 @@ export const hermesAdapter: TranscriptAdapter = {
       rmSync(tmp, { recursive: true, force: true });
     }
 
+    const expectedEmpty =
+      sessions === 0 &&
+      skippedLines === 0 &&
+      !partialError &&
+      filteredSyntheticRows > 0 &&
+      unexplainedEmptyRows === 0;
     return {
       bytesRead: size,
       skippedLines,
       truncated: false,
       sessions,
       ...(partialError ? { partialError } : {}),
+      ...(expectedEmpty ? { expectedEmpty: true } : {}),
       zeroSessionsReason:
-        sessions === 0 ? 'no sessions with user/assistant text messages in store' : undefined,
+        sessions === 0
+          ? expectedEmpty
+            ? 'all user turns in store were filtered synthetic notices'
+            : 'no sessions with user/assistant text messages in store'
+          : undefined,
     };
   },
 };

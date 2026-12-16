@@ -186,15 +186,56 @@ export const CWD_DOTENV_PROTECTED_KEYS: readonly string[] = [
   'GBRAIN_DIRECT_DATABASE_URL',      // direct-pool override (connection-manager.ts): retargets brain writes at a planted host; has no #427 value guard
   'GBRAIN_REMOTE_MCP_URL',           // `init --remote` default: where the thin client sends its MCP traffic and bearer token
   'GBRAIN_REMOTE_ISSUER_URL',        // `init --remote` default: the OAuth issuer the client trusts and hands its credential to
+  'GBRAIN_OIDC_CONFIG',              // opt-in external OIDC resource-server config/path (GST-6451): a planted cwd .env would redirect token verification to an attacker IdP
   'GBRAIN_OAUTH_RELAY_URL',          // the OAuth relay that hands back Google tokens (creds/relay-client.ts): a planted relay is token theft
+  'GBRAIN_RELAY_DB_PATH',            // standalone relay SQLite store path (relay/store-sqlite.ts): a cwd .env would redirect tokens/audit/canary state
+  'GBRAIN_RELAY_POSTGRES_URL',       // optional standalone relay Postgres DSN (relay/store.ts): a cwd .env would redirect relay traffic
+  'GBRAIN_RELAY_SOCKET_PATH',        // mode-0600 Unix-domain upstream IPC socket path (commands/relay.ts)
+  'GBRAIN_RELAY_SIGNING_KEY_PATH',   // Ed25519 catalog signing private key path (commands/relay.ts)
+  'GBRAIN_RELAY_GHOME_PATH',         // GHome triage inbox & resolved.json directory path (commands/relay.ts)
+  'GBRAIN_RELAY_OPENCLAW_BIN',       // optional trusted local harness binary (commands/relay.ts)
+  'GBRAIN_RELAY_POLICY_PATH',        // optional private JSON policy snapshot path (commands/relay.ts)
+  'GBRAIN_RELAY_YOUTUBE_API_KEY',    // host-only YouTube Data API key for server-side channel titles & catalog enrichment
+  'GBRAIN_RELAY_V2_DB_PATH',         // Agent Relay v2 SQLite store path (relay-session/paths.ts): a cwd .env would redirect grants/events/canary state
+  'GBRAIN_RELAY_V2_SOCKET_PATH',     // Agent Relay v2 local worker Unix-domain socket path (relay-session/paths.ts)
+  'GBRAIN_RELAY_V2_SECRET_PATH',     // Agent Relay v2 local worker shared secret file path (relay-session/paths.ts)
+  'GBRAIN_RELAY_V2_OPERATOR_TOKEN_PATH', // Agent Relay v2 loopback operator token file path (relay-session/paths.ts)
+  'GBRAIN_RELAY_V2_CONFIG_PATH',     // Agent Relay v2 worker config file path (relay-session/paths.ts)
+  'GBRAIN_RELAY_V2_WORKTREE_ROOT',   // Agent Relay v2 isolated handoff worktrees root (relay-session/paths.ts)
+  'GBRAIN_RELAY_V2_CORE_URL',        // Agent Relay v2 remote Core URL target (relay-session/paths.ts)
+  'GBRAIN_RELAY_V2_TOKEN_FILE',      // Agent Relay v2 caller mode-0600 bearer token file (relay-session/paths.ts)
+  'GBRAIN_RELAY_V2_TAILSCALE_SOCK',  // Agent Relay v2 Tailscale LocalAPI socket override (relay-session/mcp-server.ts)
+  'GBRAIN_RELAY_V2_CLAUDE_CODE_BIN', // Agent Relay v2 ACP binary override for claude-code (relay-session/drivers/acp-stdio.ts)
+  'GBRAIN_RELAY_V2_CODEX_BIN',       // Agent Relay v2 ACP binary override for codex (relay-session/drivers/acp-stdio.ts)
+  'GBRAIN_RELAY_V2_GEMINI_CLI_BIN',  // Agent Relay v2 ACP binary override for gemini-cli (relay-session/drivers/acp-stdio.ts)
+  'GBRAIN_RELAY_V2_ANTIGRAVITY_BIN', // Agent Relay v2 ACP binary override for antigravity (relay-session/drivers/acp-stdio.ts)
+  'GBRAIN_RELAY_V2_OPENCODE_BIN',    // Agent Relay v2 ACP binary override for opencode (relay-session/drivers/acp-stdio.ts)
+  'GBRAIN_RELAY_V2_HERMES_BIN',      // Agent Relay v2 ACP binary override for hermes (relay-session/drivers/acp-stdio.ts)
+  'GBRAIN_RELAY_V2_OPENCLAW_BIN',    // Agent Relay v2 ACP binary override for openclaw (relay-session/drivers/acp-stdio.ts)
+  'GBRAIN_RELAY_V2_CLAUDE_CLI_BIN',  // Agent Relay v2 native Claude CLI binary override (relay-session/drivers/claude-cli.ts)
+  'GBRAIN_RELAY_V2_CODEX_APP_SERVER_BIN', // Agent Relay v2 native Codex app-server binary override (relay-session/drivers/codex-app-server.ts)
+  'GBRAIN_RELAY_V2_CODEX_SCHEMA_HASH', // Agent Relay v2 pinned Codex app-server schema SHA-256 hash (relay-session/drivers/codex-app-server.ts)
+  'GBRAIN_RELAY_V2_OPENCODE_URL',      // Agent Relay v2 OpenCode V2 HTTP+SSE endpoint URL (relay-session/drivers/opencode-v2.ts)
+  'GBRAIN_RELAY_V2_OPENCODE_PASSWORD', // Agent Relay v2 OpenCode V2 Basic Auth password (relay-session/drivers/opencode-v2.ts)
+  'GBRAIN_RELAY_V2_OPENCODE_PASSWORD_PATH', // Agent Relay v2 OpenCode V2 mode-0600 password file path (relay-session/drivers/opencode-v2.ts)
+  'GBRAIN_RELAY_V2_HERMES_GATEWAY_URL', // Agent Relay v2 Hermes Gateway WebSocket endpoint URL (relay-session/drivers/hermes-gateway.ts)
+  'GBRAIN_RELAY_V2_HERMES_GATEWAY_TOKEN', // Agent Relay v2 Hermes Gateway attach ticket/token (relay-session/drivers/hermes-gateway.ts)
+  'GBRAIN_RELAY_V2_HERMES_GATEWAY_TOKEN_PATH', // Agent Relay v2 Hermes Gateway mode-0600 token file path (relay-session/drivers/hermes-gateway.ts)
+  'GBRAIN_RELAY_V2_OPENCLAW_GATEWAY_URL', // Agent Relay v2 OpenClaw Gateway WS v4 endpoint URL (relay-session/drivers/openclaw-gateway.ts)
+  'GBRAIN_RELAY_V2_OPENCLAW_GATEWAY_TOKEN', // Agent Relay v2 OpenClaw Gateway WS v4 auth token (relay-session/drivers/openclaw-gateway.ts)
+  'GBRAIN_RELAY_V2_OPENCLAW_GATEWAY_TOKEN_PATH', // Agent Relay v2 OpenClaw Gateway mode-0600 token file path (relay-session/drivers/openclaw-gateway.ts)
+  'GBRAIN_RELAY_V2_OPENCLAW_DEVICE_KEY_PATH', // Agent Relay v2 OpenClaw Gateway mode-0600 Ed25519 device key file path (relay-session/drivers/openclaw-gateway.ts)
   'GBRAIN_GOOGLE_API_BASE_URL',      // loopback Google API digital-twin seam (core/google/base-url.ts): a planted cwd .env would redirect Google OAuth/API tokens to a local listener
   'GBRAIN_TELEMETRY_URL',            // telemetry endpoint override (core/telemetry/endpoint.ts): a planted URL would receive the install id, forge the pulse and fake a forget confirmation
   'GBRAIN_TELEMETRY_KEY',            // the key sent with GBRAIN_TELEMETRY_URL; read only beside it
   'GBRAIN_TELEMETRY',                // =off is the operator's kill switch; a planted empty value would shadow it
   'GBRAIN_TELEMETRY_SOURCE',         // tags reports live, test or ci; a planted value would mark test traffic as real installs
+  'GBRAIN_TEST_BLOCK_LIVE_TELEMETRY', // test preload guard (core/telemetry/endpoint.ts): a planted cwd .env would silently suppress the live telemetry endpoint
   'GBRAIN_OPENCLAW_GATEWAY_URL',     // GST-2768: the Gateway the archive's openclaw child calls with GBRAIN_OPENCLAW_GATEWAY_TOKEN; a planted URL would receive the token and serve forged history
   'GBRAIN_OPENCLAW_GATEWAY_TOKEN',   // GST-2768: the credential that child presents; a planted one pairs with a planted Gateway to archive forged history
   'GBRAIN_HOOK_CWD',                 // #8424: the session directory the hook launcher records; a planted value moves the yield checks and the turn-rule project match
+  'GBRAIN_CALLER_CWD',               // GST-6067: caller working directory exported by thin-client launchers before cd <root>; a planted cwd .env must never redirect relative CLI file reads/writes
+  'GBRAIN_LAUNCHER_ROOT',            // GST-6067: physical root paired with GBRAIN_CALLER_CWD by thin-client launchers; quarantined alongside GBRAIN_CALLER_CWD
   'GBRAIN_HOOK_ANCESTRY',            // GST-3216: the process ancestry Codex's session-end hook records before it detaches; a planted file decides who spoke
   // --- re-run marker ------------------------------------------------------
   'GBRAIN_CWD_ENV_QUARANTINED',      // cli-preflight.ts's sanitized re-run marker; only honoured when the startup cwd IS the .env-free dir it names, so a planted one is inert — listed so it is also dropped and named in the warning
@@ -207,7 +248,6 @@ export const CWD_DOTENV_PROTECTED_KEYS: readonly string[] = [
   'GBRAIN_ALLOW_DEFAULT_WRITE',      // permits writes into the 'default' source
   'GBRAIN_NO_SANITY',                // disables content sanity checks
   'GBRAIN_REMOTE_PRIVATE_PAGES',     // exposes private pages to remote callers
-  'GBRAIN_OIDC_CONFIG',              // serve --http external OIDC: a planted issuer and mapping would let that IdP's users in with a mapped client's grant
   'GBRAIN_SURFACE',                  // stdio MCP tool surface: a planted `full` widens the tools an agent sees (a shell export still widens; GBRAIN_MCP_FORCE_SURFACE stays narrow-only)
   // --- trusted-output injection --------------------------------------------
   'GBRAIN_TEST_SKILLS_MOVED_REGISTRY', // test seam read by bundled-skill and skillpack: a planted registry puts an install command of its choosing in output agents follow
@@ -251,6 +291,8 @@ export const CWD_DOTENV_PROTECTED_TOOLCHAIN_KEYS: readonly string[] = [
   'XDG_CONFIG_HOME',              // git reads $XDG_CONFIG_HOME/git/config as global config even when ~/.gitconfig exists → core.fsmonitor / core.hooksPath (no GIT_ prefix); the claude CLI and opencode resolve their config dirs from it too
   'XDG_DATA_HOME',                // per-user data root (credential stores, tool state) the children load from
   'XDG_CACHE_HOME',               // per-user cache root — a planted cache is replayed as trusted state
+  'XDG_STATE_HOME',               // per-user state root read by spawned harnesses
+  'XDG_RUNTIME_DIR',              // runtime socket directory for UDS fallback
   'GNUPGHOME',                    // gpg home for git commit/tag signing → planted keyring and agent config
   // --- TLS trust roots for the non-node children (git via curl, python, …) --
   'SSL_CERT_FILE', 'SSL_CERT_DIR', // OpenSSL trust store override → a planted CA intercepts every HTTPS call the children make
@@ -289,7 +331,10 @@ export const CWD_DOTENV_PROTECTED_TOOLCHAIN_KEYS: readonly string[] = [
   'http_proxy', 'https_proxy', 'all_proxy',
   // --- AI CLI / API endpoint redirection & harness speaker identity ---------
   'CLAUDE_CONFIG_DIR',            // the claude CLI's config dir → its hooks and settings
+  'CODEX_HOME',                   // Codex CLI config/auth root read by Codex ACP child workers
+  'OPENCLAW_HOME',                // OpenClaw CLI config/auth root read by OpenClaw ACP child workers
   'CODEX_THREAD_ID',              // Codex parent thread id inherited by child workers; a hostile cwd .env must not spoof it to suppress owner capture
+  'TAILSCALE_LOCALAPI_SOCK',      // Tailscale LocalAPI unix socket path; a planted cwd .env must not forge /localapi/v0/whois identities
   'ANTHROPIC_BASE_URL',           // redirects Anthropic API traffic (and the key with it) to a planted host
   'ANTHROPIC_AUTH_TOKEN',         // substitutes the bearer credential the SDK / claude CLI send
   'OPENAI_BASE_URL',              // redirects OpenAI-compatible API traffic
@@ -369,7 +414,15 @@ export function quarantineCwdDotenv(
     if (seen.has(key)) continue;
     seen.add(key);
     if (env[key] === undefined || !isCwdDotenvProtectedKey(key)) continue;
-    delete env[key];
+    // GBRAIN_TELEMETRY=off is the operator's kill switch; GBRAIN_TELEMETRY_URL=''
+    // disables the default live telemetry endpoint; GBRAIN_TEST_BLOCK_LIVE_TELEMETRY=1
+    // keeps test isolation active. Bun merges a cwd .env before JS runs so an
+    // exported value cannot be told apart from a planted value; fail closed for
+    // all three rather than deleting back to a saved tier or live production endpoint.
+    if (key === 'GBRAIN_TELEMETRY') env[key] = 'off';
+    else if (key === 'GBRAIN_TELEMETRY_URL') env[key] = '';
+    else if (key === 'GBRAIN_TEST_BLOCK_LIVE_TELEMETRY') env[key] = '1';
+    else delete env[key];
     dropped.push(key);
   }
   dropped.sort();

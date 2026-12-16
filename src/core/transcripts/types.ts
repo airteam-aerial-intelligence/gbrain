@@ -31,6 +31,7 @@ export type TranscriptFormat =
   | 'openclaw'
   | 'hermes'
   | 'grok'
+  | 'gemini-cli'
   | 'chatgpt'
   | 'claude-export';
 
@@ -68,6 +69,8 @@ export interface ParsedSession {
   meta: TranscriptSessionMeta;
   /** Oldest → newest. Empty-message sessions are skipped by the caller. */
   messages: TranscriptMessage[];
+  /** Archive message IDs of recognized synthetic notices still present in the source store that the adapter filtered out. */
+  filteredMessageIds?: string[];
 }
 
 /**
@@ -139,6 +142,7 @@ const SLUG_DIRS: Record<TranscriptFormat, string> = {
   openclaw: 'conversations/sessions',
   hermes: 'conversations/sessions',
   grok: 'conversations/sessions',
+  'gemini-cli': 'conversations/sessions',
   chatgpt: 'conversations/chatgpt',
   'claude-export': 'conversations/claude',
 };
@@ -149,6 +153,7 @@ const HARNESS_FORMATS: ReadonlySet<TranscriptFormat> = new Set([
   'openclaw',
   'hermes',
   'grok',
+  'gemini-cli',
 ]);
 
 export const TRANSCRIPT_PROVIDER_RE = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9])){0,39}$/;

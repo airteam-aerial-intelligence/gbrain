@@ -64,7 +64,7 @@ export function isSensitiveConfigKey(key: string): boolean {
  * `unset` to the DB plane). */
 const FILE_PLANE_DOTTED_KEYS: ReadonlySet<string> = new Set([
   'push.allow_unverified_remote',
-  'hooks.stop_push_debounce_min',
+  'hooks.stop_push_debounce_min', 'context.prompt_cache_mode',
   'secrets.on_push', // GST-2988: every publisher reads it engine-free (git/redact-unpushed.ts onPushMode)
   'secrets.on_write', // the brain host's operator alone sets it (persistence/write-secrets.ts onWriteMode)
   'backup.check_enabled',
@@ -448,7 +448,7 @@ async function setConfigWithDecideHooks(engine: BrainEngine, key: string, value:
   }
   if (key.startsWith('persistence.')) await (await import('./config/preparation-keys.ts')).refuseInvalidPreparationValue(engine, key, value);
   if (key.startsWith('facts.')) await (await import('./config/facts-values.ts')).refuseInvalidFactsConfigValue(key, value);
-  await engine.setConfig(key, value);
+  await engine.setConfig(key, value); const capCache = await import('../cli/capacity-shared-cache.ts'); if (capCache.isCapacityConfigKey(key)) capCache.invalidateSharedCapacityCache(engine);
   if (key === 'search.contextual_retrieval') console.log((await import('./config/contextual-mode-hint.ts')).contextualModeHint());
   if (key === 'auto_chronicle') await acknowledgeAutoChronicle(engine, value);
   if (key === 'cycle.synthesize_people.enabled' && value === 'true') console.log(await (await import('../core/people/synthesize.ts')).recordPeopleLabelConsent(engine));
@@ -582,6 +582,7 @@ async function setFilePlaneKey(key: string, value: string, tail: string[]): Prom
           'gbrain config set push.allow_unverified_remote false',
       );
     }
+  } else if (key === 'context.prompt_cache_mode') { const r = (await import('../core/context/turn-tail.ts')).setFilePromptCacheMode(cfg, value, saveConfig); if (!r.ok) { console.error(r.error); process.exit(1); } console.log(r.message);
   } else if (key === 'secrets.on_push') {
     if (value !== 'redact' && value !== 'refuse') {
       console.error(`[config] ${key} must be redact (the default: secrets in unpushed commits are replaced by store markers before the push) or refuse (the push is held instead)`);
@@ -695,7 +696,7 @@ export async function tryRunConfigThinClient(args: string[]): Promise<boolean> {
     return true;
   }
   if (action === 'get' && rest.length === 0) {
-    const { loadConfigFileOnly } = await import('../core/config.ts');
+    const { configPath, loadConfigFileOnly } = await import('../core/config.ts');
     const branch = loadConfigFileOnly()?.self_upgrade as Record<string, unknown> | undefined;
     const val = branch?.[key.slice(SELF_UPGRADE_KEY_PREFIX.length)];
     if (val === undefined || val === null) {
@@ -703,7 +704,7 @@ export async function tryRunConfigThinClient(args: string[]): Promise<boolean> {
       process.exit(1);
     }
     console.log(typeof val === 'string' ? val : JSON.stringify(val));
-    console.error('[config] source: file plane (~/.gbrain/config.json)');
+    console.error(`[config] source: file plane (${configPath()})`);
     return true;
   }
   return false;
@@ -807,9 +808,10 @@ export async function runConfig(engine: BrainEngine, args: string[]) {
         const { loadConfigFileOnly, saveConfig } = await import('../core/config.ts');
         const cfg = loadConfigFileOnly();
         if (cfg) {
+          const { clearFileAudience } = await import('../core/facts/writeback-audience.ts');
           for (const k of dualPlaneMatches) {
             if (k === BRAIN_AUDIENCE_KEY) {
-              if (cfg.brain && 'audience' in cfg.brain) { delete cfg.brain.audience; fileSwept.push(k); }
+              if (clearFileAudience(cfg)) fileSwept.push(k);
             } else {
               const leaf = k.slice('memory.'.length) as (typeof MEMORY_DUAL_PLANE_LEAVES)[number];
               if (cfg.memory && leaf in cfg.memory) { delete cfg.memory[leaf]; fileSwept.push(k); }
@@ -822,7 +824,8 @@ export async function runConfig(engine: BrainEngine, args: string[]) {
       fileSwept.push(...await (await import('./config/noise-scrubber.ts')).sweepNoiseScrubberFileMirror(prefix, hostBrainSelected, engine, keys));
       if (keys.length === 0 && fileSwept.length === 0) { console.log(`No keys match prefix "${prefix}".`); return; }
       const deleted = preNoiseCount + await (await import('./config-line-grammar.ts')).unsetConfigKeys(engine, keys.filter(k => k !== 'facts.agent_noise_scrubber' && k !== 'facts.extract_cron_jobs'));
-      console.log(`Unset ${deleted} key(s) matching "${prefix}":`);
+      if (dualPlaneMatches.includes(BRAIN_AUDIENCE_KEY)) await engine.unsetConfig((await import('../core/facts/writeback-audience.ts')).BRAIN_AUDIENCE_ORIGIN_KEY);
+      if (deleted > 0) { const cap = await import('../cli/capacity-shared-cache.ts'); if (keys.some(k => cap.isCapacityConfigKey(k))) cap.invalidateSharedCapacityCache(engine); } console.log(`Unset ${deleted} key(s) matching "${prefix}":`);
       for (const k of keys) { console.log(`  - ${k}`); const note = (await import('./config/unset-default.ts')).defaultOnUnsetNote(k); if (note) console.log(note); }
       for (const k of fileSwept) {
         if (!keys.includes(k)) console.log(`  - ${k} (file mirror)`);
@@ -842,32 +845,28 @@ export async function runConfig(engine: BrainEngine, args: string[]) {
     }
     if (isLegacyModelKey(key) && args.includes('--file')) return unsetModelFilePin(key);
     if (MEMORY_DUAL_PLANE_KEYS.has(key) || key === BRAIN_AUDIENCE_KEY) {
-      // Dual-plane delete, mirroring the dual-plane set: file mirror AND the
-      // authoritative DB row both go. "Not found" only when neither had it.
       const { loadConfigFileOnly, saveConfig } = await import('../core/config.ts');
       const cfg = loadConfigFileOnly();
+      const hostPlane = await hostBrainSelected();
+      if (key === BRAIN_AUDIENCE_KEY && process.env.GBRAIN_SETUP_AUTO_AUDIENCE === 'clear') {
+        const cleared = await (await import('../core/facts/writeback-audience.ts')).clearAutoStampedAudience(engine, cfg, hostPlane);
+        console.log(cleared ? 'Cleared auto-stamped brain.audience.' : 'No auto-stamped brain.audience to clear.');
+        return;
+      }
       let fileHad = false;
-      // Mount selection never touches the host's machine-local mirror —
-      // same rule as the dual-plane set lane (codex re-review).
-      if (await hostBrainSelected()) {
+      if (hostPlane) {
         if (key === BRAIN_AUDIENCE_KEY) {
-          if (cfg?.brain && 'audience' in cfg.brain) {
-            delete cfg.brain.audience;
-            saveConfig(cfg);
-            fileHad = true;
-          }
+          const { clearFileAudience } = await import('../core/facts/writeback-audience.ts');
+          if (clearFileAudience(cfg)) { saveConfig(cfg!); fileHad = true; }
         } else {
           const leaf = key.slice('memory.'.length) as (typeof MEMORY_DUAL_PLANE_LEAVES)[number];
-          if (cfg?.memory && leaf in cfg.memory) {
-            delete cfg.memory[leaf];
-            saveConfig(cfg);
-            fileHad = true;
-          }
+          if (cfg?.memory && leaf in cfg.memory) { delete cfg.memory[leaf]; saveConfig(cfg); fileHad = true; }
         }
       }
       let dbDeleted = 0;
       try {
         dbDeleted = await engine.unsetConfig(key);
+        if (key === BRAIN_AUDIENCE_KEY) await engine.unsetConfig((await import('../core/facts/writeback-audience.ts')).BRAIN_AUDIENCE_ORIGIN_KEY);
       } catch (e) {
         // Same posture as the dual-plane set lane (adversarial review, this
         // wave): the DB row is the authoritative runtime value — a failed
@@ -940,7 +939,7 @@ export async function runConfig(engine: BrainEngine, args: string[]) {
     }
     const n = await (await import('./config-line-grammar.ts')).unsetConfigKeys(engine, [key], { single: true });
     if (n > 0) {
-      console.log(`Unset ${key}${(await import('./config/unset-default.ts')).defaultOnUnsetNote(key)}`);
+      const cap = await import('../cli/capacity-shared-cache.ts'); if (cap.isCapacityConfigKey(key)) cap.invalidateSharedCapacityCache(engine); console.log(`Unset ${key}${(await import('./config/unset-default.ts')).defaultOnUnsetNote(key)}`);
       if (key === 'facts.default_visibility') await restampVisibilityPosture(null);
     } else {
       console.error(`Config key not found: ${key}`);
@@ -999,21 +998,20 @@ export async function runConfig(engine: BrainEngine, args: string[]) {
     // write, never the answer (#5489).
     const fileOnly = isFilePlaneDottedKey(key);
     const hasStaleDbRow = fileOnly && dbVal !== null && dbVal !== undefined;
-    const val = dbAuthoritative
+    const audienceDecl = key === BRAIN_AUDIENCE_KEY ? await (await import('../core/facts/writeback-audience.ts')).readDeclaredBrainAudience(engine, filePlane as never) : null;
+    const val = audienceDecl?.value ?? (dbAuthoritative
       ? (dbVal ?? fileVal)
       : fileOnly
         ? fileVal
-        : (fileVal !== undefined && fileVal !== null ? fileVal : dbVal);
+        : (fileVal !== undefined && fileVal !== null ? fileVal : dbVal));
     if (key === 'memory.agent_writeback' && (val === null || val === undefined)) return (await import('./config-agent-writeback.ts')).printUnsetAgentWriteback(engine);
     if (val !== null && val !== undefined) {
-      // #3943: redact by default like `show`/`set` — `get` output lands in
-      // agent transcripts and shell history; scripts opt out with the flag.
       const out = typeof val === 'string' ? val : JSON.stringify(rawFlag ? val : redactNestedConfig(val));
       console.log(rawFlag ? out : redactConfigValue(key, out));
       if (dbAuthoritative) {
-        console.error(`[config] source: ${dbVal !== null && dbVal !== undefined ? 'db plane (authoritative for this key)' : 'file mirror (no DB row)'}${await writebackLanesNote(engine, key)}`);
+        console.error(`[config] source: ${audienceDecl?.source === 'file' ? 'file mirror (overrides auto-stamped DB default)' : dbVal !== null && dbVal !== undefined ? 'db plane (authoritative for this key)' : 'file mirror (no DB row)'}${await writebackLanesNote(engine, key)}`);
         if (dbVal !== null && dbVal !== undefined && fileVal !== undefined && fileVal !== null && String(fileVal) !== String(dbVal)) {
-          console.error(`[config] WARN: file mirror disagrees ('${String(fileVal)}') — planes diverged; re-run: gbrain config set ${key} ${String(dbVal)}`);
+          console.error(`[config] WARN: file mirror disagrees ('${String(fileVal)}') — planes diverged; re-run: gbrain config set ${key} ${String(val)}`);
         }
       } else if (fileVal !== undefined && fileVal !== null) {
         const shadow = hasStaleDbRow
@@ -1080,15 +1078,18 @@ export async function runConfig(engine: BrainEngine, args: string[]) {
         console.error(`[config] ${key} must be personal | shared (got '${value}'). Nothing was written.`);
         process.exit(1);
       }
+      const { applySetupAutoAudience, writeExplicitFileAudience, BRAIN_AUDIENCE_ORIGIN_KEY } = await import('../core/facts/writeback-audience.ts');
       const hostPlane = await hostBrainSelected();
-      if (hostPlane) {
-        cfg.brain = { ...(cfg.brain ?? {}), audience };
-        saveConfig(cfg);
-      } else {
-        console.log(`[config] mounted brain selected — the machine-local mirror belongs to the host brain and is untouched (DB row only).`);
+      if (process.env.GBRAIN_SETUP_AUTO_AUDIENCE === '1' && audience === 'personal') {
+        const stamped = await applySetupAutoAudience(engine, cfg, hostPlane);
+        console.log(stamped ? 'Auto-stamped brain.audience = personal' : 'Skipped auto-stamp for brain.audience');
+        return;
       }
+      if (hostPlane) { writeExplicitFileAudience(cfg, audience); saveConfig(cfg); }
+      else console.log(`[config] mounted brain selected — the machine-local mirror belongs to the host brain and is untouched (DB row only).`);
       try {
         await engine.setConfig(key, audience);
+        await engine.unsetConfig(BRAIN_AUDIENCE_ORIGIN_KEY);
       } catch (e) {
         // Non-zero exit (adversarial review, this wave): the DB plane is
         // authoritative for engine-backed readers — reporting success here

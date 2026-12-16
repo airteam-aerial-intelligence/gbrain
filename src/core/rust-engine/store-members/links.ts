@@ -1,9 +1,11 @@
 /** Link members (BrainEngine addLink, addLinksBatch, removeLink, getLinks, getBacklinks). */
+import { relationshipRefreshContext } from '../relationship-refresh.ts';
 import type { LinkBatchInput } from '../../engine.ts';
 import type { LinkReadScope } from '../../link-validity.ts';
 import type { Link } from '../../types.ts';
 import { storeCall, takeOptions, throwIfAborted, type StoreMember } from './common.ts';
-import { CALLER_RECORD, refuseUnmodelledLineage, storePagePolicy, type StorePrivacyPolicy } from './private-provenance.ts';
+import type { StoreBrain } from '../store.ts';
+import { CALLER_RECORD, callerTiers, refuseUnmodelledLineage, storePagePolicy, type StorePrivacyPolicy } from './private-provenance.ts';
 
 type EndpointSources = { fromSourceId?: string; toSourceId?: string; originSourceId?: string };
 
@@ -11,8 +13,9 @@ export const addLink: StoreMember<[from: string, to: string, context?: string, l
   originSlug?: string, originField?: string, opts?: EndpointSources], void> =
   async (brain, from, to, context, linkType, linkSource, originSlug, originField, opts) => {
     const sources = takeOptions('addLink', opts, ['fromSourceId', 'toSourceId', 'originSourceId']);
+    const refresh = await relationshipRefreshContext(brain);
     await storeCall({ member: 'addLink', slug: from }, () =>
-      brain.addLink(from, to, { context, linkType, linkSource, originSlug, originField, ...sources }));
+      brain.addLink(from, to, { context, linkType, linkSource, originSlug, originField, ...sources, refresh }));
   };
 
 const BATCH_FIELDS = ['from_slug', 'to_slug', 'link_type', 'context', 'link_source', 'origin_slug', 'origin_field',
@@ -24,14 +27,16 @@ export const addLinksBatch: StoreMember<[links: LinkBatchInput[], opts?: { audit
   // The store keeps `link_kind` and `resolution_type` on the link record (gbrain-store links.rs `LinkRecord`) and
   // rejects a value outside their allowed sets with the same check-violation PGLite raises.
   for (const link of links) takeOptions('addLinksBatch', link, BATCH_FIELDS);
-  return storeCall({ member: 'addLinksBatch' }, () => brain.addLinksBatch(links));
+  const refresh = await relationshipRefreshContext(brain);
+  return storeCall({ member: 'addLinksBatch' }, () => brain.addLinksBatch(links, refresh));
 };
 
 export const removeLink: StoreMember<[from: string, to: string, linkType?: string, linkSource?: string,
   opts?: { fromSourceId?: string; toSourceId?: string }], number> =
   async (brain, from, to, linkType, linkSource, opts) => {
     const sources = takeOptions('removeLink', opts, ['fromSourceId', 'toSourceId']);
-    return storeCall({ member: 'removeLink', slug: from }, () => brain.removeLink(from, to, { linkType, linkSource, ...sources }));
+    const refresh = await relationshipRefreshContext(brain);
+    return storeCall({ member: 'removeLink', slug: from }, () => brain.removeLink(from, to, { linkType, linkSource, ...sources, refresh }));
   };
 
 /**
@@ -41,20 +46,20 @@ export const removeLink: StoreMember<[from: string, to: string, linkType?: strin
  * store's refuses (private-provenance.ts). `requireSafeChunks` and `takesHoldersAllowList` (readPolicyOpts) are never
  * read by the link SQL, so they change nothing here either. The keyset page and the temporal policy still refuse.
  */
-function linkScope(member: 'getLinks' | 'getBacklinks', opts: LinkReadScope | undefined): Record<string, unknown> {
+async function linkScope(brain: StoreBrain, member: 'getLinks' | 'getBacklinks', opts: LinkReadScope | undefined): Promise<Record<string, unknown>> {
   const scope = takeOptions(member, opts, ['sourceId', 'sourceIds'], ['excludePrivate', 'requireSafeChunks', 'takesHoldersAllowList']);
-  const excludePrivate = storePagePolicy(member, opts?.excludePrivate, CALLER_RECORD);
+  const excludePrivate = await storePagePolicy(brain, member, opts?.excludePrivate, await callerTiers(brain, opts?.excludePrivate, CALLER_RECORD));
   return { ...scope, ...(excludePrivate ? { excludePrivate } : {}) };
 }
 
 export const getLinks: StoreMember<[slug: string, opts?: LinkReadScope], Link[]> = async (brain, slug, opts) => {
-  const scope = linkScope('getLinks', opts);
+  const scope = await linkScope(brain, 'getLinks', opts);
   await refuseUnmodelledLineage(brain, 'getLinks', scope.excludePrivate as StorePrivacyPolicy | undefined, { slug });
   return storeCall({ member: 'getLinks', slug }, () => brain.getLinks(slug, scope));
 };
 
 export const getBacklinks: StoreMember<[slug: string, opts?: LinkReadScope], Link[]> = async (brain, slug, opts) => {
-  const scope = linkScope('getBacklinks', opts);
+  const scope = await linkScope(brain, 'getBacklinks', opts);
   await refuseUnmodelledLineage(brain, 'getBacklinks', scope.excludePrivate as StorePrivacyPolicy | undefined, { slug });
   return storeCall({ member: 'getBacklinks', slug }, () => brain.getBacklinks(slug, scope));
 };

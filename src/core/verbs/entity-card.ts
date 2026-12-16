@@ -204,6 +204,8 @@ export interface EntityCardResult {
   text_mentions?: TextMentions;
   /** #7160: on a miss, the name matched several entity pages as a variant (listed in suggestions); pick one rather than create a page. */
   ambiguous?: true;
+  /** Internal marker: exact matches existed but every one was quarantined/withheld; callers must not fall back to keyword search. */
+  withheld?: true;
   /** #6723: the source of the resolved page (absent on a miss). */
   source_id?: string;
   /** A lookup read failed (`entity_lookup_failed`): a miss or a hit here is not proof the entity is absent or the best match. */
@@ -430,7 +432,7 @@ export async function selectEntityCandidates(
     const variants = opts.variants && await nameVariantsEnabled(engine)
       ? await resolveNameVariant<CardPageRow>(engine, sourceId, trimmed, {
         selectColumns: CARD_ROW_COLUMNS, privatePredicate, entityTypes: scope.entityTypes, omitQuarantined: opts.omitQuarantined,
-        retirementPrivacy: scope.excludePrivate ? ` AND ${privatePagesFilterForCaller('p')}` : '', degraded: opts.degraded })
+        retirementPrivacy: scope.excludePrivate ? 'caller' : 'none', degraded: opts.degraded })
       : { matches: [] };
     const variantSuggestions = (matches: typeof variants.matches): EntitySuggestion[] => matches.map(m => ({
       slug: m.row.slug, title: m.row.title ?? m.row.slug, create_safety: 'exists', source_id: sourceId }));
@@ -476,8 +478,9 @@ export async function selectAcrossSources(
   trimmed: string,
   remote: boolean,
   opts: { omitQuarantined?: boolean; scopes?: Map<string, Promise<EntityLookupScope>>; variants?: boolean; degraded?: DegradedStageEntry[] } = {},
-): Promise<{ sourceId: string; scope: EntityLookupScope; selected: EntityCandidates }> {
+): Promise<{ sourceId: string; scope: EntityLookupScope; selected: EntityCandidates; anyWithheld?: true }> {
   let first: { sourceId: string; scope: EntityLookupScope; selected: EntityCandidates } | undefined;
+  let firstWithheld: { sourceId: string; scope: EntityLookupScope; selected: EntityCandidates } | undefined;
   const variantHits: Array<{ sourceId: string; scope: EntityLookupScope; selected: Extract<EntityCandidates, { kind: 'hit' }> }> = [];
   let variantAmbiguous = false;
   for (const sourceId of sources) {
@@ -488,6 +491,7 @@ export async function selectAcrossSources(
     if (selected.kind === 'hit' && !selected.match) return { sourceId, scope, selected };
     if (selected.kind === 'hit') variantHits.push({ sourceId, scope, selected });
     if (selected.kind === 'miss' && selected.ambiguous) variantAmbiguous = true;
+    if (selected.kind === 'withheld') firstWithheld ??= { sourceId, scope, selected };
     first ??= { sourceId, scope, selected };
   }
   if (variantHits.length === 1 && !variantAmbiguous) return variantHits[0]!;
@@ -496,7 +500,7 @@ export async function selectAcrossSources(
     const rest = first.selected.kind === 'miss' ? first.selected.suggestions : [];
     return { ...first, selected: { kind: 'miss', ambiguous: true, suggestions: [...hitSuggestions, ...rest].slice(0, SUGGESTION_CAP) } };
   }
-  return first!;
+  return firstWithheld ? { ...first!, anyWithheld: true } : first!;
 }
 
 export async function buildEntityCard(
@@ -512,19 +516,21 @@ export async function buildEntityCard(
   // #6723: the source with the hit owns the card; every read below uses it.
   const sources = opts.sources?.length ? opts.sources : [sourceId];
   const lookupDegraded: DegradedStageEntry[] = [];
-  const { sourceId: hitSource, scope, selected } = await selectAcrossSources(engine, sources, trimmed, opts.remote, { omitQuarantined: opts.omitQuarantined, variants: opts.variants, degraded: lookupDegraded });
+  const { sourceId: hitSource, scope, selected, anyWithheld } = await selectAcrossSources(engine, sources, trimmed, opts.remote, { omitQuarantined: opts.omitQuarantined, variants: opts.variants, degraded: lookupDegraded });
   // A failed lookup read rides every outcome below: the caller must not read a miss (or the best of what was read) as final.
   const degraded = lookupDegraded.length ? { degraded: lookupDegraded } : {};
-  if (selected.kind === 'withheld') return { found: false, suggestions: [], ...degraded };
+  const withheldFlag = anyWithheld ? { withheld: true as const } : {};
+  if (selected.kind === 'withheld') return { found: false, suggestions: [], withheld: true, ...degraded };
   if (selected.kind === 'miss') {
     const ambiguous = selected.ambiguous ? { ambiguous: selected.ambiguous } : {};
-    if (!opts.includeReferences) return { found: false, suggestions: selected.suggestions, ...ambiguous, ...degraded };
+    if (!opts.includeReferences) return { found: false, suggestions: selected.suggestions, ...ambiguous, ...withheldFlag, ...degraded };
     const textMentions = await readTextMentions(engine, sources, trimmed, { remote: opts.remote, excludePrivate: scope.excludePrivate, omitQuarantined: opts.omitQuarantined });
     return {
       found: false, suggestions: selected.suggestions,
       coverage: await readMentionCoverage(engine, [...sources]).catch(() => undefined),
       ...(textMentions?.total || textMentions?.unread ? { text_mentions: textMentions } : {}),
       ...ambiguous,
+      ...withheldFlag,
       ...degraded,
     };
   }
@@ -541,7 +547,7 @@ export async function buildEntityCard(
       const duplicates = await readPossibleDuplicates<CardPageRow>(engine, hitSource, row, {
         selectColumns: CARD_ROW_COLUMNS, entityTypes: scope.entityTypes, omitQuarantined: opts.omitQuarantined,
         privatePredicate: scope.excludePrivate ? ` AND ${privatePagesFilterForCaller('pages')}` : '',
-        retirementPrivacy: scope.excludePrivate ? ` AND ${privatePagesFilterForCaller('p')}` : '' });
+        retirementPrivacy: scope.excludePrivate ? 'caller' : 'none' });
       if (duplicates.length) card.possible_duplicates = duplicates;
     }
     // #7161: a thin card while mentions are behind may be a stale stub; show where the name appears in text.
@@ -884,7 +890,7 @@ async function nearMissSuggestions(
       .slice(0, SUGGESTION_CAP);
     // #3783 — direct FTS path: every row is a keyword hit by construction.
     markKeywordHits(results);
-    stampEvidence(results);
+    stampEvidence(results, { vectorRan: false });
     return results.map(r => ({
       slug: r.slug,
       title: r.title ?? r.slug,

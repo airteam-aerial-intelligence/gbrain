@@ -71,7 +71,7 @@ struct Batch {
     /// Per page: rows in scope, rows past the prefilter, rows deleted.
     pages: PageWork,
     /// The derivation keys the batch visited (read by the tests that bound it).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(test), allow(dead_code, reason = "only tests call this today"))]
     visited: usize,
 }
 
@@ -186,14 +186,16 @@ fn judge(
     if !swept(read, d, page, *occurrence, rewritten)? {
         return Ok((false, false, false));
     }
+    let matcher = crate::trust::fingerprint::WithdrawalMatcher::load(read)?;
     let candidate = has_words(
+        &matcher,
         &format!("{} {}", sql_text(&d.output), sql_text(&d.receipt)),
         &record.patterns,
     );
     Ok((
         true,
         candidate,
-        candidate && holds_claim(d, &record.needles, &record.patterns),
+        candidate && holds_claim(&matcher, d, &record.needles, &record.patterns),
     ))
 }
 

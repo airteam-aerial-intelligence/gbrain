@@ -62,7 +62,6 @@ pub(crate) const NEXT_VERSION_ID: &str = "next_version_id";
 pub(crate) struct PageText(Option<String>);
 
 // The page_body family is the first writer and reader of a NULL column; until it lands only the tests call these.
-#[cfg_attr(not(test), allow(dead_code))]
 impl PageText {
     /// The NULL column of a segmented shell page.
     pub(crate) fn null() -> Self {
@@ -1520,7 +1519,6 @@ fn claim_tags<'a>(
 /// slug, and the caller then returns the error so the transaction keeps nothing. The caller
 /// versions the page before, and records the alias after; this moves only the page.
 // aliases (updateSlug) is the first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn rename_page(
     tx: &mut dyn KvWrite,
     env: &dyn Env,
@@ -2677,7 +2675,6 @@ fn search_timeline_key(page_id: u64) -> Vec<u8> {
 
 /// The search timeline of page `page_id`, or `None` when no seal sent one.
 // The keyword family (`searchTitles`) is the first caller.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn search_timeline(read: &dyn KvRead, page_id: u64) -> Result<Option<SearchTimeline>> {
     get_json(read, &search_timeline_key(page_id))
 }
@@ -2759,12 +2756,80 @@ pub(crate) fn remove_page_own_state(tx: &mut dyn KvWrite, page: &PageRecord) -> 
     remove_page_record(tx, page)
 }
 
+/// `retiredPageSql`: `canonical` is false or no, `superseded_by` or `merged_into` names a page, or
+/// `status` contains the word alias, redirect or redirected. Lives beside `PageRecord`, its own
+/// `pages` domain, so every domain reads one retirement definition (its old home,
+/// `cli_reads::entities`, stays the CLI read's).
+pub(crate) fn is_retired(p: &PageRecord) -> bool {
+    let text = |key: &str| {
+        p.frontmatter
+            .get(key)
+            .and_then(crate::jsonb::arrow_text)
+            .unwrap_or_default()
+    };
+    let canonical = text("canonical").to_lowercase();
+    canonical == "false"
+        || canonical == "no"
+        || !text("superseded_by").trim_matches(' ').is_empty()
+        || !text("merged_into").trim_matches(' ').is_empty()
+        || has_retired_status_word(&text("status").to_lowercase())
+}
+
+/// The regex `(^|[^a-z])(alias|redirect|redirected)([^a-z]|$)` on lowercased text.
+fn has_retired_status_word(status: &str) -> bool {
+    let bytes = status.as_bytes();
+    let not_letter = |i: Option<&u8>| i.is_none_or(|b| !b.is_ascii_lowercase());
+    ["alias", "redirect", "redirected"].iter().any(|word| {
+        status.match_indices(word).any(|(at, _)| {
+            let before = if at == 0 { None } else { bytes.get(at - 1) };
+            not_letter(before) && not_letter(bytes.get(at + word.len()))
+        })
+    })
+}
+
+/// The chronicle backfill batch's page exclusions beyond liveness and retirement
+/// (`readChronicleBackfillBatch`, `chronicle_reads`): `NOT (frontmatter ? 'quarantine')`, no
+/// `needs_rederive` marker on the page, and no archived source row (`NOT EXISTS (... s.archived =
+/// true)`: a missing source row excludes nothing). Lives beside `PageRecord` in its own `pages`
+/// domain, which owns the rederive markers and the sources. `archived` caches each source's flag
+/// for the batch.
+pub(crate) fn backfill_eligible(
+    read: &dyn KvRead,
+    page: &PageRecord,
+    archived: &mut std::collections::HashMap<String, bool>,
+) -> Result<bool> {
+    if page.frontmatter.contains_key("quarantine") || page_marked(read, page.id)? {
+        return Ok(false);
+    }
+    let is_archived = match archived.get(&page.source_id) {
+        Some(state) => *state,
+        None => {
+            let state = crate::sources::read_source(read, &page.source_id)?
+                .is_some_and(|source| source.archived);
+            archived.insert(page.source_id.clone(), state);
+            state
+        }
+    };
+    Ok(!is_archived)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// A version whose successor row does not parse shows no reason under `excludePrivate`: the unreadable row is
     /// never listed, and the next readable row is not taken as the successor (fail closed).
+    #[test]
+    fn status_words_need_word_boundaries() {
+        assert!(has_retired_status_word("alias"));
+        assert!(has_retired_status_word("old-redirect"));
+        assert!(has_retired_status_word("redirected to x"));
+        assert!(has_retired_status_word("an alias2"));
+        assert!(!has_retired_status_word("aliases"));
+        assert!(!has_retired_status_word("redirector"));
+        assert!(!has_retired_status_word("active"));
+    }
+
     #[test]
     fn get_versions_withholds_the_reason_before_an_unreadable_successor() {
         let store = crate::test_support::store();

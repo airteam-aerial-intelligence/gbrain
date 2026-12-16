@@ -292,7 +292,6 @@ guest_sources	cli_reads
 read_shared	cli_reads
 secret_store	cli_reads
 secret_store	repair_secret_spans
-shared_skill_members	cli_reads
 shared_skill_publication	cli_reads
 shared_skill_publication	jobs
 shared_skill_publication	persistence
@@ -542,7 +541,6 @@ takes	keyword
 chronicle_ledger	seed
 
 # facts -> ops
-chronicle_ledger	cli_reads
 chronicle_ledger	persistence
 concept_rebuild	cli_reads
 concept_rebuild	persistence
@@ -781,3 +779,13 @@ volunteer_events	facts
 
 # ops -> sync
 jobs	seed
+# pre-existing, hidden by the old resolver
+chunk_queries	owner_only
+# pre-existing, hidden by the old resolver
+memory_mutation_reads	generations
+# pre-existing, hidden by the old resolver
+question_reads	generations
+# pre-existing, hidden by the old resolver
+timeline_queries	trust
+# pre-existing, hidden by the old resolver
+timeline_queries	write_receipt

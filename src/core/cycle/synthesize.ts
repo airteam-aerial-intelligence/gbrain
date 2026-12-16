@@ -56,7 +56,9 @@ import { deferPublishOrThrow, finishDeferredPostprocess, loadCommittedOutputsOrD
 import type Anthropic from '@anthropic-ai/sdk';
 import { randomUUID } from 'node:crypto';
 import { chat as gatewayChat, validateModelId, type ChatResult } from '../ai/gateway.ts';
-import { AIConfigError } from '../ai/errors.ts';
+import { AIConfigError, providerContentBlockReason } from '../ai/errors.ts';
+import { isAIInvocationPolicyError } from '../ai/invocation-guard.ts';
+import { BudgetExhausted } from '../budget/budget-tracker.ts';
 import { resolveChatContextTokens } from '../ai/model-resolver.ts';
 import { normalizeModelId, splitProviderModelId } from '../model-id.ts';
 import { hasAnthropicKey } from '../ai/anthropic-key.ts';
@@ -70,7 +72,7 @@ import { isQueueQuotaExceededError } from '../minions/admission.ts';
 import { waitForCompletionRenewing, TimeoutError } from '../minions/wait-for-completion.ts';
 import type { MinionJobInput, SubagentHandlerData } from '../minions/types.ts';
 import { resolveMaxOutputTokens } from '../minions/handlers/subagent.ts';
-import { BudgetMeter, loadAllowUnpriced, loadPricingOverrides, parseBudgetUsd } from './budget-meter.ts';
+import { BudgetMeter, buildBatchSubmitEstimate, loadAllowUnpriced, loadPricingOverrides, parseBudgetUsd } from './budget-meter.ts';
 import { runSubagentsInline, runDrainRenewalTick, percentile, INLINE_LOCK_MS } from './inline-drain.ts';
 import { buildManifestContext, buildLinkManifest, type ManifestContext } from './link-manifest.ts';
 import { resolveCycleDate, utcDate } from './cycle-date.ts';
@@ -895,14 +897,13 @@ async function runPhaseSynthesizeInner(
         summaryDate,
         config.attributionRules, config.dateGrounding,
       ));
-      // One check for the whole chunk set: a transcript never half-submits.
+      // One atomic check for the whole chunk set, priced per request so aggregate tokens never trigger long_prompt.
       const callsPerChild = config.mode === 'agentic' ? config.maxTurns : 1;
-      const spend = synthMeter.check({
-        modelId: subagentModel,
-        estimatedInputTokens: callsPerChild * prompts.reduce((n, p) => n + Math.ceil(p.length / 4), 0),
-        maxOutputTokens: callsPerChild * chunks.length * childMaxOutputTokens,
-        label: `synthesize:${basename(t.filePath)}`,
-      });
+      const spend = synthMeter.check(buildBatchSubmitEstimate(
+        subagentModel,
+        prompts.map(p => ({ estimatedInputTokens: Math.ceil(p.length / 4), maxOutputTokens: childMaxOutputTokens, calls: callsPerChild })),
+        `synthesize:${basename(t.filePath)}`,
+      ));
       if (!spend.allowed) {
         const alone = overBudgetAloneReason(spend, t.basename);
         if (alone) skipReports.push({ filePath: t.filePath, reason: alone }); else { process.stderr.write(`[dream] synthesize budget: ${spend.reason}; deferring ${basename(t.filePath)} and the rest of this run\n`); budgetExhaustedDeferrals.push(basename(t.filePath)); }
@@ -2019,6 +2020,13 @@ export interface TriageResult {
 }
 
 /** Degenerate TriageResult factory — score 0, never cached (unreliable is always set). */
+// Report only known provider content-block codes; arbitrary text becomes 'provider_content_block'.
+const TRIAGE_PROVIDER_BLOCK_CODES = new Set([
+  'claude_cli_usage_policy', 'invalid_prompt', 'content_policy_violation',
+  'content_filter', 'ResponsibleAIPolicyViolation', 'content_exists_risk',
+  'BLOCK_REASON_UNSPECIFIED', 'SAFETY', 'OTHER', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'IMAGE_SAFETY', 'SPII',
+]);
+
 function degenerateTriage(
   unreliable: NonNullable<TriageResult['unreliable']>,
   reason: string,
@@ -2109,17 +2117,26 @@ At most 8 segments (the most synthesis-worthy passages — prefer passages
 carrying concrete facts and decisions), at most 12 entities, two reasons.
 Quote verbatim; never paraphrase inside "quote".`;
 
-  const msg = await client.create({
-    model: verdictModel,
-    // 2048: the segments+entities JSON needs ~700 tokens worst case, and
-    // reasoning models spend output budget on reasoning tokens BEFORE the
-    // visible text, so a tight cap gets eaten whole and the verdict comes
-    // back empty/truncated. (Judge-call ballpark elsewhere: grade-takes.ts
-    // 600, eval-contradictions/judge.ts 1024 — this one carries segments.)
-    max_tokens: opts.maxTokens ?? DEFAULT_TRIAGE_MAX_TOKENS,
-    system: sys,
-    messages: [{ role: 'user', content: `Transcript ${t.basename}:\n\n${trimmed}` }],
-  }, { signal: opts.signal });
+  let msg: Anthropic.Message;
+  try {
+    msg = await client.create({
+      model: verdictModel,
+      max_tokens: opts.maxTokens ?? DEFAULT_TRIAGE_MAX_TOKENS,
+      system: sys,
+      messages: [{ role: 'user', content: `Transcript ${t.basename}:\n\n${trimmed}` }],
+    }, { signal: opts.signal });
+  } catch (err) {
+    throwIfAborted(opts.signal, '[dream] significance judge');
+    if (err instanceof AIConfigError || err instanceof BudgetExhausted || isAIInvocationPolicyError(err)
+      || (err instanceof Error && err.name === 'AbortError')) throw err;
+    const blocked = providerContentBlockReason(err);
+    if (!blocked) throw err;
+    const reason = TRIAGE_PROVIDER_BLOCK_CODES.has(blocked) ? blocked : 'provider_content_block';
+    return {
+      ...degenerateTriage('refusal', `judge request refused or content-filtered (${reason})`),
+      diagnostic: responseDiagnostic('refusal', ''),
+    };
+  }
 
   // stop_reason === 'max_tokens' means the response was cut off; 'refusal'
   // means the model refused or a content filter blocked it. Even if a

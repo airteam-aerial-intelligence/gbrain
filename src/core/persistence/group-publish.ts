@@ -37,12 +37,13 @@ import { relative, sep } from 'node:path';
 import type { BrainEngine } from '../engine.ts';
 import { isBulkConfigExcludedKey } from '../config-snapshot.ts';
 import { OperationError } from '../ops/contract.ts';
+import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
 import { withoutReadDeadline } from '../read-deadline.ts';
 import { authorizeStoredRequest, sharedWriterRow, storedAuthorizationReads } from './authority.ts';
 import { hostIdFor } from './identity.ts';
 import { acquireWorktree, acquireWorktreeShared, getWorktreeBinding, guardOwnership, joinWorktreeLease, MANAGED_MODE_SQL } from './ownership.ts';
 import { isLockOpenFailure, type NativeLockHandle } from './native-lock.ts';
-import { awaitLaneBegin, awaitLaneTurn, LaneAbort, laneApplyBegin, laneClaimed, laneFinished, lanePolicy, stepDownLanes, type LaneState } from './sync-lanes.ts';
+import { awaitLaneBegin, awaitLaneTurn, isConfirmedCallerAbort, LaneAbort, laneApplyBegin, laneClaimed, laneFinished, lanePolicy, stepDownLanes, type LaneState } from './sync-lanes.ts';
 import { laneFaultBlockedReason, windowPredecessor } from './sync-window.ts';
 import { clearResolvedRecoveries, ENSURE_COUNTERS_SQL, getWriteRequestById, LOCK_COUNTERS_SQL, markDispatched, markRecovering, prepareRecoveries,
   foregroundPriority, independentGroup, publicationGroupKey, reclaimReleasedWrite, releaseUnpublishedClaim, renewGroupClaims, syncGroup } from './journal.ts';
@@ -58,6 +59,7 @@ import { timePublicationStep } from './publication-timing.ts';
 import { assertUnboundPublication, classifyUnboundPage } from './unbound-source.ts';
 import { boundPublication, declarePublication, publicationLeaseMs, publicationTransaction, type PublicationBound } from './publication-deadline.ts';
 import { classifyMirrorPage, sourceMirrorReadOnly } from './mirror-read-only.ts';
+import { refreshExpectedHeadPinUnderLock } from './drift-classify.ts';
 import { commitThroughDoor, doorMarker, sourceCanonicalGit, strictChanged } from './git-door.ts';
 import { settleGroupCommitNotes } from './change-reason.ts';
 import { assertNoPrivateCommit, declareStrictPublication } from './git-declared.ts';
@@ -104,7 +106,7 @@ export function singleWrite(row: Pick<WriteRequest, 'operation' | 'intent'>): bo
 /** Whether a prepared member can share a group transaction. */
 export function groupable(row: WriteRequest, prepared: PreparedMutation): boolean {
   if ((row.target_kind ?? 'page') !== 'page' || prepared.target === 'skill_bundle' || prepared.sourceExclusive || prepared.exclusiveSources?.length || prepared.afterEffects
-    || prepared.companions?.length) return false;
+    || prepared.prePageLockValidate || prepared.companions?.length) return false;
   if (syncMember(row)) return !prepared.file && typeof prepared.validate === 'function';
   // A streamed file (large-file.ts) is staged before its publication transaction, which only publishMutation does.
   if (isStreamedContent(prepared.file?.content)) return false;
@@ -270,7 +272,7 @@ export type TransactionRunner = <T>(fn: (tx: BrainEngine) => Promise<T>) => Prom
 const publishingBeside = new Set<string>();
 
 export async function publishGroup(engine: BrainEngine, rows: WriteRequest[], prepared: PreparedMutation[], hostId = hostIdFor(engine),
-  hooks: GroupHooks = {}, lane: LaneState | null = null, transaction: TransactionRunner = fn => publicationTransaction(engine, fn)): Promise<GroupPublication> {
+  hooks: GroupHooks = {}, lane: LaneState | null = null, transaction: TransactionRunner = fn => publicationTransaction(engine, fn), signal?: AbortSignal): Promise<GroupPublication> {
   const head = rows[0];
   const none: GroupPublication = { done: null, requeued: [] };
   const beliefReport = { appended: 0 };
@@ -326,6 +328,7 @@ export async function publishGroup(engine: BrainEngine, rows: WriteRequest[], pr
       if (member.record.staging?.before) return none;
       // A file that moved since preparation takes the single path, which decides between reprepare and refusal.
       if (file.expectedBeforeHash !== undefined && member.record.beforeHash !== file.expectedBeforeHash) return none;
+      if (file.expectedHeadPin && !(await refreshExpectedHeadPinUnderLock(file)).ok) return none;
       files.set(i, member);
     }
     // G2 (git-door.ts): a strict source's members are committed together before the transaction commits.
@@ -336,7 +339,7 @@ export async function publishGroup(engine: BrainEngine, rows: WriteRequest[], pr
       for (const [i, member] of files) recorded.set(i, member);
       for (const member of files.values()) await seam('prepared', member.row);
     }
-    const markBegun = lane ? await awaitLaneBegin(lane, rows) : null;
+    const markBegun = lane ? await awaitLaneBegin(lane, rows, undefined, signal) : null;
     const done = await transaction(async opened => {
       markBegun?.();
       hooks.began?.();
@@ -436,12 +439,12 @@ export async function publishGroup(engine: BrainEngine, rows: WriteRequest[], pr
         try { await effects?.(); } catch (error) { throw tag(error, rows.length - 1); }
       }, publicationAttribution(head, prepared[0]!.trust));
       // #5984 lanes: applied concurrently, committed in manifest order.
-      if (lane) { timed.apply?.turn(); await faultPoint('lane:applied', { requestId: head.request_id, sourceId: head.source_id, operation: head.operation }); await awaitLaneTurn(tx, lane, rows); timed.apply?.turned(); }
+      if (lane) { timed.apply?.turn(); await faultPoint('lane:applied', { requestId: head.request_id, sourceId: head.source_id, operation: head.operation }); await awaitLaneTurn(tx, lane, rows, undefined, signal); timed.apply?.turned(); }
       // G2: one path-only commit for every member's file, in commit order, before the rows commit; a shared lease never reclaims an index lock.
       if (strict && recorded.size) {
         // GBRA-217: notes are settled after every member applied, so a member a later one made private carries no reason.
         const notes = await settleGroupCommitNotes(tx, [...recorded.keys()].map(i => ({ row: rows[i]!, note: prepared[i]!.file?.commit, outcome: outcomes[i]! })));
-        const commit = await commitThroughDoor(binding.local_path!, [...recorded].map(([i, member], n) => ({ path: member.record.path, planned: member.record.afterHash, note: notes[n] })), lane || joined ? undefined : lock,
+        const commit = await commitThroughDoor(binding.local_path!, [...recorded].map(([i, member], n) => ({ path: member.record.path, planned: member.record.afterHash, note: notes[n], ...(prepared[i]!.file?.expectedHeadPin ? { expectedHeadPin: prepared[i]!.file!.expectedHeadPin } : {}) })), lane || joined ? undefined : lock,
           paths => {
             for (const [i, member] of recorded) {
               const rel = relative(binding.local_path!, member.record.path).split(sep).join('/');
@@ -494,7 +497,7 @@ export async function publishGroup(engine: BrainEngine, rows: WriteRequest[], pr
       } catch { /* the recovery record stays; the worktree waits for the recovery scan */ }
     }
     await hooks.rolledBack?.(rows);
-    return { done: null, requeued, ...culpritOf(error) };
+    return { done: null, requeued, reason: groupFailure(error), ...culpritOf(error) };
   } finally {
     timed.apply?.end(rows.length);
     releaseCapacity?.();
@@ -519,14 +522,14 @@ function seam(name: PublicationBoundary, row: WriteRequest): Promise<void> {
  * another worker now holds is returned as it stands.
  */
 export async function publishSingleWrite(engine: BrainEngine, row: WriteRequest, prepared: PreparedMutation, hostId = hostIdFor(engine), hooks: GroupHooks = {},
-  transaction?: TransactionRunner): Promise<WriteRequest> {
+  transaction?: TransactionRunner, clock?: ClaimPhaseClock): Promise<WriteRequest> {
   const single: PublicationHooks = hooks.projectionPending ? { projectionPending: hooks.projectionPending } : {};
   // PR B: a write deferred behind a refresh takes the plain path, whose refresh-change check runs before anything publishes;
   // GST-1623: so does one held for an import, whose check for a later write that committed first runs there too.
   if (engine.kind !== 'postgres' || row.deferred_refresh_id || row.deferred_import_from != null || !singleWrite(row) || !groupable(row, prepared) || !await writeSwitchOn(engine, 'single_write_group').catch(() => true)) {
-    return publishMutation(engine, row, prepared, hostId, single);
+    return publishMutation(engine, row, prepared, hostId, single, clock);
   }
-  try { assertMutationProtocol(row); } catch { return publishMutation(engine, row, prepared, hostId, single); }
+  try { assertMutationProtocol(row); } catch { return publishMutation(engine, row, prepared, hostId, single, clock); }
   const result = await publishGroup(engine, [row], [prepared], hostId, hooks, null, transaction);
   if (result.done) return result.done[0]!;
   let current = await getWriteRequestById(engine, row.id);
@@ -536,7 +539,7 @@ export async function publishSingleWrite(engine: BrainEngine, row: WriteRequest,
     current = reclaimed;
   } else if (!current || current.execution_token !== row.execution_token) return current ?? row;
   if (current.state !== 'running' || current.recovery) return current;
-  return publishMutation(engine, current, prepared, hostId, single);
+  return publishMutation(engine, current, prepared, hostId, single, clock);
 }
 
 /** A group publication: its committed receipts, or why it did not commit and, for a member's own refusal, which member. */
@@ -544,7 +547,7 @@ export type GroupPublication = { done: WriteRequest[] | null; requeued: string[]
   /** A transient interruption ended the group while every claim was still held (nothing recorded): a lane release charges it. */
   interrupted?: TransientInterruption };
 /** Why a group transaction did not commit, for the lane fallback and step-down. */
-export type GroupFailure = 'busy' | 'predecessor_requeued' | 'wounded' | 'order_timeout' | 'lock_timeout' | 'statement_timeout' | 'failed';
+export type GroupFailure = 'busy' | 'predecessor_requeued' | 'wounded' | 'aborted' | 'order_timeout' | 'lock_timeout' | 'statement_timeout' | 'failed';
 function groupFailure(error: unknown): GroupFailure {
   if (error instanceof LaneAbort) return error.reason;
   const code = (error as { code?: unknown } | null)?.code;
@@ -563,16 +566,32 @@ async function laneFallback(engine: BrainEngine, rows: WriteRequest[], reason: G
   // #6402 residual (P4.3): a server fault on the lane group is kept on the rows it releases (`blocked_reason` `lane_<fault>`).
   const laneFault = reason === 'lock_timeout' || reason === 'statement_timeout' ? reason : null;
   if (laneFault) stepDownLanes(rows[0]!.worktree_id!, `${reason} on a lane group`);
-  const after = windowPredecessor(rows[0]!);
-  const prior = after ? await engine.executeRaw<{ state: string }>('SELECT state FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=$3::uuid',
-    [rows[0]!.principal_kind, rows[0]!.principal_id, after]).then(found => found[0]?.state ?? null) : 'committed';
-  // A group that found the worktree busy (another holder or no publication capacity) releases its claims and is
-  // claimed again as a lane head; publishing its members one at a time would hold the lanes back.
-  if (prior !== null && ['committed', 'failed', 'conflict', 'cancelled'].includes(prior) && reason !== 'busy') return null;
+  const laneAbortSignal = run.lane?.abort?.signal;
+  const stopSignal = run.signal && laneAbortSignal ? AbortSignal.any([run.signal, laneAbortSignal]) : run.signal ?? laneAbortSignal;
+  let aborted = reason === 'aborted' || stopSignal?.aborted === true;
+  if (!aborted) {
+    const after = windowPredecessor(rows[0]!);
+    let prior: string | null = 'committed';
+    if (after) {
+      try {
+        prior = await engine.executeRaw<{ state: string }>('SELECT state FROM persistence_requests WHERE principal_kind=$1 AND principal_id=$2 AND request_id=$3::uuid',
+          [rows[0]!.principal_kind, rows[0]!.principal_id, after], stopSignal ? { signal: stopSignal } : undefined).then(found => found[0]?.state ?? null);
+      } catch (error) {
+        rethrowCapabilityRefusal(error);
+        if (!isConfirmedCallerAbort(error, stopSignal)) throw error;
+        aborted = true;
+        prior = null;
+      }
+    }
+    if (stopSignal?.aborted) aborted = true;
+    // A group that found the worktree busy (another holder or no publication capacity) releases its claims and is
+    // claimed again as a lane head; publishing its members one at a time would hold the lanes back.
+    if (!aborted && prior !== null && ['committed', 'failed', 'conflict', 'cancelled'].includes(prior) && reason !== 'busy') return null;
+  }
   const blocked = laneFault ? laneFaultBlockedReason(laneFault) : 'group_member_waiting';
   for (const row of rows) {
     // LPH (b)/(c): a transient interruption is charged on release, so a lane group the ceiling cancels every time is bounded too.
-    const charged = interrupted ? await releaseChargedInterruption(engine, row, undefined, 'publication', blocked, interrupted) : null;
+    const charged = !aborted && interrupted ? await releaseChargedInterruption(engine, row, undefined, 'publication', blocked, interrupted) : null;
     if (charged) { if (['failed', 'conflict', 'cancelled', 'committed'].includes(charged.state)) run.settled(charged); continue; }
     await releaseUnpublishedClaim(engine, row, blocked);
   }
@@ -589,12 +608,12 @@ async function laneFallback(engine: BrainEngine, rows: WriteRequest[], reason: G
  * member's claim already went back (a file restoration): the members still held are released behind it. False when the member is no longer this pass's to settle (its claim moved, or a recovery
  * record holds it).
  */
-async function settleCulprit(engine: BrainEngine, rows: WriteRequest[], culprit: NonNullable<GroupPublication['culprit']>, run: GroupExecution): Promise<'settled' | 'requeued' | false> {
+async function settleCulprit(engine: BrainEngine, rows: WriteRequest[], culprit: NonNullable<GroupPublication['culprit']>, run: GroupExecution, clock?: ClaimPhaseClock): Promise<'settled' | 'requeued' | false> {
   const row = rows[culprit.index];
   if (!row || !syncMember(row) || (culprit.error as { code?: string }).code === 'unexpected_file_bytes') return false;
   const current = await getWriteRequestById(engine, row.id);
   if (!current || current.state !== 'running' || current.execution_token !== row.execution_token || current.recovery) return false;
-  const done = await finishUnpublishedFailure(engine, current, culprit.error, 'publication');
+  const done = await finishUnpublishedFailure(engine, current, culprit.error, 'publication', clock);
   run.settled(done);
   const others: Array<{ other: WriteRequest; held: boolean }> = [];
   for (const other of rows) {
@@ -683,6 +702,8 @@ export interface GroupExecution {
   leftRunning?(work: Promise<unknown>, blocksRoot: boolean, abandoned?: { row: WriteRequest; clock: ClaimPhaseClock }): void;
   /** #6288 (P2.3): the publication ceiling and what the owner does at it and past it (publication-deadline.ts); absent, unbounded. */
   publication?: PublicationBound;
+  /** Consumer shutdown signal: aborts lane order waits and stops further preparation waves so disconnect settles cleanly. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -742,7 +763,21 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
   const prepared: MemberOutcome[] = new Array(rows.length);
   // The first member whose deadline passed in an ordered group: nothing after it is dispatched or published this pass.
   let cut: number | null = null;
+  let nextStart = 0;
   const abandon = (i: number, work: Promise<unknown>) => run.leftRunning?.(work, true, { row: rows[i]!, clock: clocks[i]! });
+  const onStop = () => {
+    if (ordered) {
+      let minActive = rows.length;
+      for (const idx of inFlight.keys()) if (idx < minActive) minActive = idx;
+      if (minActive === rows.length && nextStart < rows.length) minActive = nextStart;
+      if (cut === null || minActive < cut) cut = minActive;
+    }
+    for (const prep of inFlight.values()) prep.abort({ code: 'group_member_waiting' });
+  };
+  const laneAbortSignal = run.lane?.abort?.signal;
+  const prepStopSignal = run.signal && laneAbortSignal ? AbortSignal.any([run.signal, laneAbortSignal]) : run.signal ?? laneAbortSignal;
+  if (prepStopSignal?.aborted) onStop();
+  else prepStopSignal?.addEventListener('abort', onStop, { once: true });
   try {
     // GBRA-75 wave 10: an import group's members read their pages and duplicate candidates through one batch each (import-reads.ts).
     const reads = preparationReads(engine, publicationGroupKey(rows[0]!)?.startsWith('import:') ? importGroupReads(engine, rows) : undefined);
@@ -750,13 +785,23 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
     const width = ordered ? 4 : PAGE_BATCH_GROUP_MAX;
     // GBRA-75 wave 10: the members' preparations share one memo of root-level path facts; publication re-checks every path.
     const preparing = withScreeningPaths(async () => {
-      for (let start = 0; start < rows.length && (!ordered || cut === null); start += width) {
+      for (let start = 0; start < rows.length && (!ordered || cut === null) && !prepStopSignal?.aborted; start += width) {
+        nextStart = start;
         const wave = rows.slice(start, start + width);
         const now = Date.now();
         const cancels = wave.map(() => new AbortController());
         const budgets = wave.map(row => policy.deadlines ? preparationBudgetMs(row, policy, foregroundMs) : undefined);
         wave.forEach((_row, offset) => { clocks[start + offset] = startClaimPhase(now, cancels[offset]!.signal, budgets[offset]); });
-        if (policy.deadlines) await markDispatched(engine, wave.map((row, offset) => ({ row, stamp: stampOf(start + offset)! })));
+        if (policy.deadlines) {
+          try {
+            await markDispatched(engine, wave.map((row, offset) => ({ row, stamp: stampOf(start + offset)! })), prepStopSignal);
+          } catch (error) {
+            rethrowCapabilityRefusal(error);
+            if (isConfirmedCallerAbort(error, prepStopSignal)) break;
+            throw error;
+          }
+        }
+        if (prepStopSignal?.aborted) break;
         const wavePreps = wave.map((row, offset) => {
           const i = start + offset;
           const budget = budgets[offset];
@@ -774,18 +819,43 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
           preps[i] = prep;
           return prep;
         });
-        await Promise.all(wavePreps.map(async (prep, offset) => {
+        const waveDone = Promise.all(wavePreps.map(async (prep, offset) => {
           const i = start + offset;
           try {
             const outcome = policy.deadlines ? await prep.outcome : await prep.work.then(result => ({ result }));
-            prepared[i] = 'deadline' in outcome ? { released: 'preparation_deadline' } : { ok: outcome.result };
+            if (prepared[i] === undefined) {
+              prepared[i] = 'deadline' in outcome ? { released: 'preparation_deadline' } : { ok: outcome.result };
+            }
           } catch (error) {
             const reason = preparationAbortReason(error, prep.signal);
             // #6278: a bounded read the server ended inside the budget reports the deadline itself; it cuts the group like the timer would.
-            if (reason === 'preparation_deadline' && policy.deadlines) prep.expire();
-            prepared[i] = reason === 'preparation_deadline' || reason === 'group_member_waiting' || reason === 'claim_lost' ? { released: reason } : { error };
+            if (reason === 'preparation_deadline' && policy.deadlines && prepared[i] === undefined) prep.expire();
+            if (prepared[i] === undefined) {
+              prepared[i] = reason === 'preparation_deadline' || reason === 'group_member_waiting' || reason === 'claim_lost' ? { released: reason } : { error };
+            }
           } finally { inFlight.delete(i); }
         }));
+        if (prepStopSignal) {
+          let onWaveStop: (() => void) | undefined;
+          const stoppedRace = new Promise<'stopped'>(resolve => {
+            onWaveStop = () => resolve('stopped');
+            if (prepStopSignal.aborted) resolve('stopped');
+            else prepStopSignal.addEventListener('abort', onWaveStop, { once: true });
+          });
+          const winner = await Promise.race([waveDone.then(() => 'done' as const), stoppedRace]);
+          if (onWaveStop) prepStopSignal.removeEventListener('abort', onWaveStop);
+          if (winner === 'stopped') {
+            for (let offset = 0; offset < wave.length; offset++) {
+              const i = start + offset;
+              if (prepared[i] === undefined) prepared[i] = { released: 'group_member_waiting' };
+            }
+            waveDone.catch(() => undefined);
+            break;
+          }
+        } else {
+          await waveDone;
+        }
+        nextStart = start + width;
       }
     });
     if (await lease.whileHeld(preparing) === CLAIM_LOST) {
@@ -801,7 +871,8 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
       const row = rows[i]!, outcome = prepared[i];
       const expired = outcome !== undefined && 'released' in outcome && outcome.released === 'preparation_deadline';
       const after = ordered && cut !== null && i > cut;
-      if (!expired && !after) continue;
+      const stopped = outcome === undefined || ('released' in outcome && outcome.released === 'group_member_waiting');
+      if (!expired && !after && !stopped) continue;
       held.delete(row.id); released.add(row.id);
       // A dispatched member the deadline or the suffix abort took off this pass may still run: it blocks the root until it settles or the ceiling passes.
       if (outcome !== undefined && 'released' in outcome && preps[i]) abandon(i, preps[i]!.work);
@@ -822,10 +893,19 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
       if (released.has(row.id) || (requeuedAt === null || !ordered) && !(outcome && 'error' in outcome)) continue;
       held.delete(row.id); released.add(row.id);
       if (requeuedAt !== null && ordered) { await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); continue; }
-      const done = await finishUnpublishedFailure(engine, row, (outcome as { error: unknown }).error, 'preparation');
-      run.settled(done);
-      if (['conflict', 'failed', 'cancelled'].includes(done.state)) progressed = true;
-      else requeuedAt ??= i;
+      const memberLease = startClaimLease(
+        async signal => (await renewGroupClaims(engine, [row], 30_000, signal, [stampOf(i)])).size === 1,
+        run.lease ?? DEFAULT_CLAIM_LEASE_TIMING,
+      );
+      try {
+        const done = await finishUnpublishedFailure(engine, row, (outcome as { error: unknown }).error, 'preparation', clocks[i]);
+        run.settled(done);
+        if (['conflict', 'failed', 'cancelled'].includes(done.state)) progressed = true;
+        else requeuedAt ??= i;
+      } finally {
+        const memberRenewal = memberLease.end();
+        if (memberRenewal) run.leftRunning?.(memberRenewal, false);
+      }
     }
     for (const clock of clocks) if (clock) enterClaimPhase(clock, 'publishing');
     enterClaimPhase(groupClock, 'publishing');
@@ -842,23 +922,51 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
       await releaseUnpublishedClaim(engine, row, 'group_member_waiting');
     }
     if (!live.length) return progressed;
+    if (prepStopSignal?.aborted) {
+      for (const { row } of live) { held.delete(row.id); released.add(row.id); await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); }
+      return progressed;
+    }
     const liveRows = live.map(({ row }) => row);
-    if (run.publication) await holdClaimForPublication(lease, () => renewGroupClaims(engine, liveRows, publicationLeaseMs(run.publication!.ceilingMs), undefined,
+    if (run.publication) await holdClaimForPublication(lease, () => renewGroupClaims(engine, liveRows, publicationLeaseMs(run.publication!.ceilingMs), prepStopSignal,
       live.map(({ i }) => stampOf(i))));
+    if (prepStopSignal?.aborted) {
+      for (const { row } of live) { held.delete(row.id); released.add(row.id); await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); }
+      return progressed;
+    }
     let requeued = new Set<string>();
     // #6712 lanes: the members a member's own refusal left publish again as a group, at most once per member.
     let publishing = live;
     if (live.every(({ i }) => 'ok' in prepared[i]!)) {
       for (;;) {
         const publishRows = publishing.map(({ row }) => row);
+        if (prepStopSignal?.aborted) {
+          for (const row of publishRows) { held.delete(row.id); released.add(row.id); await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); }
+          return progressed;
+        }
         // #6278 lanes: a prefix publishes under the original group's order key, then drops its own begun mark.
-        const markOriginal = run.lane && publishRows.length < rows.length ? await awaitLaneBegin(run.lane, rows) : null;
+        let markOriginal: (() => void) | null = null;
+        if (run.lane && publishRows.length < rows.length) {
+          try {
+            markOriginal = await awaitLaneBegin(run.lane, rows, undefined, prepStopSignal);
+          } catch (err) {
+            if (err instanceof LaneAbort) {
+              run.lane.fallbacks++;
+              for (const row of publishRows) { held.delete(row.id); await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); }
+              return progressed;
+            }
+            throw err;
+          }
+        }
+        if (prepStopSignal?.aborted) {
+          for (const row of publishRows) { held.delete(row.id); released.add(row.id); await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); }
+          return progressed;
+        }
         const hooks = markOriginal ? { ...run.hooks, began: () => { markOriginal(); run.hooks?.began?.(); } } : run.hooks;
-        const result = await bounded(() => publishGroup(engine, publishRows, publishing.map(({ i }) => (prepared[i] as { ok: PreparedMutation }).ok), run.hostId, hooks, run.lane ?? null));
+        const result = await bounded(() => publishGroup(engine, publishRows, publishing.map(({ i }) => (prepared[i] as { ok: PreparedMutation }).ok), run.hostId, hooks, run.lane ?? null, undefined, prepStopSignal));
         if (run.lane && publishRows.length < rows.length) run.lane.begun.delete(publishRows.at(-1)!.request_id);
         if (result.done) { for (const row of result.done) run.settled(row); return true; }
         requeued = new Set(result.requeued);
-        const culprit = run.lane && result.culprit ? await settleCulprit(engine, publishRows, result.culprit, run) : false;
+        const culprit = run.lane && result.culprit ? await settleCulprit(engine, publishRows, result.culprit, run, clocks[publishing[result.culprit.index]?.i ?? -1]) : false;
         if (culprit === 'requeued') return true;
         if (culprit === 'settled') {
           progressed = true;
@@ -870,8 +978,9 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
         break;
       }
     } else if (run.lane && await laneFallback(engine, liveRows, 'failed', run) !== null) return progressed;
-    let release = false;
+    let release = prepStopSignal?.aborted === true;
     for (const { row: member, i } of publishing) {
+      if (prepStopSignal?.aborted) release = true;
       let row = member;
       let current = await getWriteRequestById(engine, row.id);
       // A claim the group's file restoration released is taken back, in order, while this pass still owns the worktree.
@@ -884,17 +993,18 @@ export async function executeClaimedGroup(engine: BrainEngine, rows: WriteReques
         else if (!ordered) release = true;
         continue;
       }
-      if (release) { await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); continue; }
+      if (release || prepStopSignal?.aborted) { await releaseUnpublishedClaim(engine, row, 'group_member_waiting'); continue; }
       const p = prepared[i]!;
       // #6278: a member aborted by our own cancellation (never a deadline here) is released, not failed.
       if ('released' in p) { await releaseUnpublishedClaim(engine, row, p.released === 'claim_lost' ? 'claim_lost' : 'group_member_waiting'); if (ordered) release = true; continue; }
-      const done = await bounded(() => publishMutation(engine, row, (p as { ok: PreparedMutation }).ok, run.hostId));
+      const done = await bounded(() => publishMutation(engine, row, (p as { ok: PreparedMutation }).ok, run.hostId, {}, clocks[i]));
       run.settled(done);
       if (['committed', 'conflict', 'failed', 'cancelled'].includes(done.state)) progressed = true;
       else release = true;
     }
     return progressed;
   } finally {
+    prepStopSignal?.removeEventListener('abort', onStop);
     if (run.lane) laneFinished(run.lane, rows);
     const renewal = lease.end();
     if (renewal) run.leftRunning?.(renewal, false);

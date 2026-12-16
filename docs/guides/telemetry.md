@@ -6,21 +6,49 @@ background. The only connections it makes then are the ones you ask for with
 `gbrain telemetry pulse` and `gbrain telemetry forget`, and only when a telemetry
 address is set.
 
-**This release sends nothing by default.** It ships no telemetry address, so
-setup doesn't ask and any telemetry choice stays on your machine. To test a
-server, set `GBRAIN_TELEMETRY_URL` in your own environment and supply its
-publishable key in `GBRAIN_TELEMETRY_KEY` if it needs one. A `.env` file in the
-current directory cannot set either. The question appears when an address is
-configured and you haven't answered yet.
+**Usage telemetry stays off by default.** Nothing is sent until you explicitly
+choose `anonymous` or `community`. By default, opted-in telemetry and `gbrain
+telemetry pulse` talk to gbrain's shared Supabase project
+(`frugpmstpnojnhfyimgv.supabase.co`) using its public publishable key, which for
+gbrain can reach only the two validated telemetry edge functions and has no
+privileges on gbrain's telemetry tables, view, or RPCs. Consent and install ids bind strictly to the canonical endpoint URL in both
+directions, so an install bound to one server (or a pre-default build) will not
+silently send or forget against another unless you re-opt in or match
+`GBRAIN_TELEMETRY_URL`. Install ids are stored per endpoint (one id per server),
+so switching servers and returning reuses the same id and `gbrain telemetry
+forget` against any server withdraws that server's id without disturbing
+another server's queue; redirects on telemetry requests are refused. To target another
+server, set `GBRAIN_TELEMETRY_URL` in your own environment (or `~/.gbrain/.env`)
+and supply its publishable key in `GBRAIN_TELEMETRY_KEY` if it needs one; set
+`GBRAIN_TELEMETRY_URL=""` in either place to disable the endpoint altogether. A `.env` file in the current directory cannot
+set `GBRAIN_TELEMETRY_URL`, `GBRAIN_TELEMETRY_KEY`, `GBRAIN_TELEMETRY`,
+`GBRAIN_TELEMETRY_SOURCE` or `GBRAIN_TEST_BLOCK_LIVE_TELEMETRY` (quarantining
+`GBRAIN_TELEMETRY`, `GBRAIN_TELEMETRY_URL` or `GBRAIN_TEST_BLOCK_LIVE_TELEMETRY`
+fails closed).
+The opt-in question appears during `gbrain init` and `gbrain setup` when you
+haven't answered yet.
 
 ## The question
 
 When `gbrain init` creates a brain (on its own or through `gbrain setup <harness>`),
-it tells your agent to ask you, in the reply that reports the install, whether gbrain may send usage
-data. No option is marked recommended, and the agent is told never to pick one
-for you; `--yes`, `--json` and unattended runs never answer it. Your answer is
-the command the agent runs for you: `gbrain telemetry anonymous`, `community` or
-`off`.
+it instructs your agent to ask you once, in the reply that reports the install,
+without blocking memory setup, using a 2-step prompt:
+
+1. **Step 1 (recommends `community`):** discloses what is sent (setup, upgrade,
+   and doctor results; daily command, operation, and error-code counts; gbrain
+   version, OS, and a random install ID; never pages, queries, file paths,
+   source names, or error messages; `gbrain telemetry show` prints the exact
+   JSON; `off` sends nothing and deletes the local queue) with two choices:
+   - `A) Help gbrain get better! (recommended)` → `gbrain telemetry community`
+   - `B) No thanks` → asks Step 2
+2. **Step 2 (if you picked B):** *"Anonymous mode sends the same usage with no
+   install ID."*
+   - `A) Sure, anonymous is fine` → `gbrain telemetry anonymous`
+   - `B) No thanks, fully off` → `gbrain telemetry off`
+
+Usage telemetry stays `off` (unanswered) until you explicitly answer. The agent
+is told never to pick a tier for you, and `--yes`, `--json`, and unattended runs
+never answer it.
 
 Until you answer, gbrain keeps setup and upgrade results only on your machine,
 in `~/.gbrain/telemetry/pending.jsonl` (at most 50, for 7 days). A yes moves them
@@ -33,13 +61,13 @@ the same commands, and anything it holds expires unsent after 7 days.
 | Tier | What is sent |
 |---|---|
 | `off` (default) | Nothing. |
-| `anonymous` | Setup, upgrade and doctor results and daily counts, with no install id. |
-| `community` | The same, plus a random install id, so a setup and a later upgrade on one machine can be linked. |
+| `community` (recommended) | Setup, upgrade and doctor results and daily counts, plus a random install id, so a setup and a later upgrade on one machine can be linked. |
+| `anonymous` | The same usage results and daily counts, with no install id. |
 
-`GBRAIN_TELEMETRY=off` in the environment forces `off` whatever the setting says,
-with one known gap listed in the deployment blockers: a `.env` file in the current
-directory that sets `GBRAIN_TELEMETRY` also drops an exported
-`GBRAIN_TELEMETRY=off`, so the saved answer applies there.
+`GBRAIN_TELEMETRY=off` in the environment forces `off` whatever the setting says.
+If a `.env` file in the current directory assigns `GBRAIN_TELEMETRY`, quarantine
+fails closed and forces `GBRAIN_TELEMETRY=off` so a repository `.env` can never
+defeat the kill switch.
 
 ## What is sent, and what never is
 
@@ -86,19 +114,14 @@ this install's record and unlink its stored events from the id; the events stay
 as anonymous rows until they expire. It keeps the local id until
 the server confirms the deletion (`telemetry_forget_failed` otherwise, also
 while a send is in progress), then deletes the local queue so nothing recorded
-under the old id goes out under a new one. It leaves your tier as it was:
+under the old id goes out under a new one. If the server committed a withdrawal
+before the reply reached this machine, a later sync that receives
+`refused_forgotten` retires the local id, bumps the consent epoch, and clears
+the queue so old events are never replayed under a replacement id. It leaves your tier as it was:
 `gbrain telemetry off` turns off reporting. At any tier, `pulse` can contact a
 configured server, and `forget` can too if a local install id exists. With no
 local id, `forget` returns `no_id` without a request. The human-readable
 `show` output summarizes recent sends; use `show --json` for their payloads.
-
-## Known limits
-
-The server side is not deployed yet. The [telemetry deployment blockers](../../internal/archive/TODOS.md#opt-in-telemetry-client-follow-ups-filed-2026-11-22-telemetry-pr-2)
-must be fixed first. Among them, a send still finishing on the
-server can bring back a record `forget` just deleted, an opt-out that lands while a
-send is starting can still let that one batch go, and `pulse` exits 0 on an
-answer that carries no data.
 
 ## How sending works
 

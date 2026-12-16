@@ -33,7 +33,7 @@
  * for a recommended merge or an undecidable pair, a paragraph for a person.
  */
 import type { BrainEngine } from '../engine.ts';
-import { shellQuote, type Action } from '../agent-output.ts';
+import { cliRenderContext, renderAction, shellQuote, type Action, type RenderContext } from '../agent-output.ts';
 import type { ContentRefusal } from '../import-screen.ts';
 import { RECOVERY_VERSION, type InvalidFrontmatterReason } from '../markdown.ts';
 import { TAG_MAX_BYTES } from '../tag-limit.ts';
@@ -326,7 +326,7 @@ export function gitHoldFingerprint(sourceId: string, incarnation: string, path: 
 export const summaryFingerprint = (sourceId: string, incarnation: string) => `${sourceId}:${incarnation}`;
 
 /** Locks the source's summary row (creating it), so hold writes of one source serialize. */
-async function lockSummary(tx: Exec, sourceId: string, incarnation: string): Promise<number> {
+export async function lockSummary(tx: Exec, sourceId: string, incarnation: string): Promise<number> {
   const [row] = await tx.executeRaw<{ count: number | string }>(`INSERT INTO op_checkpoints(op,fingerprint,completed_keys)
       VALUES($1,$2,jsonb_build_array(jsonb_build_object('source_id',$3::text,'incarnation',$4::text,'count',0,'stale',0)))
     ON CONFLICT(op,fingerprint) DO UPDATE SET updated_at=now()
@@ -1492,9 +1492,15 @@ export async function buildHoldReport(engine: Exec, input: { sourceId: string; i
 }
 
 /** The hold fields as the sync JSON envelopes carry them (snake_case already). */
-export function syncHoldJsonFields(result: object): Record<string, unknown> {
+export function syncHoldJsonFields(result: object, ctx?: RenderContext): Record<string, unknown> {
   const fields = result as Record<string, unknown>;
   return Object.fromEntries(['held', 'held_count', 'held_needs_human', 'carried', 'skipped', 'holds_outstanding', 'holds_released', 'holds_escalated', 'holds_truncated', 'holds_pending_screen', 'holds_fix',
-    'converted_from_failed', 'recovered_frontmatter', 'fences_normalized', 'fence_issues', 'dry_run', 'would_hold', 'would_hold_count', 'would_normalize', 'would_normalize_count', 'screen_skipped', 'breaker', 'slug_lines_removed']
-    .filter(key => fields[key] !== undefined).map(key => [key, fields[key]]));
+    'converted_from_failed', 'recovered_frontmatter', 'fences_normalized', 'fence_issues', 'dry_run', 'would_hold', 'would_hold_count', 'would_normalize', 'would_normalize_count', 'screen_skipped', 'breaker', 'slug_lines_removed', 'deletes_withheld']
+    .filter(key => fields[key] !== undefined).map(key => {
+      if (key === 'deletes_withheld' && fields[key] && typeof fields[key] === 'object') {
+        const w = fields[key] as { fix?: Action & { next?: string } };
+        if (w.fix && !('next' in w.fix)) return [key, { ...w, fix: renderAction(w.fix, ctx ?? cliRenderContext()) }];
+      }
+      return [key, fields[key]];
+    }));
 }

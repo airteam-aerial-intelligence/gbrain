@@ -620,6 +620,58 @@ describe.skipIf(!NODE)('every skill source OpenClaw loads', () => {
     expect(oc.recent.by_audience).toEqual({ unknown: 1 });
   });
 
+  test('gbrain setup openclaw --skills-index-only indexes skills.load.extraDirs (~ expanded, last-listed wins) without gateway or CLI (GST-5897)', async () => {
+    const b = box({ openclaw: false });
+    const extraLow = join(b.home, 'private-skills-low');
+    const extraHigh = join(b.home, 'private-skills-high');
+    skill(extraLow, 'book-notes', 'Older low-priority book notes skill');
+    skill(extraLow, 'low-only', 'Use when you run a low-only workflow');
+    skill(extraHigh, 'book-notes', 'Use when you mine private book notes');
+    writeFileSync(
+      join(b.state, 'openclaw.json'),
+      JSON.stringify({ skills: { load: { extraDirs: ['~/private-skills-low', '~/private-skills-high', '~/missing-dir'] } } }),
+    );
+    // Initial setup writes state (exits 3 only because fake openclaw binary is absent); refresh via --skills-index-only exits 0
+    expectExit(await setup(b, ['--skill-loading', 'resolve']), 3);
+    const refresh = await runCli(['setup', 'openclaw', '--skills-index-only', '--json'], { env: b.env, timeoutMs: 110_000 });
+    expectExit(refresh, 0);
+    const a = readState(b).agents.main;
+    expect(a.skill_roots).toEqual([
+      { dir: realpathSync(ws(b)), source: 'openclaw-workspace' },
+      { dir: realpathSync(extraHigh), source: 'openclaw-extra' },
+      { dir: realpathSync(extraLow), source: 'openclaw-extra' },
+    ]);
+    expect(a.skill_files['book-notes']).toBe(realpathSync(join(extraHigh, 'book-notes', 'SKILL.md')));
+    expect(a.skill_files['low-only']).toBe(realpathSync(join(extraLow, 'low-only', 'SKILL.md')));
+
+    // Removing extraLow from openclaw.json and refreshing offline drops extraLow cleanly instead of resurrecting it from prior skill_roots
+    writeFileSync(
+      join(b.state, 'openclaw.json'),
+      JSON.stringify({ skills: { load: { extraDirs: ['~/private-skills-high'] } }, tools: { fs: { workspaceOnly: true } } }),
+    );
+    const afterRemove = await runCli(['setup', 'openclaw', '--skills-index-only', '--json'], { env: b.env, timeoutMs: 110_000 });
+    expectExit(afterRemove, 0);
+    const a2 = readState(b).agents.main;
+    expect(a2.skill_roots).toEqual([
+      { dir: realpathSync(ws(b)), source: 'openclaw-workspace' },
+      { dir: realpathSync(extraHigh), source: 'openclaw-extra' },
+    ]);
+    expect(a2.skill_files['low-only']).toBeUndefined();
+    expect(a2.path_reads).toBe('workspace');
+
+    // Unreadable openclaw.json (EISDIR) fails cleanly at the setup boundary and preserves prior state + security policy
+    const badCfgDir = join(b.root, 'openclaw-config-dir');
+    mkdirSync(badCfgDir, { recursive: true });
+    const stateBeforeBadCfg = readFileSync(statePath(b), 'utf8');
+    const unreadable = await runCli(
+      ['setup', 'openclaw', '--skills-index-only', '--json'],
+      { env: { ...b.env, OPENCLAW_CONFIG_PATH: badCfgDir }, timeoutMs: 110_000 },
+    );
+    expect(unreadable.exitCode).not.toBe(0);
+    expect(JSON.parse(unreadable.stdout)?.skill_resolver?.error?.code).toBe('skill_resolver_setup_incomplete');
+    expect(readFileSync(statePath(b), 'utf8')).toBe(stateBeforeBadCfg);
+  });
+
   test('when OpenClaw does not answer, a refresh keeps the skill roots it reported last time instead of dropping their skills', async () => {
     const b = box();
     const s = sources(b);
@@ -3671,5 +3723,31 @@ process.exit(0);
     const d = JSON.parse((await runCli(['doctor', '--only', 'skill_resolver', '--json'], { env: b.env })).stdout).checks.find((c: any) => c.name === 'skill_resolver');
     expect(d).toMatchObject({ status: 'warn', details: { code: 'skill_resolver_plugin_outdated', openclaw: { loader_version: OPENCLAW_ASYNC_RELOAD_PLUGIN_VERSION } } });
     expect(d.message).toContain('skill-activated.json');
+  });
+
+  test('pinned and briefed skills are passed as preloaded so primaries requiring them in composes stay runnable', async () => {
+    const b = box();
+    const skillsDir = join(b.state, 'workspace', 'skills');
+    mkdirSync(join(skillsDir, 'deploy-composed'), { recursive: true });
+    writeFileSync(
+      join(skillsDir, 'deploy-composed', 'SKILL.md'),
+      '---\nname: deploy-composed\ndescription: Use when you orchestrate the composed rollout\ncomposes:\n  - skill: deploy-service\n    mode: required\n  - skill: email-triage\n    mode: required\n---\nSteps.\n',
+    );
+    expectExit(await setup(b, ['--skill-loading', 'resolve']), 0);
+    expect((await runCli(['skills', 'pin', 'add', 'deploy-service', '--catalog', 'openclaw-main', '--json'], { env: b.env })).exitCode).toBe(0);
+    expect((await runCli(['skills', 'pin', 'add', 'email-triage', '--catalog', 'openclaw-main', '--brief', '--line', 'Start of a session', '--json'], { env: b.env })).exitCode).toBe(0);
+    const out = drive(b, [
+      ['turn', { text: 'orchestrate the composed rollout', ctx: { ...OWNER, sessionId: 'sess-compose' } }],
+    ]);
+    const ctxText = String(out[0]?.appendContext ?? '');
+    const relevantBlock = ctxText.slice(ctxText.indexOf('<relevant_skills>'));
+    expect(relevantBlock).toContain('deploy-composed');
+    expect(relevantBlock).not.toContain('from exclude');
+    expect(relevantBlock).not.toContain('Do not run');
+    expect(relevantBlock).not.toContain('deploy-service');
+    expect(relevantBlock).not.toContain('email-triage');
+    expect(ctxText).toContain('<session_brief>');
+    expect(ctxText).toContain('email-triage');
+    expect(String(out[0]?.appendSystemContext ?? '')).toContain('deploy-service');
   });
 });

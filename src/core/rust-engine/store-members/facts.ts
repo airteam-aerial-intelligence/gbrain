@@ -1,3 +1,4 @@
+import { checkFactIds, checkFactSourcePrefix, type FactPreimage } from '../../engine-sql/facts.ts';
 /**
  * Facts and their supersession chains (BrainEngine insertFact, insertFacts, deleteFactsForPage, expireFact,
  * listFactsByEntity, listFactsSince, listFactsKeyset, listFactsBySession, listSupersessions, countUnconsolidatedFacts,
@@ -16,12 +17,13 @@
  */
 import { clampSearchLimit, MAX_SEARCH_LIMIT, type BrainEngine, type FactListOpts, type RecallFactReadOpts } from '../../engine.ts';
 import { escapeLikePattern } from '../../cjk.ts';
+import type { StoreBrain } from '../store.ts';
 import { valueHash } from '../../chronicle/ontology.ts';
 import { factVisibilitySql } from '../../access/member-facts.ts';
 import { ensureWellFormed } from '../../text-safe.ts';
 import { getFtsLanguage } from '../../fts-language.ts';
 import { refuseMember, storeCall, takeOptions, type StoreMember } from './common.ts';
-import { storePrivacyPolicy } from './private-provenance.ts';
+import { refuseUnmodelledLineage, storePrivacyPolicy } from './private-provenance.ts';
 import { privateProvenanceFilterUnderPolicy } from '../../search/private-visibility.ts';
 import { withDates } from '../store-codec.ts';
 import { facetOfMetric } from '../../profile/facets.ts';
@@ -48,9 +50,8 @@ const LIST_OPTIONS = ['activeOnly', 'unconsolidatedOnly', 'limit', 'offset', 'ki
  * `privacyClause` (engine-sql/facts.ts): the policy as the store reads it, or undefined without `excludePrivate`. A
  * caller with a reader identity and a private-readable grant is served (`callerReaders`).
  */
-const factPolicy = (member: string, excludePrivate: unknown) =>
-  storePrivacyPolicy(member, excludePrivate, () => privateProvenanceFilterUnderPolicy('facts'), { callerReaders: true });
-/** `includeUndated` changes nothing here: the store fills `valid_from` on every insert below, so it holds no undated row (#10288). */
+const factPolicy = (brain: StoreBrain, member: string, excludePrivate: unknown) =>
+  storePrivacyPolicy(brain, member, excludePrivate, () => privateProvenanceFilterUnderPolicy('facts'), { callerReaders: true });
 const RECALL_OPTIONS = [...LIST_OPTIONS, 'entitySlug', 'sourceMarkdownSlug', 'includeUndated'] as const;
 
 /** A string the SQL path binds inside a JSONB document: a lone surrogate becomes U+FFFD. */
@@ -81,8 +82,10 @@ function offsetOf(member: string, offset: unknown): number {
 
 const kindsOf = (kinds: unknown): string[] | undefined => (Array.isArray(kinds) && kinds.length > 0 ? kinds : undefined);
 
-function listQuery(member: string, sourceId: string, opts: FactListOpts | RecallFactReadOpts | undefined, recall: boolean): Row {
+async function listQuery(brain: StoreBrain, member: string, sourceId: string, opts: FactListOpts | RecallFactReadOpts | undefined, recall: boolean): Promise<Row> {
   const o = takeOptions(member, opts, recall ? RECALL_OPTIONS : LIST_OPTIONS) as RecallFactReadOpts;
+  const excludePrivatePolicy = await factPolicy(brain, member, o.excludePrivate);
+  await refuseUnmodelledLineage(brain, member, excludePrivatePolicy);
   return {
     sourceId,
     activeOnly: o.activeOnly !== false,
@@ -93,7 +96,7 @@ function listQuery(member: string, sourceId: string, opts: FactListOpts | Recall
     grep: grepPattern(o.grep),
     fingerprint: o.fingerprint === true,
     limit: clampSearchLimit(o.limit, 50, MAX_SEARCH_LIMIT),
-    excludePrivate: factPolicy(member, o.excludePrivate),
+    excludePrivate: excludePrivatePolicy,
     ...(recall ? {
       entitySlug: o.entitySlug ?? undefined,
       sourceMarkdownSlug: o.sourceMarkdownSlug ?? undefined,
@@ -107,7 +110,7 @@ export const insertFact: Member<'insertFact'> = (brain, input, ctx) => {
   const confidence = input.confidence == null ? undefined : Number.isFinite(input.confidence) ? input.confidence : 2;
   const row = {
     fact: input.fact, kind: input.kind, entity_slug: input.entity_slug, visibility: input.visibility, context: input.context,
-    valid_from: iso(input.valid_from ?? new Date()), valid_until: iso(input.valid_until), source: input.source,
+    valid_from: iso(input.valid_from), valid_until: iso(input.valid_until), source: input.source,
     source_session: input.source_session, confidence, notability: input.notability, claim_metric: input.claim_metric,
     claim_value: input.claim_value, claim_unit: input.claim_unit, claim_period: input.claim_period,
     attributed_to: input.attributed_to,
@@ -132,7 +135,7 @@ export const insertFacts: Member<'insertFacts'> = async (brain, rows, ctx, opts)
     return {
       fact: wellFormed(input.fact), kind: input.kind, entity_slug: wellFormed(input.entity_slug),
       visibility: input.visibility, notability: input.notability, context: wellFormed(input.context),
-      valid_from: (input.valid_from ?? new Date()).toISOString(), valid_until: iso(input.valid_until),
+      valid_from: iso(input.valid_from), valid_until: iso(input.valid_until),
       expired_at: iso(input.expired_at), source: wellFormed(input.source), source_session: wellFormed(input.source_session),
       ...(Number.isFinite(confidence) ? { confidence } : { confidence_null: true }),
       row_num: input.row_num, source_markdown_slug: wellFormed(input.source_markdown_slug),
@@ -174,7 +177,7 @@ export const expireFact: Member<'expireFact'> = (brain, id, opts) => {
 };
 
 export const listFactsByEntity: Member<'listFactsByEntity'> = async (brain, sourceId, entitySlug, opts) => {
-  const q = listQuery('listFactsByEntity', sourceId, opts, false);
+  const q = await listQuery(brain, 'listFactsByEntity', sourceId, opts, false);
   const rows: Row[] = await storeCall({ member: 'listFactsByEntity' }, () => brain.listFactsByEntity({
     ...q, entitySlug, sessionId: opts?.sessionId || undefined, fingerprint: false,
     offset: offsetOf('listFactsByEntity', opts?.offset),
@@ -183,7 +186,7 @@ export const listFactsByEntity: Member<'listFactsByEntity'> = async (brain, sour
 };
 
 export const listFactsSince: Member<'listFactsSince'> = async (brain, sourceId, since, opts) => {
-  const q = listQuery('listFactsSince', sourceId, opts, true);
+  const q = await listQuery(brain, 'listFactsSince', sourceId, opts, true);
   const rows: Row[] = await storeCall({ member: 'listFactsSince' }, () => brain.listFactsSince({
     ...q, since: since.toISOString(), eventTime: opts?.eventTime === true, offset: offsetOf('listFactsSince', opts?.offset),
   }));
@@ -193,7 +196,7 @@ export const listFactsSince: Member<'listFactsSince'> = async (brain, sourceId, 
 const KEYSET_TIME = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,6})?Z$/;
 
 export const listFactsKeyset: Member<'listFactsKeyset'> = async (brain, sourceId, after, opts) => {
-  const q = listQuery('listFactsKeyset', sourceId, opts, true);
+  const q = await listQuery(brain, 'listFactsKeyset', sourceId, opts, true);
   if (after !== null && !KEYSET_TIME.test(after.createdAt)) refuseMember('listFactsKeyset', 'a keyset time in another text form');
   const rows: Row[] = await storeCall({ member: 'listFactsKeyset' }, () => brain.listFactsKeyset({
     ...q, kinds: undefined, unconsolidatedOnly: false,
@@ -203,7 +206,7 @@ export const listFactsKeyset: Member<'listFactsKeyset'> = async (brain, sourceId
 };
 
 export const listFactsBySession: Member<'listFactsBySession'> = async (brain, sourceId, sessionId, opts) => {
-  const q = listQuery('listFactsBySession', sourceId, opts, false);
+  const q = await listQuery(brain, 'listFactsBySession', sourceId, opts, false);
   const rows: Row[] = await storeCall({ member: 'listFactsBySession' }, () => brain.listFactsBySession({
     ...q, sessionId, offset: offsetOf('listFactsBySession', opts?.offset),
   }));
@@ -212,10 +215,12 @@ export const listFactsBySession: Member<'listFactsBySession'> = async (brain, so
 
 export const listSupersessions: Member<'listSupersessions'> = async (brain, sourceId, opts) => {
   const o = takeOptions('listSupersessions', opts, ['since', 'limit', 'visibility', 'excludePrivate', 'eligibility']) as NonNullable<typeof opts>;
+  const excludePrivatePolicy = await factPolicy(brain, 'listSupersessions', o.excludePrivate);
+  await refuseUnmodelledLineage(brain, 'listSupersessions', excludePrivatePolicy);
   const rows: Row[] = await storeCall({ member: 'listSupersessions' }, () => brain.listSupersessions({
     sourceId, since: o.since ? o.since.toISOString() : undefined, limit: clampSearchLimit(o.limit, 50, MAX_SEARCH_LIMIT),
     visibility: visibilityFilter('listSupersessions', o.visibility),
-    excludePrivate: factPolicy('listSupersessions', o.excludePrivate),
+    excludePrivate: excludePrivatePolicy,
     // projectionEligibleSql('facts') (engine-sql/facts.ts eligibilityClause): any policy adds the quarantine clause.
     eligible: o.eligibility !== undefined,
     minTrust: o.eligibility?.floor || null,
@@ -269,13 +274,18 @@ export const findTrajectory: Member<'findTrajectory'> = async (brain, opts) => {
   if (worldOnly && factVisibilitySql('facts', ['world']) !== "facts.visibility IN ('world')") {
     refuseMember('findTrajectory', 'visibility widened by member pages or grants');
   }
+  if (Array.isArray(o.sourceIds) && o.sourceIds.length === 0) {
+    refuseMember('findTrajectory', 'an explicit empty sourceIds scope: the store cannot represent it without widening to sourceId or default', 'empty_source_scope');
+  }
+  const excludePrivate = await factPolicy(brain, 'findTrajectory', o.excludePrivate);
+  await refuseUnmodelledLineage(brain, 'findTrajectory', excludePrivate);
   const sourceIds = Array.isArray(o.sourceIds) && o.sourceIds.length > 0 ? [...new Set(o.sourceIds)] : [o.sourceId ?? 'default'];
   const limit = clampSearchLimit(o.limit, 100, 500);
   const read = (until: string | undefined): Promise<Row[]> => storeCall({ member: 'findTrajectory' }, () => brain.findTrajectory({
     sourceIds, entitySlug: o.entitySlug, worldOnly, metric: o.metric ?? undefined, kind: o.kind ?? 'all',
     since: o.since ? new Date(o.since).toISOString() : undefined, until,
     limit: TRAJECTORY_NATIVE_PAGE,
-    excludePrivate: factPolicy('findTrajectory', o.excludePrivate),
+    excludePrivate,
   }));
   // Lane 3 P1: profile.<facet> claims are never trajectory points (engine-sql/facts.ts filters them in SQL). The native read
   // has no metric filter and returns the newest rows in date order, so it is paged back in time (until: the oldest row read,
@@ -302,4 +312,52 @@ export const migrateFactsToCanonical: Member<'migrateFactsToCanonical'> = async 
   const migrated: number = await storeCall({ member: 'migrateFactsToCanonical' }, () =>
     brain.migrateFactsToCanonical(phantomSlug, canonicalSlug, sourceId));
   return { migrated };
+};
+
+export const expireFactSuperseded: Member<'expireFactSuperseded'> = async (brain, factId, validUntil) => {
+  await storeCall({ member: 'expireFactSuperseded' }, () => brain.expireFactUntil({ id: factId, until: validUntil }));
+};
+
+export const expireFactAtDate: Member<'expireFactAtDate'> = async (brain, factId, today) => {
+  await storeCall({ member: 'expireFactAtDate' }, () => brain.expireFactUntil({ id: factId, until: today }));
+};
+
+const preimageRows = (rows: Row[]): FactPreimage[] => rows.map((row) => ({
+  ...row, id: Number(row.id),
+  superseded_by: row.superseded_by == null ? null : Number(row.superseded_by),
+  consolidated_into: row.consolidated_into == null ? null : Number(row.consolidated_into),
+})) as unknown as FactPreimage[];
+
+export const readFactPreimages: Member<'readFactPreimages'> = async (brain, sourceId, ids) => {
+  checkFactIds('readFactPreimages', ids);
+  if (!ids.length) return [];
+  return preimageRows(await storeCall({ member: 'readFactPreimages', sourceId }, () => brain.readFactPreimages(sourceId, [...ids])) as Row[]);
+};
+
+export const restoreFactPreimage: Member<'restoreFactPreimage'> = (brain, sourceId, preimage) =>
+  storeCall({ member: 'restoreFactPreimage', sourceId }, () => brain.restoreFactPreimage(sourceId, preimage));
+
+export const listFactIdsBySourcePrefix: Member<'listFactIdsBySourcePrefix'> = async (brain, sourceId, slug, sourcePrefix) => {
+  checkFactSourcePrefix('listFactIdsBySourcePrefix', sourcePrefix);
+  return (await storeCall({ member: 'listFactIdsBySourcePrefix', sourceId }, () => brain.listFactIdsBySourcePrefix({ sourceId, slug, sourcePrefix })) as number[]).map(Number);
+};
+
+export const expireFactRows: Member<'expireFactRows'> = async (brain, sourceId, ids) => {
+  checkFactIds('expireFactRows', ids);
+  if (!ids.length) return;
+  await storeCall({ member: 'expireFactRows', sourceId }, () => brain.expireFactRows(sourceId, [...ids]));
+};
+
+export const listFenceRetireCandidates: Member<'listFenceRetireCandidates'> = async (brain, target) =>
+  preimageRows(await storeCall({ member: 'listFenceRetireCandidates', slug: target.slug, sourceId: target.sourceId },
+    () => brain.listFenceRetireCandidates({ sourceId: target.sourceId, slug: target.slug, incoming: target.incoming })) as Row[]);
+
+export const listUnattributedFacts: Member<'listUnattributedFacts'> = async (brain, opts) => {
+  const o = takeOptions('listUnattributedFacts', opts, ['sourceIds', 'worldOnly', 'excludePrivateProvenance', 'limit', 'offset']) as typeof opts;
+  const excludePrivate = await factPolicy(brain, 'listUnattributedFacts', o.excludePrivateProvenance === true);
+  await refuseUnmodelledLineage(brain, 'listUnattributedFacts', excludePrivate);
+  return storeCall({ member: 'listUnattributedFacts' }, () => brain.listUnattributedFacts({
+    sourceIds: o.sourceIds, worldOnly: o.worldOnly === true, limit: o.limit, offset: o.offset,
+    excludePrivate,
+  }));
 };

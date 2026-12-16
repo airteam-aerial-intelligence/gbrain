@@ -45,7 +45,10 @@
 // `pages::snapshot_in`) and the takes and timeline writers (through `row_trust::stamp_row`) call it.
 // The rest of the TS contract it mirrors (`content_columns`, the exported constants) is read only
 // by its tests.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "`content_columns` and `page_frontmatter_content` mirror the TypeScript contract; only tests read them"
+)]
 mod stamp;
 
 pub mod allow_rules;
@@ -62,7 +65,8 @@ mod eligibility;
 pub(crate) mod fingerprint;
 #[cfg(test)]
 mod fingerprint_corpus;
-pub(crate) use fingerprint::fact_fingerprint_v1;
+#[cfg(test)]
+pub(crate) use fingerprint::native::fact_fingerprint_v1;
 pub mod held_rows;
 pub mod label_guards;
 pub mod proposals;

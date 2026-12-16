@@ -69,16 +69,27 @@ JSON file. Set it in the service environment (systemd unit, container env); a
 | `algorithms` | every asymmetric JWS algorithm | Allow-list; `none` and `HS*` are always refused. |
 | `clock_skew_seconds` | `60` (max 300) | Tolerance for `exp`, `nbf`, `iat`. |
 | `required_azp` | none | If set, the token's `azp` (or `client_id`) must be one of these client ids. |
-| `group_claims` | `["groups"]` | Where groups are read: claim names, dotted paths (`realm_access.roles`), `*` wildcards inside a name. Values may be a string, a list, or an object whose keys are the names (Zitadel roles). |
+| `group_claims` | `["groups"]` | Top-level claim names that hold groups, with at most two `*` wildcards in a name (`urn:zitadel:iam:org:project:*:roles`). Values may be a string, a list, or an object whose keys are the names (Zitadel roles). Nested paths such as `realm_access.roles` are not read. |
 | `groups_from` | `"token"` | `"userinfo"` reads groups from the IdP's userinfo endpoint instead (see Pocket ID). |
 | `userinfo_cache_seconds` | `60` (max 600) | How long a userinfo answer is reused for the same token (never past its `exp`). |
 | `mappings` | required | Ordered `{ "group", "client" }` list. Every client must exist when the server starts. |
 | `advertise` | `true` | Name the provider in the protected-resource metadata so MCP clients log in there. |
 | `scopes` | `openid profile email groups offline_access` | Scopes advertised to MCP clients (metadata and the `WWW-Authenticate` hint). |
+| `required_claims` | none | Claims the token must carry with exactly these values (for example `{"token_use": "access"}`). |
+| `required_scopes` | none | Scopes the token's `scope`/`scp` must include. |
+| `require_at_jwt` | `false` | Require the RFC 9068 `typ: at+jwt` header. |
+| `allowed_private_cidrs` | none | Private networks the provider may resolve to. Discovery, keys and userinfo are fetched over pinned HTTPS that refuses private, loopback and link-local addresses unless listed here. |
+| `allowed_endpoint_origins` | none | Extra origins the userinfo endpoint (and, with private CIDRs, the key set) may live on; by default it must share the issuer's origin. |
+
+An audience other than gbrain's own https `/mcp` URL (for example the client id
+at the provider) also needs a positive access-token check: `groups_from:
+"userinfo"`, `require_at_jwt`, a non-login `required_scopes` entry, or a
+`required_claims` entry for `typ`, `token_use` or `token_type`. Tokens must
+carry `iat`. A `"*"` mapping must be the last one.
 
 Unknown keys, http URLs, symmetric algorithms, an empty mapping list, a mapping
-to a client that does not exist and a discovery document naming another issuer
-all **refuse to start** the server. An unreachable provider at startup only
+to a client that does not exist, a discovery document naming another issuer and
+endpoints on an origin that is not allowed all **refuse to start** the server. An unreachable provider at startup only
 warns; discovery is retried on the first token.
 
 ### Create the clients you map to

@@ -75,15 +75,16 @@ Run these in `rust/`:
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 cargo test
 cargo deny check      # licenses, sources, advisories; needs `cargo install cargo-deny --locked`
 ```
 
-From the repo root, `node rust/scripts/check-store-boundaries.mjs` (plain Node, no Rust needed, under a second)
-fails when a file in `crates/gbrain-store` adds an import across the planned crate-split boundaries that
-`rust/scripts/store-boundaries/allowlist.tsv` does not list; `--self-test` runs its fixtures. CI runs both as the
-first step of the Rust engine workflow. The plan: [docs/designs/RUST_STORE_CRATE_BOUNDARIES.md](../docs/designs/RUST_STORE_CRATE_BOUNDARIES.md).
+From the repo root, `node rust/scripts/check-store-boundaries.mjs` (plain Node, no Rust needed, about 4 seconds
+on an 8-core Linux machine) fails when a file in `crates/gbrain-store` adds an import across the planned crate-split
+boundaries that `rust/scripts/store-boundaries/allowlist.tsv` does not list; `--self-test` runs its fixtures. CI runs
+both as the first step of the Rust engine workflow, then runs the bypass regression tests in
+`test/rust-engine-store-boundaries.test.ts` with Bun. The plan: [docs/designs/RUST_STORE_CRATE_BOUNDARIES.md](../docs/designs/RUST_STORE_CRATE_BOUNDARIES.md).
 
 ## Build times
 
@@ -128,7 +129,8 @@ Rules for every method:
 - One process owns a brain. A second `open`, from this process or another, rejects `store_locked`
   while the first is open; nothing is waited for.
 - `FORMAT` is read before the records are opened. A `format_version` this build does not read
-  (`addon.formatVersions` lists them: the native line, the older seeded number 19, which is opened only to upgrade it, and, highest, the one number 26 that only a seeded shadow store carries) rejects `format_unknown` and nothing is written. A missing
+  (`addon.formatVersions` lists them) rejects `format_unknown` before writable record-file open. Native format stays 25;
+  new seeds use 28. Known-context historical seeded formats retain the documented compatibility paths. A missing
   `FORMAT` is rebuilt from the records. Every format number, its upgrade and what an older build
   does with a newer brain are in [`docs/store/format.md`](docs/store/format.md).
 
@@ -150,7 +152,7 @@ are config entries a fresh brain records ([docs/store/config.md](docs/store/conf
 `writeGateDetectorVersion` is the detector version of the write gate's scan baseline;
 `concurrentWrites` lets many write transactions run at once (off unless true or
 `GBRAIN_RUST_CONCURRENT_WRITES=1`). `keepSeedFormat` leaves a store that holds a seed record at its format number
-instead of moving it to 26 on open, and refuses a store this build would upgrade (`format_upgrade_refused`) instead of upgrading it; only the shadow seed's resume uses it ([docs/store/format.md](docs/store/format.md)). `close` waits for calls already running, then gives up the lock.
+instead of moving it to 28 on open, and refuses a store this build would upgrade (`format_upgrade_refused`) instead of upgrading it; only the shadow seed's resume uses it ([docs/store/format.md](docs/store/format.md)). `close` waits for calls already running, then gives up the lock.
 
 ### Methods by family
 
@@ -222,7 +224,7 @@ Errors from the addon are real `Error` objects with a `code`:
 | `read_only_transaction` | A write inside a read-only transaction (Postgres SQLSTATE `25006`). Nothing was written. `restoreQuarantine` on a handle that was opened read-only raises it first, before it repairs `FORMAT` or touches anything else. |
 | `managed_writer_guard` | A write to a guarded row of a managed brain that the writer's scope (`gbrain.write_sources`, `gbrain.git_protocol`, `gbrain.topology_change`) does not cover. The message is JSON `{message, table, constraint, detail}`; the TypeScript wrapper turns it into the error the `managed_writer_guard` trigger raises on Postgres. Nothing was written. |
 | `lease_lost` | A write in a transaction that passed a drain lease fence, after the lock expired, was released or was taken by another holder. The message is the lock id; the wrapper turns it into `LockStolenError`. Nothing was written. |
-| `shadow_reseed_required` | A non-owner read of a shadow copy that was seeded by code that did not copy the owner-only marks of facts, takes and timeline entries (its `owner_only_mirror` marker is absent or `1`, this build needs `2`), or a store the v0.60.766.0 addon wrote that holds a record this build cannot carry over (`seed/format_5.rs`). Nothing was read or changed. The message names the marker and points to [the refusals](docs/store/seed.md#shadow_reseed_required): ask the brain owner to confirm an authoritative primary and approve replacing the shadow copy, then follow the documented shadow reseed steps. |
+| `shadow_reseed_required` | Every normal open of a seeded store with missing, unknown or incompatible fingerprint context, including owner and read-only opens. Also a non-owner read of a shadow copy that was seeded by code that did not copy the owner-only marks of facts, takes and timeline entries (its `owner_only_mirror` marker is absent or `1`, this build needs `2`), or a store the v0.60.766.0 addon wrote that holds a record this build cannot carry over (`seed/format_5.rs`). No protected data is returned and no logical record changes. A writable open after an unclean close can first rewrite redb housekeeping pages; unchanged bytes are not guaranteed. The message names the context or marker and points to [the refusals](docs/store/seed.md#shadow_reseed_required): ask the brain owner to confirm an authoritative primary and approve replacing the shadow copy, then follow the documented shadow reseed steps. |
 | `restore_refused` | `restoreQuarantine` changed nothing: the store holds unfinished write work, a recovery record, a live OAuth client or local writer registration (nothing revokes them yet), activated shared-skill publication, a shared-skill member, delivery batch or policy, or `mcp.publish_skills` on (nothing switches them off yet), or a record of a kind this build has not classified. The message is `<reason>: <count>`, with the kinds named in parentheses for `unclassified_state` (for example `access tokens (jobs 0x2b)`, `OAuth tokens (jobs 0x2c)` or `OAuth codes (jobs 0x2d)`) the ids for `archived_authority` and the names for `shared_skill_state`; the reasons are `pending_requests`, `recovery_required`, `archived_authority`, `shared_skill_state` and `unclassified_state`. (`purge_replay` comes only from `restoreCensus`, for the purge ids the caller passes it; `restoreQuarantine` passes none.) `gbrain backup restore` is to map the census blockers and this error to `restore_step_unsupported`; that command does not call the restore step yet. |
 | `unmodeled_input` | An input written in a form the store does not read the way Postgres does (a resolved date with a zone followed by an offset such as `PST+1`, or a date after 2037 in a zone with daylight saving time). Nothing was written; the engine refuses the call as `engine_capability_missing`, naming the member and the input. |
 | `invalid_argument` | A malformed argument. `restoreQuarantine` also refuses, changing nothing, a plan whose sources or settings do not match the store, whose settings list leaves one out or names one twice. |

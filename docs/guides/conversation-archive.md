@@ -1,7 +1,7 @@
 # Conversation archive
 
 The conversation archive writes one redacted page per conversation per local day, read from your agent harnesses
-(Claude Code, Codex, OpenClaw, Hermes, Grok), plus one index page per day. On a **personal** brain it is **on by
+(Claude Code, Codex, OpenClaw, Hermes, Grok, Gemini CLI), plus one index page per day. On a **personal** brain it is **on by
 default** and the maintenance pass runs it; a **shared** team brain is only offered it and stays off until its owner
 turns it on.
 
@@ -9,7 +9,9 @@ turns it on.
 gbrain transcripts archive off                         # turn it off; pages already written stay
 gbrain transcripts archive on                          # turn it on (a shared brain, or after off)
 gbrain transcripts archive run --dry-run               # preview the last two local days
-gbrain transcripts archive run                         # write them
+gbrain transcripts archive run                         # write them (keyword-only by default)
+gbrain transcripts archive run --embed                 # write, release today's open-day holds, and embed now
+gbrain transcripts archive run --quiet-minutes 0       # release today's open-day holds immediately without waiting
 gbrain transcripts archive backfill --from 2026-09-01  # older history, newest days first
 gbrain transcripts archive status                      # readers as of the last run, timezone, archived and held days
 gbrain doctor --only transcript_archive_freshness      # is it keeping up?
@@ -53,6 +55,9 @@ and the next pass picks up the rest.
 
 `gbrain transcripts archive run` archives now, on demand, whatever the pass is doing; it works with automatic
 maintenance turned off (`maintenance.auto false`), and `gbrain transcripts archive status` says so when it is off.
+On a PGLite brain whose agent `gbrain serve` is still shutting down after its session, `run` waits up to 15 seconds
+for that server to exit (`GBRAIN_SERVE_TEARDOWN_WAIT_MS`, at most 60000; `0` turns the wait off), then fails with
+`pglite_busy` (`live_serve`) if the server is still running.
 
 `run` and `backfill` exit 1 when anything in the run failed, and 0 otherwise, even when most days were written:
 the days that did not make it are retried by the next run on their own, and a script or scheduler should see that
@@ -108,7 +113,7 @@ Frontmatter carries `transcript_archive` (harness, day, timezone, message count,
 the day is complete) beside the usual `transcript_import` block.
 
 Running the archive again on the same input changes nothing. A day still in progress is rewritten in place as it
-grows, and closes once its last message is older than `transcripts.archive.quiet_minutes` (default 180).
+grows, and closes once its last message is older than `transcripts.archive.quiet_minutes` (default 180; set to `0` or pass `--quiet-minutes 0` to release open-day holds immediately, or pass `--embed` on `run` to release open-day holds and embed touched pages right away while keeping backfill approval unchanged).
 
 ## Days and timezone
 

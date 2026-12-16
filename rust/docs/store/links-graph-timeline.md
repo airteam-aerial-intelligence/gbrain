@@ -4,7 +4,7 @@ Part of the store contract in [rust/README.md](../../README.md) ("The brain stor
 
 Links and timeline entries are typed key-value records with their own index keys. Every write
 changes a record and all of its index keys in one transaction, so a crash keeps all of them or
-none (the simulation below checks this). The new key tags are additive and took no format number; the store is at format 25 now
+none (the simulation below checks this). The new key tags are additive and took no format number; native stores use format 25; validated seeded stores use format 28 now
 ([format.md](format.md)).
 
 | Key | Value | Mirrors |
@@ -72,10 +72,13 @@ Where this engine differs from PGLite:
   rendered SQL (`storePagePolicy`) and passes it as `excludePrivate`. A caller whose record holds
   only a reader identity and a private-readable grant is served with both (the `callerReaders`
   opt-in). A remote caller's plain record (no owner read, audience, actor, lineage or labelled-only
-  grant) is served too on an unrestricted brain, in its short form (the `callerRecord` opt-in, which
-  the link, timeline, page and keyword-count members take). On a restricted brain any caller policy
-  refuses (named refusal `folder_rules_unseeded`): the shadow seed copies no folder rules, pending
-  coverage or folder-rule stamps. It refuses any other caller whose policy differs (an owner read, lineage). Under the policy a page that
+  grant) is served too on an unrestricted brain, in its short form, and on a native store (one no
+  seed has written to, so it holds its own folder rules, pending coverage and folder-rule stamps)
+  in the full form of a restricted brain, single identity or audience of several entries (the
+  `callerRecord` opt-in, which the link, timeline, page and keyword-count members take). On a
+  restricted brain that a seed copied, any caller policy refuses (named refusal
+  `folder_rules_unseeded`): the seed copies no folder rules, pending coverage or folder-rule
+  stamps. It refuses any other caller whose policy differs (an owner read, lineage). Under the policy a page that
   `privatePagesFilterForCaller('p')` hides reads no rows. An entry drops when
   `privateTimelineEventFilterForCaller('te')` hides its event page (`page_hidden` in
   facts/privacy.rs). That filter is an `EXISTS` on the event page id alone, so an event page in

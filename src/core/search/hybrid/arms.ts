@@ -13,6 +13,7 @@ import type { SearchOpts, SearchResult } from '../../types.ts';
 import { type VectorArm, pushVectorList } from '../fusion-lists.ts';
 import { DEFAULT_MAX_SUBQUERY_ARMS, runSubqueryLexicalArms, subqueryIdForIndex, type SubqueryLexicalArm } from '../subquery-rrf.ts';
 import { buildRelationalArm } from '../relational-recall.ts';
+import { fetchTemporalDateRescue, parseQueryCalendarDate } from '../temporal-date-boost.ts';
 import { isAmbiguousModalityQuery } from '../query-intent.ts';
 import { isDbAccessFailure } from '../../pg-access-classify.ts';
 import { rethrowCapabilityRefusal } from '../../engine-capability-refusal.ts';
@@ -23,6 +24,8 @@ import { resolveEffectiveRecency, resolveEffectiveSalience } from './effective-m
 import { searchSalvageEnabled } from '../token-budget.ts';
 import { isDatetimeInputError, warnOncePerProcess } from '../../utils.ts';
 import { withUrgentSearchConnections } from '../connection-budget.ts';
+import { hasCJK } from '../../cjk.ts';
+import { compileVariantWebsearchQuery, filterExcludedRows } from '../query-operators.ts';
 
 export interface LexicalArms {
   earlyModality: ModalityMode;
@@ -54,7 +57,8 @@ export async function runLexicalArms(
   earlyModality: ModalityMode,
   expandedQueries?: readonly string[],
 ): Promise<LexicalArms> {
-  const { engine, query, opts, searchOpts, identityTierOpts, degraded } = req;
+  const { engine, query, operators, opts, searchOpts, identityTierOpts, degraded } = req;
+  const lexicalQuery = req.lexicalQuery ?? query;
   // Run keyword search (always available, no API key needed).
   //
   // v0.36 cross-modal (D9): skip keyword for 'image'-only modality. Image
@@ -82,11 +86,12 @@ export async function runLexicalArms(
   // marker) then reaches the caller instead of a silent [].
   let keywordAccessError: unknown = null;
   let titleAccessError: unknown = null;
-  const [keywordResults, titleResults]: [SearchResult[], SearchResult[]] =
+  const kwOpts = opts?.useCache === false ? searchOpts : { ...searchOpts, keywordTimeoutCache: true };
+  const [rawKeywordResults, rawTitleResults]: [SearchResult[], SearchResult[]] =
     earlyModality === 'image'
       ? [[], []]
       : await Promise.all([
-          req.timer.overlap('keyword_arm', engine.searchKeyword(query, opts?.useCache === false ? searchOpts : { ...searchOpts, keywordTimeoutCache: true })).catch((err: unknown) => {
+          req.timer.overlap('keyword_arm', engine.searchKeyword(lexicalQuery, kwOpts)).catch((err: unknown) => {
             if (isDatetimeInputError(err)) throw err;
             // An engine that refuses an option (the Rust engine's engine_capability_missing) must not read as an empty arm.
             rethrowCapabilityRefusal(err);
@@ -102,7 +107,7 @@ export async function runLexicalArms(
             warnOncePerProcess('search-keyword-arm-failed', `[gbrain] searchKeyword arm failed (fail-open, keyword candidates skipped): ${reason}`);
             return [] as SearchResult[];
           }),
-          req.timer.overlap('title_arm', engine.searchTitles(query, searchOpts)).catch((err: unknown) => {
+          req.timer.overlap('title_arm', engine.searchTitles(lexicalQuery, searchOpts)).catch((err: unknown) => {
             if (isDatetimeInputError(err)) throw err;
             rethrowCapabilityRefusal(err);
             if (isDbAccessFailure(err)) titleAccessError = err;
@@ -114,6 +119,39 @@ export async function runLexicalArms(
         ]);
   if (keywordAccessError && titleAccessError) {
     throw keywordAccessError;
+  }
+  let keywordResults = filterExcludedRows(rawKeywordResults, operators);
+  let titleResults = filterExcludedRows(rawTitleResults, operators);
+  // sb2-09 PR 2: preserve exclusions on keyless / strict-zero OR-fallback
+  // (buildOrFallbackWebsearchQuery returns null on leading-dash operators).
+  if (earlyModality !== 'image' && operators?.hasExclusions && operators.compiledOrFallbackQuery && searchOpts.orFallback !== false && req.offset === 0 && !hasCJK(query)) {
+    const orFallback = operators.compiledOrFallbackQuery;
+    const [kwOr, titleOr] = await Promise.all([
+      keywordResults.length === 0
+        ? engine.searchKeyword(orFallback, { ...kwOpts, orFallback: false })
+            .then(rows => filterExcludedRows(rows, operators).map(r => ({ ...r, keyword_relaxed: true as const })))
+            .catch((err: unknown) => {
+              if (isDatetimeInputError(err)) throw err;
+              rethrowCapabilityRefusal(err);
+              const reason = isTimeoutError(err) ? 'timeout' : 'provider_error';
+              pushDegraded(degraded, 'keyword_arm_failed', reason);
+              return [] as SearchResult[];
+            })
+        : Promise.resolve(keywordResults),
+      titleResults.length === 0
+        ? engine.searchTitles(orFallback, { ...searchOpts, orFallback: false })
+            .then(rows => filterExcludedRows(rows, operators).map(r => ({ ...r, keyword_relaxed: true as const })))
+            .catch((err: unknown) => {
+              if (isDatetimeInputError(err)) throw err;
+              rethrowCapabilityRefusal(err);
+              const reason = isTimeoutError(err) ? 'timeout' : 'provider_error';
+              pushDegraded(degraded, 'title_arm_failed', reason);
+              return [] as SearchResult[];
+            })
+        : Promise.resolve(titleResults),
+    ]);
+    keywordResults = kwOr;
+    titleResults = titleOr;
   }
   const exactLookupOpts: ExactLookupOpts = {
     ...identityTierOpts,
@@ -135,12 +173,12 @@ export async function runLexicalArms(
     const q0Arm: SubqueryLexicalArm = { subqueryId: subqueryIdForIndex(0), query, role: 'original', list: keywordResults };
     const variants = (expandedQueries ?? [])
       .slice(1, DEFAULT_MAX_SUBQUERY_ARMS)
-      .map((q, idx) => ({ subqueryId: subqueryIdForIndex(idx + 1), query: q }));
-    const variantArms = await runSubqueryLexicalArms(engine, variants, searchOpts, {
+      .map((q, idx) => ({ subqueryId: subqueryIdForIndex(idx + 1), query: compileVariantWebsearchQuery(q, operators) }));
+    const variantArms = (await runSubqueryLexicalArms(engine, variants, searchOpts, {
       earlyModality,
       useCache: opts?.useCache,
       degraded,
-    });
+    })).map(arm => ({ ...arm, list: filterExcludedRows(arm.list, operators) }));
     subqueryKeywordArms = [q0Arm, ...variantArms];
   }
   return { earlyModality, keywordResults, titleResults, exactLookupOpts, ...(subqueryKeywordArms ? { subqueryKeywordArms } : {}) };
@@ -220,7 +258,7 @@ export async function buildRelationalList(req: HybridRequest): Promise<SearchRes
       },
     });
   }
-  return relationalList;
+  return filterExcludedRows(relationalList, req.operators);
 }
 
 /** Modality routing (with the opt-in LLM tie-break) and query expansion. */
@@ -320,8 +358,14 @@ export async function runLexicalAndRelational(
 ) {
   try {
     const lexical = await req.timer.stage('lexical', () => withUrgentSearchConnections(() => runLexicalArms(req, earlyModality, expandedQueries)));
-    const relationalList = await req.timer.stage('relational', () => withUrgentSearchConnections(() => buildRelationalList(req)));
-    return { lexical, relationalList };
+    const parsedCalendar = parseQueryCalendarDate(req.query);
+    const [relationalList, temporalBase] = await Promise.all([
+      req.timer.stage('relational', () => withUrgentSearchConnections(() => buildRelationalList(req))),
+      parsedCalendar
+        ? withUrgentSearchConnections(() => fetchTemporalDateRescue(req, parsedCalendar, { earlyModality }))
+        : Promise.resolve([] as SearchResult[]),
+    ]);
+    return { lexical, relationalList, temporalBase };
   } catch (err) {
     if (vectorSide) await Promise.allSettled([vectorSide.work]);
     throw err;
@@ -588,5 +632,8 @@ export async function runVectorArms(
       }
     }
   }
-  return { vectorArms, queryEmbedding, imageQueryEmbedding, unifiedDone };
+  const filteredArms = req.operators?.hasExclusions
+    ? vectorArms.map(arm => ({ ...arm, list: filterExcludedRows(arm.list, req.operators) }))
+    : vectorArms;
+  return { vectorArms: filteredArms, queryEmbedding, imageQueryEmbedding, unifiedDone };
 }
