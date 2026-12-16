@@ -51,7 +51,7 @@ env:
 jobs:
   pregate:
     name: Engine pre-gate (PGLite, Postgres, Rust)
-    runs-on: ubicloud-standard-4-ubuntu-2404
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-4-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     services:
       postgres:
