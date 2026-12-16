@@ -120,7 +120,7 @@ To switch an existing brain, run `gbrain migrate embeddings --to voyage:voyage-c
 
 Set `GOOGLE_GENERATIVE_AI_API_KEY` (the AI Studio public API key). Models: `gemini-embedding-2` (current, GA 2026-04-22) and `gemini-embedding-001`. Default 768 dims; Matryoshka up to 3072 (`--embedding-dimensions 1536` / `3072`). Cheap. The two models' vector spaces are not interchangeable — to move an existing brain from `-001` to `-2`, use `gbrain migrate embeddings --to google:gemini-embedding-2 --dim <N>`, not `config set`. Optional `GOOGLE_GENERATIVE_AI_BASE_URL` points native Gemini chat, expansion and embedding requests at a proxy or gateway; a URL without a version segment gets `/v1beta`. See [Google Gemini](../ai-providers/google.md).
 
-GCP service-account / Vertex AI auth (Vertex ADC) is not supported; only the AI Studio API key path is wired.
+To use the same models with Google Cloud IAM instead of an API key (Application Default Credentials, no stored secret), use the `vertex` provider: [Google Vertex AI](../ai-providers/vertex.md).
 
 `gemini-embedding-001` takes at most 2,048 tokens per input and the endpoint truncates longer inputs silently (`autoTruncate` defaults on), which embeds a lossy vector rather than failing. gbrain declares the cap so chunks on `-001` are capped at 1,228 estimated tokens and split instead (see [Per-input token caps](#per-input-token-caps)). `gemini-embedding-2`'s per-input limit is not declared yet.
 

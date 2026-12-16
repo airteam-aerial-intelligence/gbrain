@@ -234,6 +234,7 @@
   "dependencies": {
     "@ai-sdk/anthropic": "^3.0.125",
     "@ai-sdk/google": "^3.0.64",
+    "@ai-sdk/google-vertex": "^4.0.246",
     "@ai-sdk/openai": "^3.0.147",
     "@ai-sdk/openai-compatible": "^2.0.41",
     "@ai-sdk/provider-utils": "4.0.69",

@@ -5,6 +5,9 @@ strings `google:<model>`, such as `google:gemini-3.5-flash-lite` for chat and
 `google:gemini-embedding-2` for embeddings. Embedding models, dimensions and
 pricing are in [embedding providers](../integrations/embedding-providers.md#google-gemini).
 
+To reach the same models through Google Cloud IAM with no API key, see
+[Google Vertex AI](vertex.md).
+
 ## Key setup
 
 Set `GOOGLE_GENERATIVE_AI_API_KEY`, an AI Studio API key. `GEMINI_API_KEY` works as an alias

@@ -189,7 +189,9 @@ export function dimsProviderOptions(
       }
       return undefined;
     }
-    case 'native-google': {
+    // Vertex embedding models read the `google` namespace when no `vertex` one is set.
+    case 'native-google':
+    case 'native-google-vertex': {
       if (matchId.startsWith('gemini-embedding') || matchId === 'text-embedding-004') {
         return { google: { outputDimensionality: dims } };
       }
