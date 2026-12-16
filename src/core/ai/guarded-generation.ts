@@ -19,7 +19,9 @@ export function createGuardedGeneration(defaultMaxOutputTokens: () => number, op
         return transport(opts);
       }
       // Observed but unguarded: the transport sees the caller's options unchanged (SDK retries, token defaults).
-      return invokeAI({ ...chatInvocation(operation, model, opts.maxOutputTokens ?? defaultMaxOutputTokens()) },
+      // The cache-write TTL lets the usage observer price 1h cache writes at their own rate in chat_usage_log.
+      return invokeAI({ ...chatInvocation(operation, model, opts.maxOutputTokens ?? defaultMaxOutputTokens()),
+        cacheWriteTtl: ttl ?? opts.providerOptions?.anthropic?.cacheControl?.ttl ?? '5m' },
         () => transport(opts), sdkInvocationUsage);
     }
     const maxOutputTokens = opts.maxOutputTokens ?? defaultMaxOutputTokens();
