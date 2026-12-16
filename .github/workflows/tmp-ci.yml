@@ -57,7 +57,7 @@ jobs:
       - run: bun scripts/ci-bun-install.ts --frozen-lockfile --ignore-scripts
         timeout-minutes: 8
       - run: bun run scripts/regen-all.ts --goldens || true
-      - run: GBRAIN_TEST_UPDATE_GOLDENS=1 bun test --timeout 600000 test/serve-http-route-golden.test.ts test/serve-http-route-runtime-golden.test.ts || true
+      - run: GBRAIN_TEST_UPDATE_GOLDENS=1 bun test --timeout 600000 test/serve-http-route-golden.test.ts test/serve-http-route-runtime-golden.test.ts test/doctor-content-golden.test.ts test/doctor-hot-checks-golden.test.ts test/doctor-json-golden.test.ts || true
       - run: git status --short; git diff > regen.patch; git ls-files --others --exclude-standard
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:

@@ -3579,6 +3579,19 @@ export async function chatOnBatchLane(opts: ChatOpts, laneFetch: typeof fetch): 
   }, { model });
 }
 
+/**
+ * Airteam fork: a ChatResult's usage as invocation usage (the test-transport lane). Its `input_tokens` is the total
+ * and the cache buckets are inside it; sdkInvocationUsage reads only the SDK's own field names, so it would bill the
+ * cache buckets again at the input rate in the usage observer's row.
+ */
+function chatResultInvocationUsage(res: ChatResult): AIInvocationUsage | null {
+  const u = res?.usage;
+  if (!u || !Number.isFinite(u.input_tokens) || !Number.isFinite(u.output_tokens)) return null;
+  const read = Number.isFinite(u.cache_read_tokens) ? u.cache_read_tokens! : 0;
+  const write = Number.isFinite(u.cache_creation_tokens) ? u.cache_creation_tokens! : 0;
+  return { inputTokens: Math.max(0, u.input_tokens - read - write), outputTokens: u.output_tokens, cacheReadTokens: read, cacheWriteTokens: write };
+}
+
 /** One admitted chat attempt: the provider call plus its budget record. */
 function resolveChatCachePolicy(opts: ChatOpts, model: string, cfg?: AIGatewayConfig | null) {
   let resolved: ReturnType<typeof resolveRecipe> | undefined;
@@ -3640,7 +3653,7 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
   if (_chatTransport && !lane) {
     try {
       const res = await invokeAI({ ...chatInvocation('gateway.chat', modelStrEarly, maxOutputTokens), cacheWriteTtl },
-        () => _chatTransport!(opts), sdkInvocationUsage);
+        () => _chatTransport!(opts), chatResultInvocationUsage);
       const usage = res.usage;
       settle(res.model ?? modelStrEarly, res.providerId, usage?.cache_creation_tokens !== undefined
         ? { inputTokens: usage.input_tokens, ...usage } : usage, res.providerMetadata);

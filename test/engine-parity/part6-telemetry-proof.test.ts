@@ -158,17 +158,18 @@ parityTest('get_usage returns the established aggregate JSON contract from popul
       { phase: 'job:proof', calls: 1, cost_usd: 0.5 },
       { phase: 'direct', calls: 1, cost_usd: 0 },
     ],
+    // Airteam fork: rows come from the usage observer (every provider call), plus a per-kind breakdown.
+    by_kind: expect.any(Array),
     coverage: {
-      source: 'gateway.chat',
+      source: 'all provider calls',
       logged_since: expect.any(String),
       table_present: true,
       priced_calls: 1,
       unpriced_calls: 1,
       not_covered: [
-        'failed chat calls (budget-tracker owns pessimistic in-flight spend)',
-        'subagent raw-SDK calls',
-        'embeddings (embedding-pricing.ts unit)',
-        'calls made before migration v140 / sink registration',
+        'calls made before migration v140 / sink registration, or by a process with no engine',
+        'calls refused by admission before reaching the provider',
+        'attribution columns (kind, job, op, caller, CLI command) on rows written before the schema bootstrap added them',
       ],
     },
   });

@@ -333,6 +333,16 @@ const DYNAMIC_TOOL_DESCRIPTIONS: Readonly<Record<string, (c: CallableToolPredica
     "Up to five jobs your agent could take on, found in data already in the brain with no model call and ranked by estimated minutes saved in the next 7 days: people waiting on the user, threads they owe a reply, recurring meetings with no prep page, bulk senders they never wrote to, the same question asked in two agents, a task started the same way in three conversations, and context pasted into two. Each job has a rank, a count, the pages it rests on, a sentence, an estimate with its arithmetic (an assumption, never summed across jobs; dollars only from the owner's own rate) and the installed skill or gbrain command that does it; a skill that declares the job (gbrain_jobs) carries its own job line and minutes, which are its estimate and never rank the job. The owner only. Offer one job at a time" +
     (c('propose_decide') ? "; propose_decide records the user's yes or no, given the job's offer id so it binds to the job as offered." : '.') +
     ' An empty result carries empty.fix: what to run or tell the user.',
+  // Airteam fork: take-proposal review ops.
+  takes_proposals_list: c => {
+    const verbs = [
+      c('takes_proposal_accept') ? 'accept with takes_proposal_accept' : null,
+      c('takes_proposal_reject') ? 'reject with takes_proposal_reject' : null,
+    ].filter(Boolean);
+    return 'List take proposals: claims the dream cycle proposed from pages, waiting for review' +
+      (verbs.length ? ` (${verbs.join(', ')})` : '') +
+      '. Default pending, newest first. Remote callers see proposals in their source grant, on pages they may read, whose holder is in their takes-holder allow-list.';
+  },
 };
 
 /**
