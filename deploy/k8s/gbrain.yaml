@@ -42,7 +42,8 @@ spec:
         # Do not re-chmod the PVC on every start: a recursive fsGroup pass adds
         # group read/write to gbrain's ownership markers (.gbrain-owner*.json,
         # which must stay 0600), and gbrain then refuses every page write
-        # (recovery_required / ownership_record_not_private).
+        # (recovery_required / ownership_record_not_private). Second line of
+        # defence: GBRAIN_OWNER_MARKERS_DIR on both containers below.
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
@@ -93,6 +94,9 @@ spec:
               value: gbrain
             - name: GBRAIN_GIT_USER_EMAIL
               value: gbrain@example.invalid
+            # Appended last: overlays patch the entries above by index.
+            - name: GBRAIN_OWNER_MARKERS_DIR
+              value: /data/gbrain
           envFrom:
             - secretRef:
                 name: gbrain-env
@@ -143,6 +147,10 @@ spec:
                 secretKeyRef:
                   name: gbrain-anthropic
                   key: ANTHROPIC_API_KEY
+            # Ownership markers back to 0600 before every start (deploy/entrypoint.sh),
+            # in case anything re-chmodded the volume despite fsGroupChangePolicy below.
+            - name: GBRAIN_OWNER_MARKERS_DIR
+              value: /data/gbrain
           envFrom:
             - secretRef:
                 name: gbrain-env

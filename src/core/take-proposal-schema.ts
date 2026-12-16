@@ -7,8 +7,8 @@ import type { BrainEngine } from './engine.ts';
 /**
  * The review columns (`acted_via`, `decision_reason`). This fork adds them with idempotent DDL on first use instead
  * of a numbered schema migration: the migration runner applies versions above the recorded one, so a fork-only
- * version would make the brain skip upstream's migrations of the same or lower number after a later upgrade. Once
- * upstream carries the columns in a migration, this becomes a no-op.
+ * version would make the brain skip upstream's migrations of the same or lower number after a later upgrade.
+ * test/fork-only-schema-guard.test.ts fails if a migration or schema file ever defines these columns too.
  */
 const reviewSchemaReady = new WeakSet<BrainEngine>();
 export async function ensureProposalReviewColumns(engine: BrainEngine): Promise<void> {

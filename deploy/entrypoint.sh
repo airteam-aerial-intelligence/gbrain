@@ -37,10 +37,28 @@
 #                                (DB-plane mcp.max_result_bytes_http, gbrain
 #                                default 1 MiB, max 9 MiB): bounds file_get's
 #                                inline images
+#   GBRAIN_OWNER_MARKERS_DIR     a persistent volume holding gbrain's ownership
+#                                markers (.gbrain-owner*.json): before gbrain
+#                                starts, any marker this user owns that has
+#                                group/other permission bits is reset to 0600.
+#                                A volume fsGroup pass (fsGroupChangePolicy
+#                                Always, a restore, a copied volume) adds those
+#                                bits, and gbrain then refuses every page write
+#                                (recovery_required / ownership_record_not_private).
+#                                Only regular files owned by this uid, at most
+#                                3 levels deep; symlinks are never followed.
 set -euo pipefail
 
 : "${GBRAIN_DATABASE_URL:?GBRAIN_DATABASE_URL must be set}"
 mkdir -p "${GBRAIN_HOME}"
+
+if [[ -n "${GBRAIN_OWNER_MARKERS_DIR:-}" && -d "${GBRAIN_OWNER_MARKERS_DIR}" ]]; then
+  while IFS= read -r -d '' marker; do
+    chmod 0600 -- "${marker}"
+    echo "[entrypoint] ownership marker ${marker} had group/other access; reset to 0600" >&2
+  done < <(find "${GBRAIN_OWNER_MARKERS_DIR}" -maxdepth 3 -type f -name '.gbrain-owner*.json' \
+             -user "$(id -u)" -perm /077 -print0 2>/dev/null || true)
+fi
 
 if [[ -n "${GBRAIN_EMBEDDING_MODEL:-}" ]]; then
   : "${GBRAIN_EMBEDDING_DIMENSIONS:?GBRAIN_EMBEDDING_DIMENSIONS must be set with GBRAIN_EMBEDDING_MODEL}"
