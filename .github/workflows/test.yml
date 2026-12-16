@@ -972,6 +972,10 @@ jobs:
       - run: bun run test:serial
         env:
           SHARD: ${{ matrix.shard }}/4
+          # Forks run this lane on GitHub-hosted ubuntu-24.04 (same 4 vCPUs as Ubicloud standard-4, slower and noisier):
+          # agent-journey-tier2 / brainbench-trust-mutations took 177-195 s there and on Ubicloud, then >300 s when four
+          # heavy files overlapped. 450 s still kills a hung file (the cap's purpose) with ~2.3x headroom; upstream keeps 300.
+          GBRAIN_SERIAL_FILE_TIMEOUT: ${{ github.repository != 'garrytan/gbrain' && '450' || '' }}
           COVERAGE_DIR: ${{ runner.temp }}/coverage
           GBRAIN_TEST_RECEIPT_DIR: ${{ runner.temp }}/receipts
           GBRAIN_SHARD_WEIGHTS_DIR: ${{ runner.temp }}/shard-weights
