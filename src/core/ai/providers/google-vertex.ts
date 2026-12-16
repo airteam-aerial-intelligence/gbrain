@@ -20,7 +20,8 @@ export const VERTEX_LOCATION_ENV = 'GOOGLE_VERTEX_LOCATION';
 
 /**
  * Used when `GOOGLE_VERTEX_LOCATION` is unset. The global endpoint serves every
- * Gemini model; set a region (e.g. `europe-west3`) to keep processing there.
+ * Gemini model; set a multi-region (`eu`, `us`) or a region to keep processing
+ * there (not every region serves every model).
  */
 export const DEFAULT_VERTEX_LOCATION = 'global';
 

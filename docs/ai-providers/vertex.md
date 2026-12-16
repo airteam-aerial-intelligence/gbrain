@@ -6,7 +6,7 @@ embeddings and `vertex:gemini-3.8-flash` for chat. The models, dimensions and
 input limits are the same as for [Google Gemini](google.md); only the endpoint
 (`aiplatform.googleapis.com`) and the authorization differ.
 
-**Say to your agent:** *"Use Vertex AI for embeddings in project acme-example, region europe-west3."*
+**Say to your agent:** *"Use Vertex AI for embeddings in project acme-example, EU multi-region."*
 
 ## Why Vertex
 
@@ -15,8 +15,8 @@ input limits are the same as for [Google Gemini](google.md); only the endpoint
   that is the workload's service account; nothing goes into an env variable
   or a secret store, so there is no key to leak.
 - **Google Cloud controls.** Access is an IAM role you can audit and revoke,
-  calls appear in Cloud Audit Logs under the calling identity, and a regional
-  location keeps processing in that region.
+  calls appear in Cloud Audit Logs under the calling identity, and a
+  multi-region (`eu`, `us`) or regional location keeps processing there.
 
 ## Setup
 
@@ -29,12 +29,15 @@ input limits are the same as for [Google Gemini](google.md); only the endpoint
 
 ```bash
 export GOOGLE_VERTEX_PROJECT=acme-example
-export GOOGLE_VERTEX_LOCATION=europe-west3   # optional, default: global
+export GOOGLE_VERTEX_LOCATION=eu   # optional, default: global
 gbrain init --embedding-model vertex:gemini-embedding-2 --embedding-dimensions 768
 ```
 
-`GOOGLE_VERTEX_LOCATION` accepts any Vertex location that serves the model;
-`global` serves every Gemini model.
+`GOOGLE_VERTEX_LOCATION` accepts any Vertex location that serves the model:
+`global`, the multi-regions `eu` and `us`, or a region such as `europe-west4`.
+Not every region serves every model (a region without the model answers 404
+"Publisher model ... was not found"); `global` serves every Gemini model and
+`eu` / `us` keep processing inside that geography.
 
 ## Moving from `google:`
 
