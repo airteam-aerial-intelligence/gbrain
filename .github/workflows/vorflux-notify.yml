@@ -195,7 +195,8 @@ jobs:
           echo "Vorflux accepted $delivery"
 
   digest:
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # The digest reports to garrytan/gbrain's Vorflux hook; forks have no VORFLUX_HOOK_URL and nothing to report.
+    if: github.repository == 'garrytan/gbrain' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

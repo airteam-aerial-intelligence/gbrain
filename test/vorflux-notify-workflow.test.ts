@@ -238,6 +238,7 @@ describe('job-level if: which events start a runner', () => {
   test('the digest job runs only on the schedule and a manual dispatch', () => {
     expect(runs(DIGEST, 'schedule', {})).toBe(true);
     expect(runs(DIGEST, 'workflow_dispatch', {})).toBe(true);
+    expect(Boolean(evaluate(DIGEST.if, { github: { event_name: 'schedule', event: {}, repository: 'someone/gbrain' } }))).toBe(false);
     for (const [, eventName, event] of cases.filter(([, e]) => e !== 'schedule' && e !== 'workflow_dispatch')) {
       expect(runs(DIGEST, eventName, event)).toBe(false);
     }
