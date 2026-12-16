@@ -170,7 +170,7 @@ for _e2e_var in $(env | grep -oE '^(CONDUCTOR_|MCP_|OPENCLAW_|HERMES_|GROK_|OPEN
     GBRAIN_TEST_SEED_EVIDENCE|GBRAIN_TEST_RUST_ADDON_REQUIRED|GBRAIN_TEST_SEED_PG17_URL) ;;  # seed evidence lane (test/helpers/seed-evidence.ts, shadow-seed-pg17): stripped, the PG17 suite skips and the run still passes — keep
     GBRAIN_TEST_REQUIRE_COMPILE) ;;  # bootstrap-compiled-binary opt-in: a failed compile fails instead of skipping
     GBRAIN_E2E_FILE_TIMEOUT) ;;  # per-file cap override — read AFTER this scrub, so it must survive it
-    GBRAIN_RELEASE_REMOTE) ;;  # where release tags live (forks: garrytan/gbrain, set by e2e.yml; test/helpers/graduation-e2e.ts) — keep
+    GBRAIN_TEST_RELEASE_REMOTE) ;;  # where release tags live (forks: garrytan/gbrain, set by e2e.yml; test/helpers/graduation-e2e.ts) — keep
     GBRAIN_E2E_ALLOW_DB) ;;  # #3485 name-floor opt-in — the guard's own error
                              # message tells operators to set it; stripping it
                              # here would make that escape hatch a dead end

@@ -279,10 +279,10 @@ export const FIRST_GRADUATION_RELEASE = '0.60.52.0';
  * need an unaware writer, so the newest tags at or after FIRST_GRADUATION_RELEASE never qualify.
  */
 /**
- * Where the release tags live: origin, or GBRAIN_RELEASE_REMOTE (a remote name or URL). Forks set it to
+ * Where the release tags live: origin, or GBRAIN_TEST_RELEASE_REMOTE (a remote name or URL). Forks set it to
  * garrytan/gbrain, which publishes the releases their origin does not carry (.github/workflows/e2e.yml).
  */
-const releaseRemote = () => process.env.GBRAIN_RELEASE_REMOTE || 'origin';
+const releaseRemote = () => process.env.GBRAIN_TEST_RELEASE_REMOTE || 'origin';
 
 export function previousReleaseTags(count = 2, bound: NetworkBound = {}): string[] {
   const version = [readFileSync(join(REPO, 'VERSION'), 'utf8').trim(), FIRST_GRADUATION_RELEASE]
