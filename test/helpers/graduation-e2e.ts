@@ -278,10 +278,16 @@ export const FIRST_GRADUATION_RELEASE = '0.60.52.0';
  * marker, the source row or the tombstone. A graduation-aware release refuses where these tests
  * need an unaware writer, so the newest tags at or after FIRST_GRADUATION_RELEASE never qualify.
  */
+/**
+ * Where the release tags live: origin, or GBRAIN_RELEASE_REMOTE (a remote name or URL). Forks set it to
+ * garrytan/gbrain, which publishes the releases their origin does not carry (.github/workflows/e2e.yml).
+ */
+const releaseRemote = () => process.env.GBRAIN_RELEASE_REMOTE || 'origin';
+
 export function previousReleaseTags(count = 2, bound: NetworkBound = {}): string[] {
   const version = [readFileSync(join(REPO, 'VERSION'), 'utf8').trim(), FIRST_GRADUATION_RELEASE]
     .sort((a, b) => cmpVersion(a.split('.').map(Number), b.split('.').map(Number)))[0]!;
-  const out = networkGit(['ls-remote', '--tags', '--refs', 'origin', 'v*'], bound);
+  const out = networkGit(['ls-remote', '--tags', '--refs', releaseRemote(), 'v*'], bound);
   const parse = (tag: string) => tag.slice(1).split('.').map(Number);
   const cmp = (a: number[], b: number[]) => { for (let i = 0; i < Math.max(a.length, b.length); i++) { const d = (a[i] ?? 0) - (b[i] ?? 0); if (d) return d; } return 0; };
   const current = version.split('.').map(Number);
@@ -326,7 +332,7 @@ export function olderReleaseBinary(tag: string, bound: NetworkBound = {}): strin
     if (r.exitCode !== 0) throw new Error(`${argv.join(' ')}: ${r.exitedDueToTimeout ? 'timed out after 300s' : r.stderr.toString().slice(-2000)}`);
   };
   const local = Bun.spawnSync(['git', '-C', REPO, 'rev-parse', '-q', '--verify', `refs/tags/${tag}`], { stdout: 'pipe', stderr: 'pipe' });
-  if (local.exitCode !== 0) networkGit(['fetch', '-q', 'origin', 'tag', tag, '--no-tags'], bound);
+  if (local.exitCode !== 0) networkGit(['fetch', '-q', releaseRemote(), 'tag', tag, '--no-tags'], bound);
   if (!existsSync(tree)) run(['git', 'worktree', 'add', '-q', '--detach', tree, tag]);
   run([process.execPath, 'install', '--frozen-lockfile', '--ignore-scripts'], tree);
   run([process.execPath, 'build', '--compile', '--no-compile-autoload-bunfig', '--outfile', 'bin/gbrain', 'src/cli.ts'], tree);
