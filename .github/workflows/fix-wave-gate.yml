@@ -23,8 +23,12 @@ concurrency:
   group: fix-wave-gate-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+# The fix-wave process is garrytan/gbrain's contributor policy. In a fork every PR's head
+# repository is the fork itself, so the gate would fail every PR and the welcome comment would
+# point the fork's own authors at upstream's process: both jobs run only upstream.
 jobs:
   contributor-gate:
+    if: github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -56,7 +60,7 @@ jobs:
         run: bun scripts/fix-wave-gate.ts
 
   welcome-comment:
-    if: github.event.action == 'opened'
+    if: github.repository == 'garrytan/gbrain' && github.event.action == 'opened'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
