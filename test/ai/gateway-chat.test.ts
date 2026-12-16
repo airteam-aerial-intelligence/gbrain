@@ -64,11 +64,12 @@ describe('chat touchpoint — recipe registry', () => {
     // when one is fixed, add it here.
     // Per-model predicate where caching depends on the model generation or the
     // routed family — OpenRouter by routed model family (openai/* +
-    // anthropic/claude-*), Google by Gemini version (implicit caching is
-    // 2.5+), OpenAI by the gpt-4o/o-series generation; a plain boolean where
+    // anthropic/claude-*), Google (and Vertex, which shares its chat
+    // touchpoint) by Gemini version (implicit caching is 2.5+), OpenAI by the
+    // gpt-4o/o-series generation; a plain boolean where
     // it is a property of the whole provider. Anything else must declare no
     // caching.
-    const PREDICATE = new Set(['openai', 'openrouter', 'google']);
+    const PREDICATE = new Set(['openai', 'openrouter', 'google', 'vertex']);
     // claude-cli caches for the whole provider, so it is a boolean, not a
     // predicate: Claude Code caches automatically on every model it routes,
     // `--print` runs included. See the recipe for the measurement and

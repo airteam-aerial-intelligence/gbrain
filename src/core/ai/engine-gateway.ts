@@ -35,6 +35,7 @@ export function engineProviderProblem(id: string): string | null {
   const recipe = getRecipe(id);
   if (!recipe) return `${id} is not a known provider.`;
   if (recipe.implementation === 'claude-cli') return `${id} runs the local Claude CLI under this process's login, so an engine cannot use it.`;
+  if (recipe.implementation === 'native-google-vertex') return `${id} authorizes with this process's Application Default Credentials, so an engine cannot use it.`;
   if (recipe.resolveOpenAICompatConfig) return `${id} reads its endpoint from the environment, so an engine cannot use it yet.`;
   return null;
 }

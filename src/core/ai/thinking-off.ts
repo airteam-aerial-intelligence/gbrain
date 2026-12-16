@@ -176,7 +176,8 @@ export function thinkingOffControl(modelStr: string): ThinkingOffControl | undef
   if (provider === 'anthropic') return anthropicControl(model);
   if (provider === 'deepseek') return { set: { namespace: provider, options: THINKING_DISABLED }, disables: true };
   if (provider === 'openrouter') return model.startsWith('deepseek/') ? { set: { namespace: provider, options: THINKING_DISABLED }, disables: true } : undefined;
-  if (provider === 'google') return googleControl(model);
+  // Vertex serves the same Gemini ids and reads the `google` options namespace.
+  if (provider === 'google' || provider === 'vertex') return googleControl(model);
   if (provider === 'openai') return openaiControl(model);
   if (provider === 'particle') return { set: { namespace: provider, options: { reasoningEffort: 'none' } }, disables: true };
   return undefined;

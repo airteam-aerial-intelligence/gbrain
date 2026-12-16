@@ -105,6 +105,10 @@ export type PriceLookupResult =
  */
 const EMBEDDING_PROVIDER_ALIASES: Record<string, string> = {
   'azure-openai': 'openai',
+  // Vertex AI bills gemini-embedding-001 / -2 text at the Gemini API rates
+  // ($0.15 / $0.20 per 1M input tokens online;
+  // https://cloud.google.com/vertex-ai/generative-ai/pricing, checked 2026-12-16).
+  vertex: 'google',
   voyageai: 'voyage',
 };
 
