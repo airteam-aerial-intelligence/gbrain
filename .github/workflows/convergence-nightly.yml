@@ -35,6 +35,8 @@ concurrency:
 jobs:
   convergence:
     name: Convergence nightly / Bun ${{ matrix.bun }} / seed ${{ inputs.seed || github.run_id }}
+    # Event parity (forks): the nightly is upstream-only; manual dispatch still runs.
+    if: github.event_name != 'schedule' || github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 330
     strategy:
@@ -130,6 +132,8 @@ jobs:
 
   busy-agent:
     name: Busy-agent soak cell (informational) / Bun ${{ matrix.bun }}
+    # Event parity (forks): the nightly is upstream-only; manual dispatch still runs.
+    if: github.event_name != 'schedule' || github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 150
     continue-on-error: true

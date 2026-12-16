@@ -70,15 +70,18 @@ const NON_CHAT_KIND: Partial<Record<AIInvocation['kind'], BudgetKind>> = {
  * multimodal and decide use the budget tracker's resolver. No usage, or no
  * price → null, never 0.
  */
-export function priceCall(model: string, kind: AIInvocation['kind'], usage: AIInvocationUsage | null): number | null {
+export function priceCall(model: string, kind: AIInvocation['kind'], usage: AIInvocationUsage | null, cacheWriteTtl?: AIInvocation['cacheWriteTtl']): number | null {
   if (!usage) return null;
   try {
     if (kind === 'chat') {
+      // Cache writes price at their TTL's rate (1h = 2x input): the provider's 5m/1h split when it reports one,
+      // else the TTL the call requested, as the budget tracker prices them.
       const u = {
         input_tokens: usage.inputTokens,
         output_tokens: usage.outputTokens,
         cache_read_tokens: usage.cacheReadTokens ?? 0,
         cache_write_tokens: usage.cacheWriteTokens ?? 0,
+        ...cacheWriteDetails(usage, cacheWriteTtl),
       };
       const direct = estimateChatCostUsd(model, u);
       if (direct !== null) return direct;
@@ -94,6 +97,15 @@ export function priceCall(model: string, kind: AIInvocation['kind'], usage: AIIn
   } catch {
     return null;
   }
+}
+
+/** The cache-write TTL breakdown of one call, in chat_usage_log record field names. */
+function cacheWriteDetails(usage: AIInvocationUsage | null, cacheWriteTtl?: AIInvocation['cacheWriteTtl']) {
+  return {
+    ...(usage?.cacheWrite5mTokens !== undefined ? { cache_write_5m_tokens: usage.cacheWrite5mTokens } : {}),
+    ...(usage?.cacheWrite1hTokens !== undefined ? { cache_write_1h_tokens: usage.cacheWrite1hTokens } : {}),
+    ...(cacheWriteTtl ? { cache_write_ttl: cacheWriteTtl } : {}),
+  };
 }
 
 // ---- Usage scopes ---------------------------------------------------------
@@ -210,7 +222,7 @@ function jobIdOf(id: number | string | undefined): number | null {
 }
 
 /** The `gbrain.llm_call` line for one call: an explicit field whitelist (never the call or its payload). */
-export function llmCallLine(event: AIInvocationEvent, cost: number | null = priceCall(event.call.model, event.call.kind, event.usage)): Record<string, unknown> {
+export function llmCallLine(event: AIInvocationEvent, cost: number | null = priceCall(event.call.model, event.call.kind, event.usage, event.call.cacheWriteTtl)): Record<string, unknown> {
   const a = event.attribution ?? {};
   const u = event.usage;
   return {
@@ -254,6 +266,7 @@ export function usageRowOf(event: AIInvocationEvent, cost: number | null): ChatU
     output_tokens: nonNegInt(u?.outputTokens),
     cache_read_tokens: read,
     cache_write_tokens: write,
+    ...(event.call.kind === 'chat' ? cacheWriteDetails(u, event.call.cacheWriteTtl) : {}),
     cost_usd: cost,
     kind: event.call.kind,
     operation: event.call.operation,
@@ -271,7 +284,7 @@ export function usageRowOf(event: AIInvocationEvent, cost: number | null): ChatU
 
 function observeUsage(event: AIInvocationEvent): void {
   let cost: number | null = null;
-  try { cost = priceCall(event.call.model, event.call.kind, event.usage); } catch { /* fail-open */ }
+  try { cost = priceCall(event.call.model, event.call.kind, event.usage, event.call.cacheWriteTtl); } catch { /* fail-open */ }
   // A refused call never reached the provider: it is logged, not counted or recorded. A batch submission's usage is
   // the worst-case bound the spend meter holds, not what was answered: it is logged, and each answered request is
   // counted and recorded at the batch price when the batch settles (recordSettledBatchAnswer).

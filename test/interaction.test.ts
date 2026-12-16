@@ -162,14 +162,19 @@ describe('readStdinBounded (injected stream)', () => {
   });
 
   test('inactivity resets on every chunk: no total time cap', async () => {
+    // Each 40 ms gap sits far inside the 300 ms window (a loaded shared runner stalls a 50 ms sleep past 120 ms),
+    // while the stream as a whole (16 chunks, >= 600 ms) outlasts the window twice over, so only a per-chunk reset
+    // can return data.
     const s = new PassThrough();
-    const p = read(s, { firstByteMs: 200, inactivityMs: 120 });
-    for (let i = 0; i < 8; i++) {
-      s.write(String(i));
-      await Bun.sleep(50);
+    const p = read(s, { firstByteMs: 500, inactivityMs: 300 });
+    const started = Date.now();
+    for (let i = 0; i < 16; i++) {
+      s.write(String(i % 10));
+      await Bun.sleep(40);
     }
     s.end();
-    expect(await p).toEqual({ kind: 'data', text: '01234567' });
+    expect(await p).toEqual({ kind: 'data', text: '0123456789012345' });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(600);
   });
 
   test('partial then a stream error is an error carrying the byte count, never data', async () => {

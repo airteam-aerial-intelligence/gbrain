@@ -784,7 +784,7 @@ describe('production soak cadence and sizing (GST-5050 / R148)', () => {
     expect(SOAK_WF.concurrency).toEqual({ group: '${{ github.workflow }}-${{ github.ref }}', 'cancel-in-progress': true });
     expect(SOAK_WF.permissions).toEqual({ contents: 'read', actions: 'read' });
     expect(SOAK_WF.jobs.plan['runs-on']).toBe('ubuntu-latest');
-    expect(SOAK_WF.jobs.soak['runs-on']).toBe('ubicloud-standard-16-ubuntu-2404');
+    expect(SOAK_WF.jobs.soak['runs-on']).toBe("${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-16-ubuntu-2404' || 'ubuntu-24.04' }}");
 
     const SCHED_WF = load(readFileSync(SOAK_SCHED_PATH, 'utf8')) as any;
     expect(SCHED_WF.name).toBe('Production soak schedule');

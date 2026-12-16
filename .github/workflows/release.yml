@@ -69,6 +69,9 @@ concurrency:
 
 jobs:
   version:
+    # Publishing gbrain releases is garrytan/gbrain's job; forks deploy their own way and their master is not a
+    # release commit. Every other job needs version, so skipping it here skips the whole release on forks.
+    if: github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:

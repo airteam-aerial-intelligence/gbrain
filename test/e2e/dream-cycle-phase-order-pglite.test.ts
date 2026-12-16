@@ -150,6 +150,7 @@ const EXPECTED_PHASES: CyclePhase[] = [
   'synthesize_people',           // #9906 people-candidate labels (default OFF)
   'drift',                       // #2653 — drift detection (default OFF, report-only)
   'standing_questions',          // C4 pinned questions (no pins = skipped)
+  'ideas',                       // airteam fork: ideas lifecycle (no ideas = nothing to do)
   'chronicle',                   // #5876 — Life Chronicle events (default ON)
   'facts_drain',                 // GBRA-40 Lane D — automatic facts drain (PGLite)
   'conversation_facts_backfill', // v0.41.11.0 — opt-in conversation backfill

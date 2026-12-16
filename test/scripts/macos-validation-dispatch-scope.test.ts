@@ -20,12 +20,12 @@ const workflow = loadYaml(readFileSync(join(root, WORKFLOW), 'utf8')) as { on: {
 const profile = (JSON.parse(readFileSync(join(root, '.gstack/pregate.json'), 'utf8')) as { run_profiles: Record<string, { workflow: string; jobs: string[]; skippable: { jobs: string[]; gate: string; scripts: string[]; dispatch: boolean } }> }).run_profiles['macos-validation.yml/macos-26']!;
 
 /** Whether the job starts for this event: its if, with the gate's output ('' when the gate was skipped or failed). */
-function starts(job: Job, e: { event_name: string; labels?: string[]; macos?: string }): boolean {
+function starts(job: Job, e: { event_name: string; labels?: string[]; macos?: string; repository?: string }): boolean {
   const expression = job.if!.trim().replace(/^\$\{\{\s*/, '').replace(/\s*\}\}$/, '');
   const ctx = {
     cancelled: () => false,
     contains: (list: string[], item: string) => list.includes(item),
-    github: { event_name: e.event_name, event: { pull_request: { labels: { '*': { name: e.labels ?? [] } } } } },
+    github: { event_name: e.event_name, repository: e.repository ?? 'garrytan/gbrain', event: { pull_request: { labels: { '*': { name: e.labels ?? [] } } } } },
     needs: { changes: { outputs: { macos: e.macos ?? '' } } },
   };
   return runInNewContext(expression.replace(/labels\.\*\.name/g, "labels['*'].name"), ctx, { timeout: 100 }) as boolean;
@@ -49,6 +49,16 @@ describe('macos-validation.yml: which events start the macOS jobs', () => {
       expect(starts(job, { event_name: 'workflow_dispatch', macos: 'run' })).toBe(true);
       expect(starts(job, { event_name: 'workflow_dispatch', macos: '' })).toBe(true);
       expect(starts(job, { event_name: 'workflow_dispatch', macos: 'skip' })).toBe(false);
+    }
+  });
+
+  test('a fork runs them only on a dispatch: no nightly and no label run outside garrytan/gbrain', () => {
+    const fork = 'example/gbrain';
+    for (const job of macos) {
+      expect(starts(job, { event_name: 'schedule', repository: fork })).toBe(false);
+      expect(starts(job, { event_name: 'pull_request', labels: ['macos-validation'], repository: fork })).toBe(false);
+      expect(starts(job, { event_name: 'workflow_dispatch', macos: 'run', repository: fork })).toBe(true);
+      expect(starts(job, { event_name: 'workflow_dispatch', macos: 'skip', repository: fork })).toBe(false);
     }
   });
 

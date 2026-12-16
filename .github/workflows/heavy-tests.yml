@@ -46,10 +46,13 @@ jobs:
     # event payload's `label.name` (which is only populated for `labeled`).
     # Named exception (docs/TESTING.md#event-parity): label-gated on pull requests;
     # the nightly Heavy Tests schedule and manual dispatch always run it.
+    # Event parity (forks): nightly and label runs are upstream-only (heavy, keyed door lanes); manual dispatch still runs.
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'heavy-tests')
-    runs-on: ubicloud-standard-30-ubuntu-2404
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        github.event_name != 'pull_request' ||
+        contains(github.event.pull_request.labels.*.name, 'heavy-tests')
+      )
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-30-ubuntu-2404' || 'ubuntu-24.04' }}
     # 75: tests/heavy/graduation_10k.sh builds the 10k-page history fixture
     # on a cold cache (~18 min) before graduating it.
     timeout-minutes: 75
@@ -153,11 +156,14 @@ jobs:
     name: Real-agent door e2e (live claude + codex when keyed)
     # Named exception (docs/TESTING.md#event-parity): label-gated on pull requests;
     # the nightly Heavy Tests schedule and manual dispatch always run it.
+    # Event parity (forks): nightly and label runs are upstream-only (heavy, keyed door lanes); manual dispatch still runs.
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'real-agent-e2e') ||
-      contains(github.event.pull_request.labels.*.name, 'heavy-tests')
-    runs-on: ubicloud-standard-16-ubuntu-2404
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        github.event_name != 'pull_request' ||
+        contains(github.event.pull_request.labels.*.name, 'real-agent-e2e') ||
+        contains(github.event.pull_request.labels.*.name, 'heavy-tests')
+      )
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-16-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       # Open the hermes/grok opt-in doors here so binary/auth absence — not
@@ -276,11 +282,14 @@ jobs:
     name: Hermes door e2e (credentialed, real binary, loud-fail)
     # Named exception (docs/TESTING.md#event-parity): label-gated on pull requests;
     # the nightly Heavy Tests schedule and manual dispatch always run it.
+    # Event parity (forks): nightly and label runs are upstream-only (heavy, keyed door lanes); manual dispatch still runs.
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'real-agent-e2e') ||
-      contains(github.event.pull_request.labels.*.name, 'heavy-tests')
-    runs-on: ubicloud-standard-16-ubuntu-2404
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        github.event_name != 'pull_request' ||
+        contains(github.event.pull_request.labels.*.name, 'real-agent-e2e') ||
+        contains(github.event.pull_request.labels.*.name, 'heavy-tests')
+      )
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-16-ubuntu-2404' || 'ubuntu-24.04' }}
     # Four serial door tests at 600s each plus the installer budget cannot
     # fit the sibling job's 20 minutes.
     timeout-minutes: 40
@@ -559,12 +568,15 @@ jobs:
     name: Grok door e2e (real binary, keyless-first)
     # Named exception with a recorded decision (docs/TESTING.md#event-parity): no
     # covering scheduled run until the XAI_API_KEY secret exists (posture above).
+    # Event parity (forks): nightly and label runs are upstream-only (heavy, keyed door lanes); manual dispatch still runs.
     if: |
-      (github.event_name == 'pull_request' &&
-        contains(github.event.pull_request.labels.*.name, 'real-agent-e2e')) ||
-      (github.event_name == 'workflow_dispatch' &&
-        inputs.run_grok_door == true)
-    runs-on: ubicloud-standard-16-ubuntu-2404
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        (github.event_name == 'pull_request' &&
+          contains(github.event.pull_request.labels.*.name, 'real-agent-e2e')) ||
+        (github.event_name == 'workflow_dispatch' &&
+          inputs.run_grok_door == true)
+      )
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-16-ubuntu-2404' || 'ubuntu-24.04' }}
     # Measured local door wall-time: keyless tier ~29s + one-time compiled
     # gbrain build (~2-4 min) + npm install (~10s); paid SMOKE turn budget
     # 2 x 240s. 20 min = measured + >50% headroom (GROK-CLI-PIN.md).
@@ -810,10 +822,13 @@ jobs:
     name: Plugin doors (codex + claude, install tier)
     # Named exception (docs/TESTING.md#event-parity): label-gated on pull requests;
     # the nightly Heavy Tests schedule and manual dispatch always run it.
+    # Event parity (forks): nightly and label runs are upstream-only (heavy, keyed door lanes); manual dispatch still runs.
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'heavy-tests')
-    runs-on: ubicloud-standard-16-ubuntu-2404
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        github.event_name != 'pull_request' ||
+        contains(github.event.pull_request.labels.*.name, 'heavy-tests')
+      )
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-16-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 30
     env:
       CODEX_NPM_VERSION: "0.147.0"
@@ -899,11 +914,14 @@ jobs:
     name: opencode door e2e (${{ matrix.lane }})
     # Named exception (docs/TESTING.md#event-parity): label-gated on pull requests;
     # the nightly Heavy Tests schedule and manual dispatch always run it.
+    # Event parity (forks): nightly and label runs are upstream-only (heavy, keyed door lanes); manual dispatch still runs.
     if: |
-      github.event_name != 'pull_request' ||
-      contains(github.event.pull_request.labels.*.name, 'real-agent-e2e') ||
-      contains(github.event.pull_request.labels.*.name, 'heavy-tests')
-    runs-on: ubicloud-standard-16-ubuntu-2404
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        github.event_name != 'pull_request' ||
+        contains(github.event.pull_request.labels.*.name, 'real-agent-e2e') ||
+        contains(github.event.pull_request.labels.*.name, 'heavy-tests')
+      )
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-16-ubuntu-2404' || 'ubuntu-24.04' }}
     strategy:
       fail-fast: false
       matrix:
@@ -1153,8 +1171,9 @@ jobs:
     name: opencode door canary (latest, keyless, non-gating)
     # Named exception (docs/TESTING.md#event-parity): a schedule-only, non-gating
     # canary of the latest opencode; the pinned door lane above is the gate.
-    if: github.event_name == 'schedule'
-    runs-on: ubicloud-standard-16-ubuntu-2404
+    # Event parity (forks): nightly and label runs are upstream-only (heavy, keyed door lanes); manual dispatch still runs.
+    if: ${{ (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (github.event_name == 'schedule') }}
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-16-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     continue-on-error: true
     env:

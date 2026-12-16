@@ -278,7 +278,7 @@ describe('engine pre-gate issue routing', () => {
       jobs: { pregate: { outputs: Record<string, string>; steps: Array<{ id?: string; name?: string }> }; issue: { if: string; needs: string; permissions: Record<string, string>; steps: Array<{ run?: string; uses?: string; 'continue-on-error'?: boolean }> } };
     };
     expect(wf.jobs.issue.needs).toBe('pregate');
-    expect(wf.jobs.issue.if).toBe("always() && github.event_name == 'schedule' && needs.pregate.result != 'success'");
+    expect(wf.jobs.issue.if).toBe("always() && github.event_name == 'schedule' && github.repository == 'garrytan/gbrain' && needs.pregate.result != 'success'");
     expect(wf.jobs.issue.permissions).toEqual({ contents: 'read', issues: 'write' });
     expect(wf.jobs.pregate.outputs).toEqual({ build: '${{ steps.rustbuild.outcome }}', rustcheck: '${{ steps.rustcheck.conclusion }}' });
     // The final check is the last pregate step, so its failure means every step before it passed.

@@ -1225,9 +1225,17 @@ describe('Astra W1 — J4: pricing.overrides + --max-usd + micro-cap formatting 
       // Plain input price for 10,100 input + 20 output on sonnet-5-5 ($2/$10) would be $0.0204; 1h write reservation ceiling is >= $0.0414
       expect(trackerBare.totalSpent).toBeGreaterThan(0.038);
 
-      // Real PGLite ledger readback: failed calls must NOT invent settled rows in chat_usage_log
-      const rows = await engine.executeRaw<{ n: number | string }>('SELECT COUNT(*) AS n FROM chat_usage_log');
-      expect(Number(rows[0].n)).toBe(0);
+      // Real PGLite ledger readback: failed calls must NOT invent settled rows in chat_usage_log.
+      // Airteam fork: the usage observer logs every provider call with its outcome, so each failed call leaves one
+      // outcome='error' row with zero tokens and cost NULL (src/core/ai/chat-usage.ts coverage contract), never spend.
+      const rows = await engine.executeRaw<{ outcome: string | null; cost_usd: number | string | null; input_tokens: number | string; output_tokens: number | string; cache_write_tokens: number | string }>(
+        'SELECT outcome, cost_usd, input_tokens, output_tokens, cache_write_tokens FROM chat_usage_log');
+      expect(rows).toHaveLength(2);
+      for (const row of rows) {
+        expect(row.outcome).toBe('error');
+        expect(row.cost_usd).toBeNull();
+        expect([Number(row.input_tokens), Number(row.output_tokens), Number(row.cache_write_tokens)]).toEqual([0, 0, 0]);
+      }
     } finally {
       __setGenerateTextTransportForTests(null);
       dispose();

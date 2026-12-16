@@ -218,7 +218,8 @@ jobs:
 
   tla-nightly:
     name: TLC nightly configs (${{ matrix.spec }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Event parity (forks): the nightly TLC configs are upstream-only; the PR/push spec check and dispatch still run.
+    if: (github.event_name == 'schedule' && github.repository == 'garrytan/gbrain') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:

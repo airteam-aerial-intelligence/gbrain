@@ -15,10 +15,12 @@ type Diagnostic = { race_hunt?: boolean; stress_files?: string; stress_base?: st
 // test.yml `changes` outputs a pull request's diff selectors; the default
 // selects every native target and the persistence lanes.
 type Changes = { 'native-scope'?: string; convergence?: string; reuse?: string };
+// github.repository: upstream unless a test evaluates a fork.
+let repository = 'garrytan/gbrain';
 function context(event: string, flag?: boolean, diagnostic: Diagnostic = {}, changes: Changes = {}) {
   // Dispatch inputs carry their declared defaults; other events have no inputs.
   const inputs = event === 'workflow_dispatch' ? { native_only: flag, race_hunt: false, stress_files: '', stress_base: '', stress_head: '', ...diagnostic } : {};
-  return { format: (f: string, ...a: unknown[]) => f.replace(/\{(\d+)\}/g, (_, i) => String(a[Number(i)])), github: { workflow: 'Test', event_name: event, ref: 'refs/heads/example', run_id: '77', event: { pull_request: event === 'pull_request' ? { number: 123 } : {} } },
+  return { format: (f: string, ...a: unknown[]) => f.replace(/\{(\d+)\}/g, (_, i) => String(a[Number(i)])), github: { workflow: 'Test', repository, event_name: event, ref: 'refs/heads/example', run_id: '77', event: { pull_request: event === 'pull_request' ? { number: 123 } : {} } },
     inputs, always: () => true, cancelled: () => false,
     needs: { changes: { result: 'success', outputs: { 'native-scope': 'full', convergence: 'run', ...changes } }, 'dynamic-ci': { outputs: {} },
       'macos-scope': { result: event === 'workflow_dispatch' ? 'success' : 'skipped', outputs: { macos: event === 'workflow_dispatch' ? 'run' : '' } } } };
@@ -101,6 +103,13 @@ describe('native-only CI remains separate from full validation', () => {
       expect(Boolean(evaluate(workflow.jobs['stress-changed-tests'].if!, event))).toBe(true);
       expect(Boolean(evaluate(workflow.jobs['race-hunt'].if!, event))).toBe(event === 'schedule');
     }
+    // Forks skip the nightly race hunt (upstream-only); a race_hunt dispatch still runs it there.
+    const onFork = (expression: string, event: string, diagnostic?: Diagnostic) => {
+      repository = 'example/gbrain';
+      try { return Boolean(evaluate(expression, event, false, diagnostic)); } finally { repository = 'garrytan/gbrain'; }
+    };
+    expect(onFork(workflow.jobs['race-hunt'].if!, 'schedule')).toBe(false);
+    expect(onFork(workflow.jobs['race-hunt'].if!, 'workflow_dispatch', { race_hunt: true })).toBe(true);
     expect(workflow.jobs['test-status'].needs).toContain('stress-changed-tests');
     expect(workflow.jobs['test-status'].needs).not.toContain('race-hunt');
   });

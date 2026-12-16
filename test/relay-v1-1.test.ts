@@ -771,15 +771,18 @@ describe('Intent 1: bobochang.youtube.video_permission.v1 — isolated AI evalua
     );
 
     // Before undoable_until: held in awaiting_parent
-    const early = await listener.reconcileOnce(Date.parse('2026-12-08T18:10:00.000Z'));
+    const earlyMs = Date.parse('2026-12-08T18:10:00.000Z');
+    const early = await listener.reconcileOnce(earlyMs);
     expect(early.observed).toBe(1);
     expect(early.finalized).toBe(0);
-    expect(store.getMessageForChild('child-a', sent.message_id as string)?.status).toBe('awaiting_parent');
+    // Read at the injected clock: the store's default (wall-clock now) would expire the message once 2026-12-08 is past.
+    expect(store.getMessageForChild('child-a', sent.message_id as string, earlyMs)?.status).toBe('awaiting_parent');
 
     // Past undoable_until: finalized with approved_by_dad + Dad's custom reply_message
-    const settled = await listener.reconcileOnce(Date.parse('2026-12-08T18:16:00.000Z'));
+    const settledMs = Date.parse('2026-12-08T18:16:00.000Z');
+    const settled = await listener.reconcileOnce(settledMs);
     expect(settled.finalized).toBe(1);
-    const finalMsg = store.getMessageForChild('child-a', sent.message_id as string)!;
+    const finalMsg = store.getMessageForChild('child-a', sent.message_id as string, settledMs)!;
     expect(finalMsg.status).toBe('answered');
     expect(finalMsg.response).toEqual({
       decision: 'approved_by_dad',

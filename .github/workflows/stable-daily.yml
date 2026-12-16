@@ -52,6 +52,8 @@ concurrency:
 
 jobs:
   daily:
+    # Promotes garrytan/gbrain releases to the stable channel; forks publish no releases to promote.
+    if: github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

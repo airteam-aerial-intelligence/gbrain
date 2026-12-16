@@ -51,7 +51,10 @@ env:
 jobs:
   pregate:
     name: Engine pre-gate (PGLite, Postgres, Rust)
-    runs-on: ubicloud-standard-4-ubuntu-2404
+    # Event parity (forks): upstream-only (manual dispatch still runs). The Rust cell is red upstream too (garrytan/gbrain#12011),
+    # and the issue job would file a nightly-red issue in the fork every day.
+    if: github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch'
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-4-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 120
     services:
       postgres:
@@ -310,7 +313,8 @@ jobs:
     name: File the nightly issue
     needs: pregate
     # Scheduled runs only, on any result but success: a timed-out or cancelled run files an issue too.
-    if: always() && github.event_name == 'schedule' && needs.pregate.result != 'success'
+    # Event parity (forks): upstream-only, so a fork never files a daily nightly-red issue.
+    if: always() && github.event_name == 'schedule' && github.repository == 'garrytan/gbrain' && needs.pregate.result != 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

@@ -36,10 +36,14 @@ on:
 permissions:
   contents: read
 
+env:
+  # Forks: stressed graduation E2E files read release tags (v*) from garrytan/gbrain, as in e2e.yml.
+  GBRAIN_TEST_RELEASE_REMOTE: ${{ github.repository != 'garrytan/gbrain' && 'https://github.com/garrytan/gbrain.git' || '' }}
+
 jobs:
   plan:
     name: Stress plan
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-2-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     outputs:
       run: ${{ steps.plan.outputs.run }}
@@ -146,7 +150,7 @@ jobs:
     name: ${{ inputs.mode == 'gate' && 'Stress shard' || 'Race hunt shard' }} ${{ matrix.shard }}
     needs: plan
     if: needs.plan.outputs.run == 'true'
-    runs-on: ubicloud-standard-4-ubuntu-2404
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-4-ubuntu-2404' || 'ubuntu-24.04' }}
     # Gate shards are planned under 12 minutes (25 when a 12-minute plan would pass
     # GitHub's 256-job matrix limit) and race-hunt shards under 55;
     # the margin covers checkout, install and the snapshot build.
@@ -227,7 +231,7 @@ jobs:
     name: ${{ inputs.mode == 'gate' && 'stress-changed-tests result' || 'race-hunt result' }}
     needs: [plan, shards]
     if: always()
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-2-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read

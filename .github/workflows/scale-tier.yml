@@ -73,6 +73,8 @@ jobs:
           enable-annotation: 'true'
 
   plan:
+    # Event parity (forks): the nightly 10k-50k sweep is upstream-only; the path-gated PR run (~6 min) and dispatch still run.
+    if: github.event_name != 'schedule' || github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -169,7 +171,7 @@ jobs:
       matrix:
         engine: [pglite, postgres]
         pages: ${{ fromJSON(needs.plan.outputs.pages) }}
-    runs-on: ubicloud-standard-8-ubuntu-2404
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-8-ubuntu-2404' || 'ubuntu-24.04' }}
     # Backstop only: the harness's out-of-process phase watchdog
     # (scripts/scale/watchdog.ts, 1.5x the phase ceilings: 10k ~30 min,
     # 20k ~60 min) kills a stalled phase first and names it.

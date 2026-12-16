@@ -44,7 +44,7 @@ env:
 jobs:
   rust-addon-prepare:
     name: rust-addon-prepare
-    runs-on: ubicloud-standard-4-ubuntu-2404
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-4-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 40
     outputs:
       own: ${{ steps.addon.outputs.own }}
@@ -150,7 +150,7 @@ jobs:
   rust-addon-shard:
     name: rust-addon-shard (${{ matrix.shard }}/4)
     needs: rust-addon-prepare
-    runs-on: ubicloud-standard-4-ubuntu-2404
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-4-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -434,7 +434,8 @@ jobs:
     if: always()
     # Must stay on a Ubicloud runner: Ubicloud uses its own transparent Actions cache backend, so caches saved on
     # ubuntu-latest are invisible to Ubicloud rust-addon-prepare runs.
-    runs-on: ubicloud-standard-2-ubuntu-2404
+    # Forks without Ubicloud run every job here on GitHub-hosted runners, so they share one cache backend too.
+    runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-2-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - id: checkout

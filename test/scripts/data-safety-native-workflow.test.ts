@@ -65,7 +65,7 @@ describe('data-safety native CI coverage', () => {
     const finalize = (workflow.jobs as unknown as Record<string, { needs: string[]; if: string; 'runs-on': string; permissions: Record<string, string>; steps: Step[] }>)['heartbeat-finalize']!;
     expect(finalize.needs).toEqual(['native']);
     expect(finalize.if).toBe("${{ always() && inputs.scope != 'smoke' && inputs.darwin != 'skip' && github.event_name != 'pull_request' }}");
-    expect(finalize['runs-on']).toBe('ubicloud-standard-2-ubuntu-2404');
+    expect(finalize['runs-on']).toBe("${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-2-ubuntu-2404' || 'ubuntu-24.04' }}");
     expect(finalize.permissions).toEqual({ actions: 'read', contents: 'read', statuses: 'write' });
     const step = finalize.steps.at(-1)!;
     expect(step).toEqual({ name: 'Finalize darwin-x64 heartbeats left pending', run: 'bun scripts/native/heartbeat-finalize.ts', env: {
@@ -377,7 +377,7 @@ describe('data-safety native CI coverage', () => {
     expect(step?.env?.ROBOT_SECONDS).toBe("${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && (matrix.engine == 'postgres' && '620' || '820') || (matrix.engine == 'postgres' && '880' || '1200') }}");
     expect(step?.env?.ROBOT_EXPLORE).toBe("${{ github.event_name == 'schedule' && 'nightly' || '' }}");
     expect(step?.env?.ROBOT_CONCURRENCY).toBe("${{ matrix.engine == 'pglite' && '4' || '2' }}");
-    expect((job as unknown as { 'runs-on': string })['runs-on']).toBe("${{ matrix.engine == 'pglite' && 'ubicloud-standard-8-ubuntu-2404' || 'ubicloud-standard-4-ubuntu-2404' }}");
+    expect((job as unknown as { 'runs-on': string })['runs-on']).toBe("${{ github.repository != 'garrytan/gbrain' && 'ubuntu-24.04' || matrix.engine == 'pglite' && 'ubicloud-standard-8-ubuntu-2404' || 'ubicloud-standard-4-ubuntu-2404' }}");
     expect(step?.env?.GBRAIN_PGBOUNCER_URL).toContain(':55433/');
     const argv = (env: Record<string, string>) => Bun.spawnSync(['bash', '-e', '-o', 'pipefail', '-c', `
       bun() { printf '%s\\n' "$@"; }

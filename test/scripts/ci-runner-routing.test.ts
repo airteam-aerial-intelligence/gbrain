@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -22,9 +22,20 @@ type Job = {
   steps?: Step[];
 };
 const root = join(import.meta.dir, '../..');
-const load = (name: string) => loadYaml(readFileSync(join(root, '.github/workflows', name), 'utf8')) as {
+// Forks without Ubicloud (e.g. airteam-aerial-intelligence/gbrain) wrap each Ubicloud label as
+// `${{ github.repository == 'garrytan/gbrain' && '<ubicloud label>' || '<GitHub-hosted label>' }}`.
+// The routing assertions below pin the garrytan/gbrain branch; 'forks fall back to GitHub-hosted runners' pins the other.
+const UPSTREAM_OR_FORK = /^\$\{\{ github\.repository == 'garrytan\/gbrain' && '([^']+)' \|\| '([^']+)' \}\}$/;
+const loadRaw = (name: string) => loadYaml(readFileSync(join(root, '.github/workflows', name), 'utf8')) as {
   concurrency?: { group?: string; 'cancel-in-progress'?: boolean };
   jobs: Record<string, Job>;
+};
+const load = (name: string) => {
+  const workflow = loadRaw(name);
+  for (const job of Object.values(workflow.jobs)) {
+    if (job['runs-on']) job['runs-on'] = job['runs-on'].replace(UPSTREAM_OR_FORK, '$1');
+  }
+  return workflow;
 };
 const normal = 'ubicloud-standard-16-ubuntu-2404';
 const heavy = 'ubicloud-standard-30-ubuntu-2404';
@@ -35,6 +46,14 @@ const pooled = 'ubicloud-standard-8-ubuntu-2404';
 const arm = 'ubicloud-standard-4-arm-ubuntu-2404';
 const targetRunners = (job: Job) =>
   JSON.parse(/fromJSON\('([^']+)'\)\[matrix\.target\]/.exec(job['runs-on']!)![1]!) as Record<string, string>;
+/** Evaluates a runs-on value for one repository (and matrix cell) the way GitHub Actions would. */
+const resolveRunner = (runner: string, repository: string, matrix: Record<string, unknown> = {}) => {
+  if (!runner.startsWith('${{')) return runner;
+  const expression = runner
+    .replace(/^\$\{\{\s*|\s*\}\}$/g, '')
+    .replace(/github\.event\.pull_request\.head\.repo\.full_name/g, '(github.event?.pull_request?.head?.repo?.full_name ?? null)');
+  return runInNewContext(expression, { github: { repository, event_name: 'push', event: {} }, matrix, fromJSON: JSON.parse }, { timeout: 100 }) as string;
+};
 
 describe('CI runner routing', () => {
   test('high-concurrency validation suites stay on Ubicloud Standard while low-concurrency workflows run on free ubuntu-latest (R148)', () => {
@@ -146,7 +165,7 @@ describe('CI runner routing', () => {
     expect(security.strategy!.matrix.os).toEqual(['ubuntu-latest', 'macos-26', 'windows-latest']);
     for (const os of security.strategy!.matrix.os!) {
       const expression = security['runs-on']!.replace(/^\$\{\{\s*|\s*\}\}$/g, '');
-      expect(runInNewContext(expression, { matrix: { os } }, { timeout: 100 })).toBe(os === 'ubuntu-latest' ? small : os);
+      expect(runInNewContext(expression, { matrix: { os }, github: { repository: 'garrytan/gbrain' } }, { timeout: 100 })).toBe(os === 'ubuntu-latest' ? small : os);
     }
     const native = load('native-locks.yml');
     expect(targetRunners(native.jobs.native!)).toEqual({
@@ -333,6 +352,31 @@ describe('CI runner routing', () => {
     const addonSaveStep = addonSteps.find(s => s.uses?.startsWith('actions/cache/save@') && s.with?.path === 'rust/target/addon/gbrain_engine.${{ matrix.target }}.node');
     expect(addonSaveStep?.if).toContain("steps.linuxcachecheck.outputs.cache-hit != 'true'");
     expect(addonSaveStep?.if).not.toContain('needs.linux-addon.outputs.reused');
+  });
+
+  test('forks fall back to GitHub-hosted runners for every Ubicloud job while garrytan/gbrain keeps Ubicloud', () => {
+    const files = readdirSync(join(root, '.github/workflows')).filter(f => f.endsWith('.yml'));
+    let ubicloudJobs = 0;
+    for (const file of files) {
+      for (const [name, job] of Object.entries(loadRaw(file).jobs ?? {})) {
+        const runner = job['runs-on'];
+        if (typeof runner !== 'string' || !runner.includes('ubicloud')) continue;
+        ubicloudJobs++;
+        const axes = job.strategy?.matrix ?? {};
+        const cells: Record<string, unknown>[] = axes.target ? axes.target.map(target => ({ target }))
+          : axes.os ? axes.os.map(os => ({ os }))
+          : runner.includes('matrix.engine') ? [{ engine: 'pglite' }, { engine: 'postgres' }]
+          : [{}];
+        for (const cell of cells) {
+          const fork = resolveRunner(runner, 'airteam-aerial-intelligence/gbrain', cell);
+          expect(fork, `${file}:${name} ${JSON.stringify(cell)}`).not.toContain('ubicloud');
+          expect(fork, `${file}:${name} ${JSON.stringify(cell)}`).toMatch(/^(ubuntu-(latest|24\.04(-arm)?)|macos-26(-intel)?|windows-(2022|11-arm|latest))$/);
+          // Upstream routing is unchanged: Linux cells stay on Ubicloud, macOS/Windows cells keep their labels.
+          expect(resolveRunner(runner, 'garrytan/gbrain', cell), `${file}:${name} ${JSON.stringify(cell)}`).toMatch(/^(ubicloud-standard-\d+(-arm)?-ubuntu-2404|macos-26(-intel)?|windows-(2022|11-arm|latest))$/);
+        }
+      }
+    }
+    expect(ubicloudJobs).toBeGreaterThan(50);
   });
 
   test('actionlint recognizes every configured custom label and watches its configuration', () => {
