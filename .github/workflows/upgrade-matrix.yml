@@ -87,6 +87,8 @@ concurrency:
 jobs:
   plan:
     name: plan (resolve candidate and from-versions)
+    # Event parity (forks): the nightly release-upgrade sweep is upstream-only; the path-gated PR slice and dispatch still run.
+    if: github.event_name != 'schedule' || github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

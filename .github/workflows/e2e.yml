@@ -1112,7 +1112,8 @@ jobs:
   # Keyless, outside e2e-status. Docs: docs/ci-red-runbook.md#order-hunt
   order-hunt:
     # Named exception: nightly E2E schedule and order_hunt dispatch only (docs/TESTING.md#event-parity).
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.order_hunt)
+    # Event parity (forks): the nightly order hunt is upstream-only; an order_hunt dispatch still runs it.
+    if: (github.event_name == 'schedule' && github.repository == 'garrytan/gbrain') || (github.event_name == 'workflow_dispatch' && inputs.order_hunt)
     runs-on: ${{ github.repository == 'garrytan/gbrain' && 'ubicloud-standard-4-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 75
     strategy:

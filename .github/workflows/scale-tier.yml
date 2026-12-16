@@ -73,6 +73,8 @@ jobs:
           enable-annotation: 'true'
 
   plan:
+    # Event parity (forks): the nightly 10k-50k sweep is upstream-only; the path-gated PR run (~6 min) and dispatch still run.
+    if: github.event_name != 'schedule' || github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

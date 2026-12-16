@@ -1586,7 +1586,8 @@ jobs:
   # the nightly Test schedule and a race_hunt dispatch only, and outside
   # test-status: a red lands in the Test nightly-red issue, one line per file.
   race-hunt:
-    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.race_hunt == true) }}
+    # Event parity (forks): the nightly race hunt is upstream-only; a race_hunt dispatch still runs it.
+    if: ${{ (github.event_name == 'schedule' && github.repository == 'garrytan/gbrain') || (github.event_name == 'workflow_dispatch' && inputs.race_hunt == true) }}
     permissions:
       contents: read
       issues: read

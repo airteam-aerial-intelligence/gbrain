@@ -98,6 +98,8 @@ concurrency:
 
 jobs:
   promote:
+    # Event parity (forks): upstream-only. Stable promotion moves garrytan/gbrain's release channel; the fork publishes no releases.
+    if: github.repository == 'garrytan/gbrain'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

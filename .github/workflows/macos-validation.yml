@@ -125,10 +125,13 @@ jobs:
     # scope-gated on dispatch (the `changes` job above); the nightly macOS validation
     # schedule always runs it.
     needs: changes
+    # Event parity (forks): upstream-only (the fork ships no macOS build); manual dispatch still runs.
     if: |
-      !cancelled() && (
-        github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-validation') ||
-        github.event_name != 'pull_request' && needs.changes.outputs.macos != 'skip')
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        !cancelled() && (
+          github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-validation') ||
+          github.event_name != 'pull_request' && needs.changes.outputs.macos != 'skip')
+      )
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -252,10 +255,13 @@ jobs:
     # minutes in this step, so one 750 s attempt in a 13-minute step and a
     # 15-minute job, and a wedged runner fails within 15 minutes.
     needs: changes
+    # Event parity (forks): upstream-only (the fork ships no macOS build); manual dispatch still runs.
     if: |
-      !cancelled() && (
-        github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-validation') ||
-        github.event_name != 'pull_request' && needs.changes.outputs.macos != 'skip')
+      (github.repository == 'garrytan/gbrain' || github.event_name == 'workflow_dispatch') && (
+        !cancelled() && (
+          github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'macos-validation') ||
+          github.event_name != 'pull_request' && needs.changes.outputs.macos != 'skip')
+      )
     runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
