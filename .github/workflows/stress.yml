@@ -36,6 +36,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Forks: stressed graduation E2E files read release tags (v*) from garrytan/gbrain, as in e2e.yml.
+  GBRAIN_TEST_RELEASE_REMOTE: ${{ github.repository != 'garrytan/gbrain' && 'https://github.com/garrytan/gbrain.git' || '' }}
+
 jobs:
   plan:
     name: Stress plan
