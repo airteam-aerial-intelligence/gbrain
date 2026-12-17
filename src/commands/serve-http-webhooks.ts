@@ -614,18 +614,9 @@ async function handleIngest(
   try {
     const legacyJob = await legacyIngestJob(engine, authInfo.clientId, writeSourceId, contentHash, targetSlug);
     // Executor port: the capture body is a durable work item under every executor (minions: the ingest_capture job).
-    const receipt = legacyJob ? null : await (await workSignalFor(engine)).emit({
-      type: 'ingest_received',
-      sourceId: writeSourceId,
-      payload: { content_hash: contentHash, content_type: contentType, bytes: body.length },
-      idempotencyKey,
-      durable: true,
-      job: { name: 'ingest_capture', data: {
-        event,
-        ...(callerSlug ? { slug: callerSlug } : {}),
-        sourceId: writeSourceId,
-        ...(writer ? { writer } : {}),
-      },
+    const receipt = legacyJob ? null : await (await workSignalFor(engine)).emit({ type: 'ingest_received', sourceId: writeSourceId,
+      payload: { content_hash: contentHash, content_type: contentType, bytes: body.length }, idempotencyKey, durable: true,
+      job: { name: 'ingest_capture', data: { event, ...(callerSlug ? { slug: callerSlug } : {}), sourceId: writeSourceId, ...(writer ? { writer } : {}) },
       opts: {
         // Idempotency: the same content from the same client to the same
         // slug is one capture. While its job row exists the queue hands

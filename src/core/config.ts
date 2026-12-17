@@ -1532,8 +1532,7 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = [
   'facts.extraction_max_tokens',
   // Automatic facts drain caps (src/core/facts/drain.ts FACTS_DRAIN_KEYS).
   'facts.drain_budget_usd', 'facts.drain_daily_budget_usd', 'facts.drain_max_jobs',
-  // Executor ports (src/core/executor): which executor runs background work; 'minions' (default) or a registered adapter.
-  'jobs.executor',
+  'jobs.executor', // executor ports (src/core/executor/config.ts): 'minions' (default) or a registered adapter
   'facts.absorb_retry.max_resubmits', // C-9: re-submits per dead page-write facts-absorb job (default 3; 0 disables; facts/dead-absorb-retry.ts)
   // #3852: operator-set system-prompt appendix for the facts extractor (e.g.
   // a durable-vs-ephemeral rubric for agent work-session transcripts).
