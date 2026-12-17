@@ -68,7 +68,10 @@ one entry per dream-cycle phase plus `ingest`. `kind` is `inline` or `agentic`.
 - In: `{ phase, source_id?, cursor?, max_items?, max_usd?, dry_run?, idempotency_key? }`
 - Out: `{ phase, done, next_cursor, stats: { processed, written, skipped, errors }, spent_usd, status, summary }`
 
-Each call runs one slice of about 55 seconds of work. The slice runs under the
+Each call runs one slice: a phase may start new work for about 20 seconds,
+and gets the cycle's 60-second reserve on top to finish what it started, so one
+call takes at most about 85 seconds (set the executor's call timeout above that).
+The slice runs under the
 `gbrain-cycle` lease, through the same `runCycle` code the Minions phase
 handlers use. A slice that stopped early returns `done: false` and a
 `next_cursor`; call again with it.

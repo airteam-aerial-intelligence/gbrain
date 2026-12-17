@@ -7,8 +7,12 @@
  *   `retry_after_ms` (the holder's remaining lease, clamped to 5 s..5 min).
  * - `ingest` is not a cycle phase: it runs queued `ingest_capture` work items
  *   (POST /ingest bodies) inline, claim by claim, under the same lease.
- * - Bounded: the slice gets a deadline (MAINTENANCE_SLICE_MS) and an abort
- *   signal a few seconds after it. A phase that had to stop early reports
+ * - Bounded: a phase may start new work for MAINTENANCE_SLICE_MS. Cycle
+ *   phases stop starting work CYCLE_DEADLINE_RESERVE_MS before the deadline
+ *   they are given, so they get MAINTENANCE_SLICE_MS + that reserve (with a
+ *   deadline of only MAINTENANCE_SLICE_MS every reserve-aware phase saw no
+ *   time left and skipped); the abort signal fires a few seconds after it.
+ *   One call therefore takes at most MAINTENANCE_CALL_MAX_MS. A phase that had to stop early reports
  *   `done: false` with a next_cursor; the work position lives in the brain
  *   (each phase resumes where its own state says), so the cursor is a slice
  *   counter that makes the call idempotent, not a position.
@@ -22,10 +26,18 @@ import { opError } from '../../ops/contract.ts';
 import { executeRawJsonb } from '../../sql-query.ts';
 import type { PhaseResult } from '../../cycle.ts';
 import { isKnownPhase, phaseInfo, runPhase } from '../phases.ts';
+import { CYCLE_DEADLINE_RESERVE_MS } from '../../cycle/base-phase.ts';
 import { AGENTIC_PHASES } from './agentic-phases.ts';
 
-export const MAINTENANCE_SLICE_MS = 55_000;
+export const MAINTENANCE_SLICE_MS = 20_000;
 const ABORT_GRACE_MS = 5_000;
+/** Longest one run_maintenance call can take; an executor's call timeout must exceed it. */
+export const MAINTENANCE_CALL_MAX_MS = MAINTENANCE_SLICE_MS + CYCLE_DEADLINE_RESERVE_MS + ABORT_GRACE_MS;
+
+/** The deadline a cycle phase is given: MAINTENANCE_SLICE_MS of work after its reserve. */
+export function cyclePhaseDeadlineAt(nowMs: number): number {
+  return nowMs + MAINTENANCE_SLICE_MS + CYCLE_DEADLINE_RESERVE_MS;
+}
 const INGEST_PHASE = 'ingest';
 
 export interface MaintenancePhaseInfo {
@@ -167,11 +179,11 @@ export async function runMaintenance(engine: BrainEngine, input: RunMaintenanceI
     const prior = await storedRun(engine, key, cursorKey);
     if (prior) return prior;
   }
-  const deadlineAtMs = (opts.nowMs ?? Date.now()) + MAINTENANCE_SLICE_MS;
-  const signal = AbortSignal.timeout(MAINTENANCE_SLICE_MS + ABORT_GRACE_MS);
+  const nowMs = opts.nowMs ?? Date.now();
+  const signal = AbortSignal.timeout(MAINTENANCE_CALL_MAX_MS - (Date.now() - nowMs));
   const out = phase === INGEST_PHASE
-    ? await runIngestSlice(engine, { deadlineAtMs, signal, maxItems: input.max_items, dryRun: !!input.dry_run })
-    : await runCyclePhaseSlice(engine, phase, { sourceId: input.source_id, deadlineAtMs, signal, dryRun: !!input.dry_run, remote: opts.remote });
+    ? await runIngestSlice(engine, { deadlineAtMs: nowMs + MAINTENANCE_SLICE_MS, signal, maxItems: input.max_items, dryRun: !!input.dry_run })
+    : await runCyclePhaseSlice(engine, phase, { sourceId: input.source_id, deadlineAtMs: cyclePhaseDeadlineAt(nowMs), signal, dryRun: !!input.dry_run, remote: opts.remote });
   const result: RunMaintenanceOutput = { ...out, phase, next_cursor: out.done ? null : `s${slice + 1}` };
   if (key) await storeRun(engine, key, cursorKey, phase, result);
   return result;
