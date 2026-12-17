@@ -1,0 +1,286 @@
+/**
+ * External executor (jobs.executor = external, src/core/executor/external/):
+ * the outbox, the external adapter's refusals, the maintenance operations,
+ * the signed wake push, X-Carrier-Run-Id and the executor grant profile.
+ */
+import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
+import { createHmac } from 'node:crypto';
+import { PGLiteEngine } from '../src/core/pglite-engine.ts';
+import { operationsByName } from '../src/core/operations.ts';
+import { JOBS_EXECUTOR_KEY, jobExecutorFor, recurringSchedulerFor, workSignalFor } from '../src/core/executor/index.ts';
+import { listOutboxEvents, pruneOutbox, recordOutboxEvent, OUTBOX_SETTLE_MS } from '../src/core/executor/external/outbox.ts';
+import { buildWakeRequest, maybeSendWake, resolveSecretRef, validateWakeUrl, _resetWakeClockForTests, WAKE_SECRET_REF_KEY, WAKE_URL_KEY } from '../src/core/executor/external/wake.ts';
+import { maintenanceBusy, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
+import { AGENTIC_PHASES, validatePagesResult } from '../src/core/executor/external/agentic-phases.ts';
+import { parseCarrierRunId, withCarrierRunId } from '../src/core/executor/external/audit.ts';
+import { resolveGrantProfile } from '../src/core/grants/profiles.ts';
+import { OperationError } from '../src/core/ops/contract.ts';
+
+let engine: PGLiteEngine;
+beforeAll(async () => {
+  engine = new PGLiteEngine();
+  await engine.connect({ database_url: '' });
+  await engine.initSchema();
+});
+afterAll(async () => { await engine.disconnect(); });
+afterEach(async () => {
+  await engine.setConfig(JOBS_EXECUTOR_KEY, '');
+  await engine.executeRaw('DELETE FROM gbrain_events', []);
+  await engine.executeRaw('DELETE FROM gbrain_maintenance_runs', []);
+  await engine.executeRaw('DELETE FROM gbrain_maintenance_items', []);
+  await engine.executeRaw('DELETE FROM gbrain_cycle_locks', []);
+});
+
+const ctx = (over: Record<string, unknown> = {}) => ({ engine, config: {}, logger: { info() {}, warn() {}, error() {}, debug() {} }, dryRun: false, remote: false, transport: 'stdio', sourceId: 'default', ...over }) as any;
+const call = (name: string, params: Record<string, unknown>, over: Record<string, unknown> = {}) => operationsByName[name].handler(ctx(over), params) as Promise<any>;
+const later = () => Date.now() + OUTBOX_SETTLE_MS + 1000;
+
+describe('outbox', () => {
+  test('one row per idempotency key; counting signals coalesce their counts', async () => {
+    const a = await recordOutboxEvent(engine, { type: 'source_changed', sourceId: 'default', payload: { head: 'abc' }, idempotencyKey: 'k1' });
+    const b = await recordOutboxEvent(engine, { type: 'source_changed', sourceId: 'default', payload: { head: 'def' }, idempotencyKey: 'k1' });
+    expect(b).toEqual({ id: a.id, duplicate: true });
+    await recordOutboxEvent(engine, { type: 'facts_pending', sourceId: 'default', payload: { count: 1 }, idempotencyKey: 'f' });
+    await recordOutboxEvent(engine, { type: 'facts_pending', sourceId: 'default', payload: { count: 2 }, idempotencyKey: 'f' });
+    const page = await listOutboxEvents(engine, { nowMs: later() });
+    expect(page.events.map(e => e.type)).toEqual(['source_changed', 'facts_pending']);
+    expect(page.events[0].payload).toEqual({ head: 'abc' });
+    expect(page.events[1].payload).toEqual({ count: 3 });
+    expect(page.events[0].cursor).toBe(String(page.events[0].id));
+    expect(page.next_cursor).toBe(page.events[1].cursor);
+  });
+
+  test('cursor, limit, types and the settle window', async () => {
+    for (let i = 0; i < 3; i++) await recordOutboxEvent(engine, { type: 'embed_backlog', sourceId: 'default', payload: { count: 1 }, idempotencyKey: `e${i}` });
+    await recordOutboxEvent(engine, { type: 'github_webhook', sourceId: 'default', payload: { delivery_id: 'd1' }, idempotencyKey: 'g' });
+    expect((await listOutboxEvents(engine, {})).events).toEqual([]); // not settled yet
+    const first = await listOutboxEvents(engine, { limit: 2, nowMs: later() });
+    expect(first.events.length).toBe(2);
+    const rest = await listOutboxEvents(engine, { after: first.next_cursor, nowMs: later() });
+    expect(rest.events.map(e => e.idempotency_key)).toEqual(['e2', 'g']);
+    expect((await listOutboxEvents(engine, { types: ['github_webhook'], nowMs: later() })).events.map(e => e.payload)).toEqual([{ delivery_id: 'd1' }]);
+    const empty = await listOutboxEvents(engine, { after: rest.next_cursor, nowMs: later() });
+    expect(empty).toEqual({ events: [], next_cursor: rest.next_cursor });
+    expect(() => listOutboxEvents(engine, { after: 'nope' })).toThrow();
+  });
+
+  test('prune drops events older than 7 days', async () => {
+    await recordOutboxEvent(engine, { type: 'source_changed', sourceId: 'default', payload: {}, idempotencyKey: 'old' });
+    await engine.executeRaw("UPDATE gbrain_events SET created_at = now() - interval '8 days'", []);
+    await recordOutboxEvent(engine, { type: 'source_changed', sourceId: 'default', payload: {}, idempotencyKey: 'new' });
+    expect(await pruneOutbox(engine)).toBe(1);
+    expect((await listOutboxEvents(engine, { nowMs: later() })).events.map(e => e.idempotency_key)).toEqual(['new']);
+  });
+});
+
+describe('external adapter', () => {
+  test('job submission refuses with executor_external; reads still work', async () => {
+    await engine.setConfig(JOBS_EXECUTOR_KEY, 'external');
+    const executor = await jobExecutorFor(engine);
+    expect(executor.kind).toBe('external');
+    await expect(executor.submit('sync', {})).rejects.toMatchObject({ code: 'executor_external' });
+    expect(await executor.get(999999)).toBeNull();
+    for (const op of ['submit_job', 'retry_job', 'resume_job', 'replay_job']) {
+      const err = await call(op, { name: 'sync', id: 1, data: {} }).catch(e => e);
+      expect(err).toBeInstanceOf(OperationError);
+      expect((err as OperationError).code).toBe('executor_external');
+      expect((err as OperationError).suggestion).toContain('use the external executor (carrier)');
+    }
+  });
+
+  test('worker, supervisor and autopilot refuse to start', async () => {
+    await engine.setConfig(JOBS_EXECUTOR_KEY, 'external');
+    const scheduler = await recurringSchedulerFor(engine);
+    for (const component of ['worker', 'supervisor', 'autopilot'] as const) {
+      expect(scheduler.refuseStart(component)).toMatchObject({ code: 'executor_external' });
+    }
+  });
+
+  test('a signal becomes an outbox event; a durable signal also keeps its job row', async () => {
+    await engine.setConfig(JOBS_EXECUTOR_KEY, 'external');
+    const signal = await workSignalFor(engine);
+    const r1 = await signal.emit({ type: 'source_changed', sourceId: 'default', payload: { head: 'h1' }, idempotencyKey: 'sc:1', job: { name: 'sync', data: { sourceId: 'default' } } });
+    expect(r1.kind).toBe('event');
+    const r2 = await signal.emit({ type: 'source_changed', sourceId: 'default', payload: { head: 'h1' }, idempotencyKey: 'sc:1', job: { name: 'sync', data: { sourceId: 'default' } } });
+    expect(r2).toMatchObject({ kind: 'event', duplicate: true });
+    const durable = await signal.emit({ type: 'ingest_received', sourceId: 'default', payload: { content_hash: 'x' }, idempotencyKey: 'ing:1', durable: true,
+      job: { name: 'ingest_capture', data: { event: { kind: 'x' } }, opts: { idempotency_key: 'ing:1' } } });
+    expect(durable.kind).toBe('job');
+    const events = (await listOutboxEvents(engine, { nowMs: later() })).events;
+    expect(events.map(e => e.type)).toEqual(['source_changed', 'ingest_received']);
+    expect(events[1].payload.capture_id).toBe(String((durable as { job: { id: number } }).job.id));
+    const [{ n }] = await engine.executeRaw<{ n: number }>("SELECT count(*)::int AS n FROM minion_jobs WHERE name = 'sync'", []);
+    expect(Number(n)).toBe(0);
+  });
+});
+
+describe('maintenance operations', () => {
+  test('list_maintenance_phases names every phase once, with its kind', async () => {
+    const { phases } = await call('list_maintenance_phases', {});
+    const byName = new Map<string, any>(phases.map((p: any) => [p.phase, p]));
+    expect(byName.size).toBe(phases.length);
+    for (const name of AGENTIC_PHASES) expect(byName.get(name)?.kind).toBe('agentic');
+    for (const name of ['sync', 'embed', 'extract', 'lint', 'backlinks', 'facts_drain', 'ingest']) expect(byName.get(name)?.kind).toBe('inline');
+  });
+
+  test('run_maintenance refuses an agentic or unknown phase', async () => {
+    await expect(call('run_maintenance', { phase: 'synthesize' })).rejects.toMatchObject({ code: 'invalid_params' });
+    await expect(call('run_maintenance', { phase: 'nope' })).rejects.toMatchObject({ code: 'invalid_params' });
+  });
+
+  test('run_maintenance: the same idempotency key and cursor return the stored result', async () => {
+    const first = await call('run_maintenance', { phase: 'orphans', dry_run: true, idempotency_key: 'run-1' });
+    expect(first.phase).toBe('orphans');
+    expect(typeof first.done).toBe('boolean');
+    expect(first.stats).toMatchObject({ processed: expect.any(Number), written: expect.any(Number), skipped: expect.any(Number), errors: expect.any(Number) });
+    await engine.executeRaw("UPDATE gbrain_maintenance_runs SET result = jsonb_set(result, '{summary}', '\"stored\"')", []);
+    const again = await call('run_maintenance', { phase: 'orphans', dry_run: true, idempotency_key: 'run-1' });
+    expect(again.summary).toBe('stored');
+  });
+
+  test('run_maintenance answers maintenance_busy with retry_after_ms while the cycle lease is held', async () => {
+    const { MinionQueue } = await import('../src/core/minions/queue.ts');
+    await new MinionQueue(engine).add('ingest_capture', { event: { kind: 'test' } });
+    await engine.executeRaw(`INSERT INTO gbrain_cycle_locks (id, holder_pid, holder_host, ttl_expires_at, last_refreshed_at, acquisition_token)
+      VALUES ('gbrain-cycle', 1, 'other-host', now() + interval '20 minutes', now(), gen_random_uuid())`, []);
+    try {
+      const err = await call('run_maintenance', { phase: 'ingest' }).catch(e => e);
+      expect(err).toBeInstanceOf(OperationError);
+      expect(err.toJSON()).toMatchObject({ code: 'maintenance_busy', retry_after_ms: expect.any(Number) });
+      expect(err.retryAfterMs).toBeGreaterThanOrEqual(5000);
+      expect(err.retryAfterMs).toBeLessThanOrEqual(300000);
+    } finally {
+      await engine.executeRaw("DELETE FROM minion_jobs WHERE name = 'ingest_capture'", []);
+    }
+    expect(maintenanceBusy(1000).toJSON()).toMatchObject({ code: 'maintenance_busy', retry_after_ms: 5000 });
+  });
+
+  test('stats are read from a phase result best-effort', () => {
+    expect(statsFromPhase({ phase: 'embed', status: 'ok', duration_ms: 1, summary: '', details: { embedded: 4, skipped: 1, cost_usd: 0.25 } } as any))
+      .toEqual({ processed: 0, written: 4, skipped: 1, errors: 0, spent_usd: 0.25 });
+  });
+});
+
+describe('agentic phases', () => {
+  test('patterns: plan offers one item over recent reflections; submit writes under the prefix once', async () => {
+    for (let i = 0; i < 3; i++) {
+      await engine.putPage(`wiki/personal/reflections/r-${i}`, { type: 'note', title: `R${i}`, compiled_truth: `Reflection ${i} about deep work and focus.`, timeline: '', frontmatter: {} }, { sourceId: 'default' });
+    }
+    const plan = await call('plan_maintenance', { phase: 'patterns' });
+    expect(plan.items.length).toBe(1);
+    const item = plan.items[0];
+    expect(item.slug_prefixes).toEqual(['wiki/personal/patterns']);
+    expect(item.context.reflections.length).toBe(3);
+    expect(plan.done).toBe(true);
+
+    await expect(call('submit_maintenance_result', { phase: 'patterns', item_id: item.item_id, idempotency_key: 's1',
+      result: { pages: [{ slug: 'people/alice-example', title: 'x', body: 'y' }] } })).rejects.toMatchObject({ code: 'invalid_params' });
+
+    const result = { pages: [{ slug: 'wiki/personal/patterns/focus', title: 'Focus', body: 'Recurring theme: [[wiki/personal/reflections/r-0]].' }] };
+    const out = await call('submit_maintenance_result', { phase: 'patterns', item_id: item.item_id, idempotency_key: 's1', result });
+    expect(out).toEqual({ accepted: true, written: ['wiki/personal/patterns/focus'] });
+    const page = await engine.getPage('wiki/personal/patterns/focus', { sourceId: 'default' });
+    expect(page?.frontmatter?.maintenance_item).toBe(item.item_id);
+    const [row] = await engine.executeRaw<{ trust_tier: string }>("SELECT trust_tier FROM pages WHERE slug = 'wiki/personal/patterns/focus'", []);
+    expect(row.trust_tier).not.toBe('owner');
+
+    expect(await call('submit_maintenance_result', { phase: 'patterns', item_id: item.item_id, idempotency_key: 's1', result })).toEqual(out);
+    expect(await call('submit_maintenance_result', { phase: 'patterns', item_id: item.item_id, idempotency_key: 's2', result }))
+      .toEqual({ accepted: false, written: [], reason: 'already_submitted' });
+    expect((await call('plan_maintenance', { phase: 'patterns' })).items).toEqual([]);
+  });
+
+  test('a result never overwrites a page this pipeline did not write', async () => {
+    await engine.putPage('wiki/personal/patterns/mine', { type: 'note', title: 'Mine', compiled_truth: 'Owner text.', timeline: '', frontmatter: {} }, { sourceId: 'default' });
+    for (let i = 0; i < 3; i++) {
+      await engine.putPage(`wiki/personal/reflections/q-${i}`, { type: 'note', title: `Q${i}`, compiled_truth: `More ${i}.`, timeline: '', frontmatter: {} }, { sourceId: 'default' });
+    }
+    const [item] = (await call('plan_maintenance', { phase: 'patterns' })).items;
+    const out = await call('submit_maintenance_result', { phase: 'patterns', item_id: item.item_id, idempotency_key: 'k',
+      result: { pages: [{ slug: 'wiki/personal/patterns/mine', title: 'Mine', body: 'Agent text.' }] } });
+    expect(out).toEqual({ accepted: true, written: [] });
+    expect((await engine.getPage('wiki/personal/patterns/mine', { sourceId: 'default' }))?.compiled_truth).toBe('Owner text.');
+  });
+
+  test('result validation', () => {
+    expect(() => validatePagesResult({}, ['a'])).toThrow();
+    expect(() => validatePagesResult({ pages: [{ slug: '../x', body: 'b' }] }, ['a'])).toThrow();
+    expect(() => validatePagesResult({ pages: [{ slug: 'a/x', body: '' }] }, ['a'])).toThrow();
+    expect(() => validatePagesResult({ pages: [{ slug: 'ab/x', body: 'b' }] }, ['a'])).toThrow();
+    expect(validatePagesResult({ pages: [{ slug: 'a/x', body: 'b', tags: ['ok', 'not ok'] }] }, ['a'])).toEqual([{ slug: 'a/x', title: 'x', body: 'b', type: 'note', tags: ['ok'] }]);
+  });
+
+  test('plan_maintenance refuses an inline phase; submit refuses an unknown item', async () => {
+    await expect(call('plan_maintenance', { phase: 'sync' })).rejects.toMatchObject({ code: 'invalid_params' });
+    await expect(call('submit_maintenance_result', { phase: 'drift', item_id: 'nope', idempotency_key: 'k', result: { drifted: false, confidence: 0 } }))
+      .rejects.toMatchObject({ code: 'not_found' });
+  });
+});
+
+describe('list_events op', () => {
+  test('source-bound remote callers see their own sources and brain-wide events only', async () => {
+    await recordOutboxEvent(engine, { type: 'source_changed', sourceId: 'default', payload: {}, idempotencyKey: 'a' });
+    await recordOutboxEvent(engine, { type: 'source_changed', sourceId: 'other', payload: {}, idempotencyKey: 'b' });
+    await engine.executeRaw("UPDATE gbrain_events SET created_at = now() - interval '1 minute'", []);
+    const local = await call('list_events', {});
+    expect(local.events.length).toBe(2);
+    const remote = await call('list_events', {}, { remote: true, auth: { clientId: 'c', scopes: ['read', 'executor'], allowedSources: ['default'] } });
+    expect(remote.events.map((e: any) => e.source_id)).toEqual(['default']);
+  });
+});
+
+describe('wake push', () => {
+  const secret = 's'.repeat(40);
+  test('signature is hex HMAC-SHA256 over ts.nonce.body', () => {
+    const req = buildWakeRequest({ url: 'https://carrier.example/api/v1/integrations/gbrain/wake', secret, brainId: 'host', cursorHint: '42', nowMs: 1_700_000_000_000, nonce: 'n1' });
+    expect(JSON.parse(req.body)).toEqual({ brain_id: 'host', cursor_hint: '42' });
+    expect(req.headers['X-Gbrain-Timestamp']).toBe('1700000000');
+    expect(req.headers['X-Gbrain-Signature']).toBe(createHmac('sha256', secret).update(`1700000000.n1.${req.body}`).digest('hex'));
+  });
+
+  test('secret refs and URLs are validated', () => {
+    expect(() => resolveSecretRef(secret)).toThrow();
+    expect(() => resolveSecretRef('env:WAKE_SECRET', {})).toThrow();
+    expect(resolveSecretRef('env:WAKE_SECRET', { WAKE_SECRET: secret })).toBe(secret);
+    expect(() => validateWakeUrl('http://carrier.example/wake')).toThrow();
+    expect(validateWakeUrl('http://127.0.0.1:8080/wake')).toBe('http://127.0.0.1:8080/wake');
+  });
+
+  test('sends once configured, rate-limited, never throws', async () => {
+    _resetWakeClockForTests();
+    const sent: any[] = [];
+    const fetch = async (url: string, init: any) => { sent.push({ url, init }); return { ok: true, status: 202 }; };
+    expect(await maybeSendWake(engine, '1', { fetch })).toBe('not_configured');
+    await engine.setConfig(WAKE_URL_KEY, 'https://carrier.example/api/v1/integrations/gbrain/wake');
+    await engine.setConfig(WAKE_SECRET_REF_KEY, 'env:WAKE_SECRET');
+    try {
+      expect(await maybeSendWake(engine, '1', { fetch, env: { WAKE_SECRET: secret }, nowMs: 10_000 })).toBe('sent');
+      expect(await maybeSendWake(engine, '2', { fetch, env: { WAKE_SECRET: secret }, nowMs: 10_500 })).toBe('rate_limited');
+      expect(await maybeSendWake(engine, '3', { fetch: async () => { throw new Error('down'); }, env: { WAKE_SECRET: secret }, nowMs: 20_000 })).toBe('failed');
+      expect(sent.length).toBe(1);
+      expect(sent[0].init.headers['X-Gbrain-Nonce']).toMatch(/^[0-9a-f]{32}$/);
+    } finally {
+      await engine.setConfig(WAKE_URL_KEY, '');
+      await engine.setConfig(WAKE_SECRET_REF_KEY, '');
+    }
+  });
+});
+
+describe('audit and grants', () => {
+  test('X-Carrier-Run-Id is a bounded label merged into the audit params', () => {
+    expect(parseCarrierRunId(' run_01:abc ')).toBe('run_01:abc');
+    expect(parseCarrierRunId('bad value')).toBeUndefined();
+    expect(parseCarrierRunId('x'.repeat(129))).toBeUndefined();
+    expect(withCarrierRunId({ op: 'list_events' }, 'r1')).toEqual({ op: 'list_events', carrier_run_id: 'r1' });
+    expect(withCarrierRunId(null, 'r1')).toEqual({ params: null, carrier_run_id: 'r1' });
+    expect(withCarrierRunId({ a: 1 }, undefined)).toEqual({ a: 1 });
+  });
+
+  test('the executor profile: read + executor scopes and an explicit operation snapshot', () => {
+    const grant = resolveGrantProfile({ profile: 'executor', sourceId: 'default' });
+    expect(grant.scopes).toEqual(['read', 'executor']);
+    for (const op of ['list_events', 'run_maintenance', 'plan_maintenance', 'submit_maintenance_result', 'list_maintenance_phases']) expect(grant.allowedOperations).toContain(op);
+    for (const op of ['put_page', 'submit_job', 'delete_page']) expect(grant.allowedOperations).not.toContain(op);
+    expect(grant.federatedRead).toEqual(['default']);
+  });
+});

@@ -3237,6 +3237,17 @@
           {
             "category": "ops",
             "details": {
+              "executor": "minions"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "Background work runs on the minions executor.",
+            "name": "external_executor",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
+            "category": "ops",
+            "details": {
               "code": "content_drift_sweep",
               "docs": "docs/guides/troubleshooting.md#content-drift-sweep",
               "scopes": []
@@ -9351,6 +9362,17 @@
             "message": "No automatic embed-backfill is repeating the same failure.",
             "name": "embed_backfill_stalled",
             "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "ops",
+            "details": {
+              "executor": "minions"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "Background work runs on the minions executor.",
+            "name": "external_executor",
+            "priority": "hygiene",
             "status": "ok"
           },
           {

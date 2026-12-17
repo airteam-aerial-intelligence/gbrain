@@ -52,6 +52,7 @@ import { ROOM_HEADER } from '../core/access/room.ts';
 import { GUEST_HEADER } from '../core/guests/admission.ts';
 import { ACTOR_HEADER, EXTERNAL_ID_RE, QM_AUDIENCE_HEADER } from '../core/access/actor-model.ts';
 import { parseAgentLabel, AGENT_LABEL_HEADER, END_USER_HEADER } from '../core/persistence/attribution.ts';
+import { CARRIER_RUN_ID_HEADER, parseCarrierRunId, withCarrierRunId } from '../core/executor/external/audit.ts';
 import { qmMemoryToolResult } from '../core/ops/qm-memory.ts';
 
 const actorResourceRefusal = () => new McpError(ErrorCode.InvalidRequest,
@@ -99,6 +100,8 @@ interface McpRequestState {
   agentLabel: string | undefined;
   /** The raw X-Gbrain-End-User header; dispatch honours it only for a declare_end_user credential. */
   endUserHeader: string | undefined;
+  /** X-Carrier-Run-Id (external executor): recorded in the audit params, never authority. */
+  carrierRunId?: string;
   scopedGrant?: ScopedGrantContext;
 }
 
@@ -233,7 +236,7 @@ export function mountMcp(app: Express, ctx: ServeHttpContext): void {
     const legacyBridgeCatalog = isLegacyBridgeCatalogClient(clientHeader);
     const state: McpRequestState = { authInfo, agentName, startTime, mcpOperations, surface, surfaceCeiling, surfaceAllowedOps, resultRows, thinClient, legacyBridgeCatalog,
       onBehalfOfHeader: req.get(ON_BEHALF_OF_HEADER), roomHeader: req.get(ROOM_HEADER), guestHeader: req.get(GUEST_HEADER), actorHeader: req.get(ACTOR_HEADER), audienceHeader: req.get(QM_AUDIENCE_HEADER),
-      userAgent: req.get('user-agent'), agentLabel: parseAgentLabel(req.get(AGENT_LABEL_HEADER)), endUserHeader: req.get(END_USER_HEADER), ...(scopedGrant ? { scopedGrant } : {}) };
+      userAgent: req.get('user-agent'), agentLabel: parseAgentLabel(req.get(AGENT_LABEL_HEADER)), endUserHeader: req.get(END_USER_HEADER), carrierRunId: parseCarrierRunId(req.get(CARRIER_RUN_ID_HEADER)), ...(scopedGrant ? { scopedGrant } : {}) };
     const server = createMcpRequestServer(ctx, state, writeback, writeback?.enabled ? await engine.getConfig(OWNER_MEMBER_KEY).catch(() => null) : null);
     await serveMcpRequest(server, req, res, scopedGrant);
   }
@@ -506,9 +509,9 @@ async function callMcpTool(ctx: ServeHttpContext, state: McpRequestState, reques
   const safeParamsSummary = summarizeMcpParams(name, params);
   // Wakeshift's session_key is a conversation credential: never logged, even under --log-full-params.
   const fullParams = params && typeof params === 'object' && 'session_key' in params ? { ...params, session_key: '[redacted]' } : params;
-  const logParamsObj: unknown = logFullParams
+  const logParamsObj: unknown = withCarrierRunId(logFullParams
     ? (fullParams || null)
-    : (safeParamsSummary || null);
+    : (safeParamsSummary || null), state.carrierRunId);
   const broadcastParams = logFullParams ? (fullParams || {}) : safeParamsSummary;
 
   // v0.31 (D12 / eE1): refactor the inlined op.handler call to go through

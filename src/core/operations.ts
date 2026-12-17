@@ -96,6 +96,7 @@ import { usageOperations } from './ops/usage.ts';
 import { filesOperations } from './ops/files.ts';
 import { fileTransferOperations } from './ops/file-transfer.ts';
 import { jobsOperations } from './ops/jobs.ts';
+import { executorOperations } from './ops/executor.ts';
 import { orphansOperations } from './ops/orphans.ts';
 import { graphRankOperations } from './ops/graph-rank.ts';
 import { calibrationOperations } from './ops/calibration.ts';
@@ -203,7 +204,7 @@ export const operations: Operation[] = [
   // Jobs (Minions: submit_job, get_job, list_jobs, cancel_job, retry_job,
   // get_job_progress, pause_job, resume_job, replay_job, send_job_message)
   // + v0.38 Slice 3 agent lane (submit_agent, get_agent_job) — ops/jobs.ts; Wakeshift watches (watch_job, watch_write_request, watch_cron, list_watches, unwatch, accept_wakeshift_terms) — ops/wakeshift.ts
-  ...jobsOperations, ...wakeshiftOperations,
+  ...jobsOperations, ...wakeshiftOperations, ...executorOperations, // external executor (airteam) — ops/executor.ts
   // Orphans (find_orphans) — ops/orphans.ts; rank_entities — ops/graph-rank.ts
   ...orphansOperations, ...graphRankOperations,
   // v0.36.1.0 (T7) — Hindsight calibration wave (get_calibration_profile) —
