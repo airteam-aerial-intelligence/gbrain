@@ -11,7 +11,7 @@ import { JOBS_EXECUTOR_KEY } from '../src/core/executor/config.ts';
 import { jobExecutorFor, recurringSchedulerFor, workSignalFor } from '../src/core/executor/registry.ts';
 import { listOutboxEvents, pruneOutbox, recordOutboxEvent, OUTBOX_SETTLE_MS } from '../src/core/executor/external/outbox.ts';
 import { buildWakeRequest, maybeSendWake, resolveSecretRef, validateWakeUrl, _resetWakeClockForTests, WAKE_SECRET_REF_KEY, WAKE_URL_KEY } from '../src/core/executor/external/wake.ts';
-import { maintenanceBusy, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
+import { maintenanceBusy, phaseHitDeadline, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
 import { AGENTIC_PHASES, validatePagesResult } from '../src/core/executor/external/agentic-phases.ts';
 import { parseCarrierRunId, withCarrierRunId } from '../src/core/executor/external/audit.ts';
 import { resolveGrantProfile } from '../src/core/grants/profiles.ts';
@@ -159,6 +159,28 @@ describe('maintenance operations', () => {
   test('stats are read from a phase result best-effort', () => {
     expect(statsFromPhase({ phase: 'embed', status: 'ok', duration_ms: 1, summary: '', details: { embedded: 4, skipped: 1, cost_usd: 0.25 } } as any))
       .toEqual({ processed: 0, written: 4, skipped: 1, errors: 0, spent_usd: 0.25 });
+  });
+});
+
+describe('maintenance slice completion', () => {
+  const r = (details: Record<string, unknown>, summary = '') => ({ phase: 'grade_takes', status: 'ok', duration_ms: 1, summary, details } as any);
+
+  test('false stop flags and budget config keys do not keep a phase unfinished', () => {
+    expect(phaseHitDeadline(r({ deadline_hit: false, budget_exhausted: false, time_budget_ms: 300000 }))).toBe(false);
+    expect(phaseHitDeadline(r({ graded: 0 }, 'grade_takes: nothing to grade (time budget 5 min)'))).toBe(false);
+    expect(phaseHitDeadline(null)).toBe(false);
+  });
+
+  test('a spent cost budget ends the phase instead of asking for another slice', () => {
+    expect(phaseHitDeadline(r({ budget_exhausted: true }))).toBe(false);
+  });
+
+  test('a real deadline asks for another slice', () => {
+    expect(phaseHitDeadline(r({ deadline_hit: true }))).toBe(true);
+    expect(phaseHitDeadline(r({ skipped_by_brain_wide_walltime: true }))).toBe(true);
+    expect(phaseHitDeadline(r({ stopped_reason: 'time_budget' }))).toBe(true);
+    expect(phaseHitDeadline(r({ reason: 'deadline' }))).toBe(true);
+    expect(phaseHitDeadline(r({ stopped_reason: null }))).toBe(false);
   });
 });
 
