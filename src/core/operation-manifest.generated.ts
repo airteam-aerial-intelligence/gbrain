@@ -5966,14 +5966,12 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
   },
   {
     "name": "list_maintenance_phases",
-    "description": "Maintenance phases an external executor can run: kind inline (run_maintenance) or agentic (plan_maintenance + submit_maintenance_result), whether a phase needs a source, and whether it spends on a model.",
+    "description": "Maintenance phases an external executor can run: kind inline (run in bounded slices) or agentic (planned items an agent completes and submits back), whether a phase needs a source, and whether it spends on a model.",
     "params": {},
     "mutating": false,
     "idempotent": true,
     "scope": "read",
-    "outputRedaction": {
-      "exempt": "static phase catalogue, no stored text"
-    },
+    "outputRedaction": "no_stored_text",
     "area": "jobs",
     "effect": "read",
     "destructive": false
@@ -6015,9 +6013,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "mutating": true,
     "idempotent": true,
     "scope": "executor",
-    "outputRedaction": {
-      "exempt": "counts and phase summaries, no stored text"
-    },
+    "outputRedaction": "no_stored_text",
     "area": "jobs",
     "effect": "brain",
     "destructive": false
@@ -6108,9 +6104,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "mutating": false,
     "idempotent": true,
     "scope": "executor",
-    "outputRedaction": {
-      "exempt": "work-signal metadata (ids, hashes, counts), no stored text"
-    },
+    "outputRedaction": "no_stored_text",
     "area": "jobs",
     "effect": "read",
     "destructive": false

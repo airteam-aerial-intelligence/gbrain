@@ -867,7 +867,7 @@ export function renderHuman(report: StatusReport): string {
   }
 
   if (report.executor) {
-    lines.push(`Executor: ${report.executor.kind} (no local worker, supervisor or autopilot${report.executor.outbox_events !== undefined ? `; ${report.executor.outbox_events} outbox event(s)` : ''}; gbrain doctor --only external_executor)`);
+    lines.push(`Executor: ${report.executor.kind} (no local worker, supervisor or autopilot${report.executor.outbox_events !== undefined ? `; ${report.executor.outbox_events} outbox event(s)` : ''}; see the external_executor doctor check)`);
     lines.push('');
   }
   if (report.memory_proposals?.pending) {

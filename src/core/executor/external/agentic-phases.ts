@@ -16,8 +16,9 @@
  * submitted once. A repeated submit with the same idempotency_key returns the
  * first outcome; a planned item is re-offered until it is submitted.
  */
-import { createHash } from 'node:crypto';
 import type { BrainEngine } from '../../engine.ts';
+import { maintenanceTransaction } from '../../persistence/attribution.ts';
+import { boundedBodyPrefixSql } from '../../page-window/bounded-lead.ts';
 import { opError } from '../../ops/contract.ts';
 import { executeRawJsonb } from '../../sql-query.ts';
 import { validateSlug } from '../../utils.ts';
@@ -92,9 +93,9 @@ async function planPatterns(engine: BrainEngine, sourceId: string, cycleDate: st
   const lookback = Math.max(1, parseInt((await engine.getConfig('dream.patterns.lookback_days')) ?? '30', 10) || 30);
   const minEvidence = Math.max(1, parseInt((await engine.getConfig('dream.patterns.min_evidence')) ?? '3', 10) || 3);
   const rows = await engine.executeRaw<{ id: number | string; slug: string; title: string | null; body: string | null }>(
-    `SELECT id, slug, title, left(compiled_truth, 2000) AS body FROM pages
-      WHERE slug LIKE $1 AND source_id = $2 AND deleted_at IS NULL AND COALESCE(frontmatter->>'visibility','') <> 'private'
-        AND updated_at >= now() - ($3::int * interval '1 day')
+    `SELECT p.id, p.slug, p.title, left(${boundedBodyPrefixSql('p')}, 2000) AS body FROM pages p
+      WHERE p.slug LIKE $1 AND p.source_id = $2 AND p.deleted_at IS NULL AND COALESCE(p.frontmatter->>'visibility','') <> 'private'
+        AND p.updated_at >= now() - ($3::int * interval '1 day')
       ORDER BY updated_at DESC LIMIT 60`, [`${reflections}/%`, sourceId, lookback]);
   if (rows.length < minEvidence) return [];
   return [{
@@ -142,20 +143,20 @@ async function planEnrichThin(engine: BrainEngine, sourceId: string): Promise<Ca
   const rawTypes = await engine.getConfig('cycle.enrich_thin.types');
   // silent-read-ok: a malformed types setting keeps the default person/company list (the config read itself is outside the try)
   try { const t = JSON.parse(rawTypes ?? 'null'); if (Array.isArray(t) && t.length) types = t.map(String); } catch { /* default */ }
-  const rows = await engine.executeRaw<{ id: number | string; slug: string; title: string | null; type: string; body: string | null; inbound: number }>(
-    `SELECT p.id, p.slug, p.title, p.type, p.compiled_truth AS body,
+  const rows = await engine.executeRaw<{ id: number | string; slug: string; title: string | null; type: string; body: string | null; content_hash: string; inbound: number }>(
+    `SELECT p.id, p.slug, p.title, p.type, ${boundedBodyPrefixSql('p')} AS body, p.content_hash,
             (SELECT count(*)::int FROM links l WHERE l.to_page_id = p.id) AS inbound
        FROM pages p
-      WHERE p.source_id = $1 AND p.deleted_at IS NULL AND p.type = ANY($2::text[])
-        AND length(COALESCE(p.compiled_truth, '')) < $3
+      WHERE p.source_id = $1 AND p.deleted_at IS NULL AND p.type = ANY($2::text[]) AND p.content_hash IS NOT NULL
+        AND length(${boundedBodyPrefixSql('p')}) < $3
       ORDER BY inbound DESC, p.updated_at DESC LIMIT 50`, [sourceId, types, DEFAULT_THIN_THRESHOLD]);
   const out: Candidate[] = [];
   for (const r of rows.filter(r => Number(r.inbound) > 0)) {
     const refs = await engine.executeRaw<{ id: number | string; slug: string; excerpt: string }>(
-      `SELECT f.id, f.slug, left(f.compiled_truth, 1500) AS excerpt FROM links l JOIN pages f ON f.id = l.from_page_id
+      `SELECT f.id, f.slug, left(${boundedBodyPrefixSql('f')}, 1500) AS excerpt FROM links l JOIN pages f ON f.id = l.from_page_id
         WHERE l.to_page_id = $1 AND f.deleted_at IS NULL AND COALESCE(f.frontmatter->>'visibility','') <> 'private' LIMIT 8`, [Number(r.id)]);
     out.push({
-      item_id: `enrich:${sourceId}:${r.slug}:${createHash('sha256').update(r.body ?? '').digest('hex').slice(0, 12)}`,
+      item_id: `enrich:${sourceId}:${r.slug}:${r.content_hash.slice(0, 12)}`,
       instructions: `Write a fuller profile of this ${r.type} page from the evidence (pages that mention it) and what the read operations find. `
         + 'Keep every fact that is already on the page, cite where each new fact comes from with [[slug]], and invent nothing. '
         + 'Return result = { "body": "<markdown, the complete new page body>" }, or { "skip": true } when the evidence adds nothing.',
@@ -255,12 +256,12 @@ async function writeDerivedPages(engine: BrainEngine, plan: StoredPlan, phase: s
     : await deriveTrust(engine, plan.taint, { channel: `derive:${phase}`, lowerTo: plan.taint.length ? [] : ['unknown'] });
   const written: string[] = [];
   for (const page of pages) {
-    const ok = await engine.transaction(async tx => {
-      const [prior] = await tx.executeRaw<{ id: number; generated: string | null; item: string | null }>(
-        "SELECT id, frontmatter->>'dream_generated' AS generated, frontmatter->>'maintenance_item' AS item FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL",
+    const ok = await maintenanceTransaction(engine, async tx => {
+      const [prior] = await tx.executeRaw<{ id: number; generated: string | null; item: string | null; body_storage: string | null }>(
+        "SELECT id, frontmatter->>'dream_generated' AS generated, frontmatter->>'maintenance_item' AS item, body_storage FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL",
         [plan.source_id, page.slug]);
-      // Never overwrite a page this pipeline did not write.
-      if (prior && prior.generated !== 'true' && !prior.item) return false;
+      // Never overwrite a page this pipeline did not write, nor a segmented page (this writer is inline-only).
+      if (prior && ((prior.generated !== 'true' && !prior.item) || prior.body_storage === 'segmented')) return false;
       if (prior) await tx.createVersion(page.slug, { sourceId: plan.source_id });
       const saved = await tx.putPage(page.slug, { type: page.type as PageType, title: page.title, compiled_truth: page.body, timeline: '',
         frontmatter: { maintenance_phase: phase, maintenance_item: plan.item_id, written_by: 'external_executor' } }, { sourceId: plan.source_id });
@@ -323,12 +324,11 @@ async function writeEnrich(engine: BrainEngine, plan: StoredPlan, result: unknow
   const { deriveTrust, lowerToDerivedTier, recordTaintEdges } = await import('../../trust/taint.ts');
   const derivation = await deriveTrust(engine, plan.taint, { channel: 'derive:enrich_thin' });
   const body = r.body;
-  const ok = await engine.transaction(async tx => {
-    const [page] = await tx.executeRaw<{ id: number; compiled_truth: string | null; type: string; title: string; frontmatter: Record<string, unknown> | string | null; timeline: string | null }>(
-      'SELECT id, compiled_truth, type, title, frontmatter, timeline FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL', [plan.source_id, slug]);
-    if (!page) return false;
-    const fingerprint = createHash('sha256').update(page.compiled_truth ?? '').digest('hex').slice(0, 12);
-    if (!plan.item_id.endsWith(`:${fingerprint}`)) return false; // the page changed since it was planned
+  const ok = await maintenanceTransaction(engine, async tx => {
+    const [page] = await tx.executeRaw<{ id: number; content_hash: string | null; body_storage: string | null; type: string; title: string; frontmatter: Record<string, unknown> | string | null; timeline: string | null }>(
+      'SELECT id, content_hash, body_storage, type, title, frontmatter, timeline FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL', [plan.source_id, slug]);
+    if (!page?.content_hash || page.body_storage === 'segmented') return false; // inline-only writer
+    if (!plan.item_id.endsWith(`:${page.content_hash.slice(0, 12)}`)) return false; // the page changed since it was planned
     await tx.createVersion(slug, { sourceId: plan.source_id });
     const fm = (typeof page.frontmatter === 'string' ? JSON.parse(page.frontmatter) : page.frontmatter) ?? {};
     const saved = await tx.putPage(slug, { type: page.type as PageType, title: page.title, compiled_truth: body, timeline: page.timeline ?? '',

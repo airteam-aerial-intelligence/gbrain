@@ -37,12 +37,12 @@ function allowedEventSources(ctx: OperationContext): string[] | null {
 
 const list_maintenance_phases: Operation = {
   name: 'list_maintenance_phases',
-  description: 'Maintenance phases an external executor can run: kind inline (run_maintenance) or agentic (plan_maintenance + submit_maintenance_result), whether a phase needs a source, and whether it spends on a model.',
+  description: 'Maintenance phases an external executor can run: kind inline (run in bounded slices) or agentic (planned items an agent completes and submits back), whether a phase needs a source, and whether it spends on a model.',
   params: {},
   mutating: false,
   idempotent: true,
   scope: 'read',
-  outputRedaction: { exempt: 'static phase catalogue, no stored text' },
+  outputRedaction: 'no_stored_text', // static phase catalogue
   handler: async () => {
     const { listMaintenancePhases } = await import('../executor/external/maintenance.ts');
     return { phases: await listMaintenancePhases() };
@@ -64,7 +64,7 @@ const run_maintenance: Operation = {
   mutating: true,
   idempotent: true,
   scope: 'executor',
-  outputRedaction: { exempt: 'counts and phase summaries, no stored text' },
+  outputRedaction: 'no_stored_text', // counts and phase summaries
   handler: async (ctx, p) => {
     const { runMaintenance } = await import('../executor/external/maintenance.ts');
     const sourceId = executorSource(ctx, p.source_id);
@@ -129,7 +129,7 @@ const list_events: Operation = {
   mutating: false,
   idempotent: true,
   scope: 'executor',
-  outputRedaction: { exempt: 'work-signal metadata (ids, hashes, counts), no stored text' },
+  outputRedaction: 'no_stored_text', // work-signal metadata (ids, hashes, counts)
   handler: async (ctx, p) => {
     const { listOutboxEvents, maybePruneOutbox } = await import('../executor/external/outbox.ts');
     await maybePruneOutbox(ctx.engine);

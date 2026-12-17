@@ -100,6 +100,8 @@ describe('operations contract — every op has scope + correct mutability shape'
       'agent',
       // Airteam fork: remote file transfer, granted on its own (admin implies it).
       'files',
+      // Airteam fork: external executor ops (sibling scope; admin does not imply it).
+      'executor',
     ]);
     // Remote-gated exception (#2598, same allowlist as test/oauth.test.ts):
     // `think` is read-scoped for OAuth/MCP because its handler forces
@@ -142,6 +144,8 @@ describe('operations contract — every op has scope + correct mutability shape'
       'agent',
       // Airteam fork: remote file transfer, granted on its own (admin implies it).
       'files',
+      // Airteam fork: external executor ops (sibling scope; admin does not imply it).
+      'executor',
     ]);
     for (const op of operations) {
       expect(

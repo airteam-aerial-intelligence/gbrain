@@ -2221,7 +2221,7 @@ More: [docs/guides/engine-swap.md#refusals](../../docs/guides/engine-swap.md#ref
 
 | Meaning | Why | Next step | Who acts · consent | Verify | Exit | Retryable |
 |---|---|---|---|---|---|---|
-| `jobs.executor` (or GBRAIN_JOBS_EXECUTOR) names an executor this build does not know, so no worker, supervisor or autopilot started. | An unknown executor fails closed: guessing one could run background work twice or not at all. | Set jobs.executor to minions (the default) or a registered executor: gbrain config set jobs.executor minions. | agent | `repeat the read that failed` | 2 | no |
+| `jobs.executor` names an executor this build does not know, so no worker, supervisor or autopilot started. | An unknown executor fails closed: guessing one could run background work twice or not at all. | Set jobs.executor to minions (the default) or a registered executor: gbrain config set jobs.executor minions. | agent | `repeat the read that failed` | 2 | no |
 
 More: [docs/architecture/executor-ports.md#choosing-an-executor](../../docs/architecture/executor-ports.md#choosing-an-executor)
 
