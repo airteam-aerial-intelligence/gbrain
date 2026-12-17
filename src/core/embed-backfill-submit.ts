@@ -160,7 +160,7 @@ export async function submitEmbedBackfill(
     // Executor port: minions queues the backfill job (admission below runs in its insert transaction); an executor
     // without an in-process worker records an embed_backlog signal and the caller's executor runs the embed phase.
     const receipt = await (await workSignalFor(engine)).emit({
-      type: 'embed_backlog', sourceId, payload: { reason: opts.reason ?? null }, idempotencyKey,
+      type: 'embed_backlog', sourceId, payload: { count: 1, reason: opts.reason ?? null }, idempotencyKey,
       job: { name: 'embed-backfill', data: { sourceId, batchSize: 500, reason: opts.reason }, opts: {
       priority: opts.priority ?? 5,
       idempotency_key: idempotencyKey,
