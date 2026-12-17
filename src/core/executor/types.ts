@@ -74,7 +74,8 @@ export type ExecutorComponent = 'worker' | 'supervisor' | 'autopilot';
 export interface ExecutorRefusal {
   code: string;
   message: string;
-  fix: string;
+  /** The command that fixes it, as argv (rendered with shellQuote). */
+  fix: readonly string[];
 }
 
 /**

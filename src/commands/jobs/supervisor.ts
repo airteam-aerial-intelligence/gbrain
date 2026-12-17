@@ -37,7 +37,7 @@ export async function runJobsSupervisor({ args, engine, engineOrNull }: JobsComm
     return;
   }
   // Executor port: an executor that runs jobs elsewhere refuses a supervisor here (minions never does).
-  if (isStartCmd && engineOrNull) await (await import('../../core/executor/start-guard.ts')).exitIfExecutorRefusesStart(engineOrNull, 'supervisor', jsonMode);
+  if (isStartCmd && engineOrNull) await (await import('../executor-start-guard.ts')).exitIfExecutorRefusesStart(engineOrNull, 'supervisor', jsonMode);
 
   // ----- start subcommand (default) -----
   // D2: refusals keep their stderr line; under --json the envelope is the stdout document

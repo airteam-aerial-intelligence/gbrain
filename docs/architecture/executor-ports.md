@@ -18,7 +18,6 @@ changes nothing: every port method is the queue call its caller used to make.
 
 ```bash
 gbrain config set jobs.executor minions   # the default
-GBRAIN_JOBS_EXECUTOR=minions gbrain ...   # env wins over the key
 ```
 
 A value that no registered adapter answers to is refused. Commands that start
@@ -61,9 +60,6 @@ handlers (`synthesize`, `patterns`, `consolidate`, `extract_facts`,
 `resolve_symbol_edges`, `recompute_emotional_weight`) are thin wrappers over it.
 `listPhases()` is the catalogue: scope, whether a phase spends on a model, and
 whether it spawns subagents.
-
-`runHandlerInline(handler, input)` (`src/core/executor/inline-job.ts`) calls any
-built-in handler body with a job context that has no row behind it.
 
 ## What stays on the queue
 

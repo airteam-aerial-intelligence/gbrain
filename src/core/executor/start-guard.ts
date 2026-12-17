@@ -15,15 +15,6 @@ export async function executorStartRefusal(engine: BrainEngine, component: Execu
     return (await recurringSchedulerFor(engine)).refuseStart(component);
   } catch (e) {
     if (!(e instanceof ExecutorConfigError)) throw e;
-    return { code: e.code, message: e.message, fix: `Set a known executor: gbrain config set jobs.executor ${e.known[0] ?? 'minions'}` };
+    return { code: e.code, message: e.message, fix: ['gbrain', 'config', 'set', 'jobs.executor', e.known[0] ?? 'minions'] };
   }
-}
-
-/** CLI form: prints the refusal to stderr and exits 2 when the component may not start. */
-export async function exitIfExecutorRefusesStart(engine: BrainEngine, component: ExecutorComponent, json = false): Promise<void> {
-  const refusal = await executorStartRefusal(engine, component);
-  if (!refusal) return;
-  if (json) console.log(JSON.stringify({ event: 'refused', component, ...refusal }));
-  else console.error(`[${component}] not started: ${refusal.message}\n  fix: ${refusal.fix}`);
-  process.exit(2);
 }

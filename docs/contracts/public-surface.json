@@ -2657,6 +2657,7 @@
     "ingestion.snapshot_subdir",
     "ingestion.zip_max_ratio",
     "integrations.memorable.enabled",
+    "jobs.executor",
     "jobs.remote_max_usd",
     "jobs.remote_protected_allow",
     "learning.note.push",

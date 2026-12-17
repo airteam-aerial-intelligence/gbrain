@@ -54,7 +54,7 @@ export async function runJobsWork({ args, engine, queue }: JobsCommandContext): 
   if (hasFlag(args, '--allow-shell-jobs')) process.env.GBRAIN_ALLOW_SHELL_JOBS = '1';
 
   // Executor port: an executor that runs jobs elsewhere refuses a worker here (minions never does).
-  await (await import('../../core/executor/start-guard.ts')).exitIfExecutorRefusesStart(engine, 'worker');
+  await (await import('../executor-start-guard.ts')).exitIfExecutorRefusesStart(engine, 'worker');
 
   const queueName = parseFlag(args, '--queue') ?? 'default';
   if (engine.kind === 'pglite') {

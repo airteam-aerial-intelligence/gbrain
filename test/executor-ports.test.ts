@@ -8,12 +8,14 @@ import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { MinionQueue } from '../src/core/minions/queue.ts';
 import { operationsByName } from '../src/core/operations.ts';
+import { ExecutorConfigError, JOBS_EXECUTOR_KEY, readConfiguredExecutorKind } from '../src/core/executor/config.ts';
+import { MinionsJobExecutor } from '../src/core/executor/minions.ts';
+import { isKnownPhase, listPhases, phaseInfo } from '../src/core/executor/phases.ts';
+import type { ExecutorJob } from '../src/core/executor/types.ts';
 import {
-  ExecutorConfigError, JOBS_EXECUTOR_KEY, MinionsJobExecutor, jobExecutorFor, readConfiguredExecutorKind,
-  recurringSchedulerFor, registerExecutorAdapter, resolveExecutorAdapter, workSignalFor, inlineJobContext, runHandlerInline,
-  isKnownPhase, listPhases, phaseInfo, type ExecutorAdapter, type ExecutorJob,
-} from '../src/core/executor/index.ts';
-import { _resetExecutorAdaptersForTests } from '../src/core/executor/registry.ts';
+  _resetExecutorAdaptersForTests, jobExecutorFor, recurringSchedulerFor, registerExecutorAdapter, resolveExecutorAdapter, workSignalFor,
+  type ExecutorAdapter,
+} from '../src/core/executor/registry.ts';
 import { executorStartRefusal } from '../src/core/executor/start-guard.ts';
 
 let engine: PGLiteEngine;
@@ -45,11 +47,11 @@ describe('jobs.executor resolution', () => {
     expect(refusal?.code).toBe('executor_config_invalid');
   });
 
-  test('the env override wins over the DB key', async () => {
-    await engine.setConfig(JOBS_EXECUTOR_KEY, 'nope');
-    process.env.GBRAIN_JOBS_EXECUTOR = ' Minions ';
-    try { expect(await readConfiguredExecutorKind(engine)).toBe('minions'); }
-    finally { delete process.env.GBRAIN_JOBS_EXECUTOR; }
+  test('the key is trimmed and lowercased, and a failed config read is an error, not a minions fallback', async () => {
+    await engine.setConfig(JOBS_EXECUTOR_KEY, ' Minions ');
+    expect(await readConfiguredExecutorKind(engine)).toBe('minions');
+    const broken = { getConfig: async () => { throw new Error('config unreadable'); } };
+    await expect(readConfiguredExecutorKind(broken)).rejects.toThrow('config unreadable');
   });
 
   test('a registered adapter is selected by the key, and minions cannot be replaced', async () => {
@@ -58,7 +60,7 @@ describe('jobs.executor resolution', () => {
       kind: 'fake',
       jobExecutor: (e) => ({ ...new MinionsJobExecutor(e), kind: 'fake', submit: async (name: string) => { submitted.push(name); return { id: -1 } as ExecutorJob; } }) as any,
       workSignal: () => ({ kind: 'fake', emit: async (s) => ({ kind: 'event', eventId: 7, cursor: '7', idempotencyKey: s.idempotencyKey ?? '', duplicate: false }) }),
-      recurringScheduler: () => ({ kind: 'fake', refuseStart: (c) => ({ code: 'fake_refuses', message: `no ${c}`, fix: 'none' }) }),
+      recurringScheduler: () => ({ kind: 'fake', refuseStart: (c) => ({ code: 'fake_refuses', message: `no ${c}`, fix: ['none'] }) }),
     };
     registerExecutorAdapter(fake);
     expect(() => registerExecutorAdapter({ ...fake, kind: 'minions' })).toThrow();
@@ -139,20 +141,5 @@ describe('phases and inline jobs', () => {
     expect(phaseInfo('synthesize')).toMatchObject({ spends_llm: true, spawns_subagents: true, scope: 'mixed' });
     expect(phaseInfo('lint')).toMatchObject({ spends_llm: false, spawns_subagents: false, scope: 'source' });
     expect(isKnownPhase('nope')).toBe(false);
-  });
-
-  test('runHandlerInline gives a handler a job context with no row behind it', async () => {
-    const ac = new AbortController();
-    const progress: unknown[] = [];
-    const out = await runHandlerInline(async (job) => {
-      await job.updateProgress({ n: 1 });
-      expect(await job.isActive()).toBe(true);
-      expect(await job.readInbox()).toEqual([]);
-      return { id: job.id, name: job.name, data: job.data, key: job.idempotency_key };
-    }, { name: 'x', data: { y: 2 }, signal: ac.signal, idempotencyKey: 'k', onProgress: p => progress.push(p) });
-    expect(out).toEqual({ id: 0, name: 'x', data: { y: 2 }, key: 'k' });
-    expect(progress).toEqual([{ n: 1 }]);
-    ac.abort();
-    expect(await inlineJobContext({ name: 'x', data: {}, signal: ac.signal }).isActive()).toBe(false);
   });
 });
