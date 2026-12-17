@@ -146,6 +146,8 @@ const SWEEP: Record<string, Row> = {
   initiative_status: { args: { slug: 'initiatives/sweep' } },
   takes_proposals_list: { args: {} },
   takes_proposal_get: { args: { id: 1 } },
+  list_maintenance_phases: { args: {} },
+  plan_maintenance: { skip: 'executor-scope op (source-bound external executor grant); agentic plans are exercised by test/external-executor.test.ts' },
   synthesize: { skip: 'LLM-backed; keyless test env returns no composition. Wrapper coverage is the registration test below.' },
   list_pages: { args: { limit: 100 } },
   find_pages: { args: { pattern: '*', limit: 100 } },

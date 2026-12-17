@@ -104,6 +104,7 @@ import { transcriptArchiveEntry } from './checks/transcript-archive.ts';
 import { brainAudienceEntry } from './checks/brain-audience.ts';
 import { factsPagesEntry } from './checks/facts-pages.ts';
 import { embedBackfillStalledEntry } from './checks/embed-backfill-stalled.ts';
+import { externalExecutorEntry } from './checks/external-executor.ts';
 import { contentDriftSweepEntry } from './checks/content-drift-sweep.ts';
 import { connectorAccountMismatchEntry } from './checks/connector-account-mismatch.ts';
 import { ownerIdentityEntry } from './checks/owner-identity.ts';
@@ -348,6 +349,7 @@ export const DOCTOR_CHECK_REGISTRY: readonly DoctorEntry[] = [
   brainAudienceEntry,
   transcriptArchiveEntry,
   embedBackfillStalledEntry,
+  externalExecutorEntry, // airteam: jobs.executor = external (outbox, queued captures)
   contentDriftSweepEntry,
   connectorAccountMismatchEntry,
   legacyJobAuthorityEntry,

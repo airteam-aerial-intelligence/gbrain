@@ -116,6 +116,7 @@ const CLASSIFIED: Record<string, Args | { skip: string }> = {
   find_trajectory: { entity_slug: GUEST },
   find_conflicts: { slug: GUEST, source_id: SRC },
   entity_timeline: { slug: GUEST, source_id: SRC },
+  plan_maintenance: { skip: 'executor-scope op (the external executor grant, source-bound); its plan carries evidence for an agentic phase and is never served to guest or audience callers' },
   policy_check: { skip: 'answers from the owner-approved agent policy in the default source only; no guest-source text reaches it' },
   agent_policy: { skip: 'returns the owner-approved agent policy rules from the default source only; no guest-source text reaches it' },
   policy_snapshot: { skip: 'returns the served policy snapshot (owner-approved rules, enforcement mode and tool map) projected to the caller\'s scopes; no page text from any source' },

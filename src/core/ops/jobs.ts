@@ -261,6 +261,7 @@ const submit_job: Operation = {
 
     // Executor port (src/core/executor): the configured executor takes the job; minions (default) is MinionQueue.add.
     const queue = await (await import('../executor/registry.ts')).jobExecutorFor(ctx.engine);
+    if (queue.kind === 'external') await (await import('../executor/external/adapter.ts')).assertJobsNotExternal(ctx.engine, 'submit_job');
     // Trusted flag fires ONLY for an explicit local CLI submission of a protected
     // name. Strict `=== false` so an untyped/cast context can't escalate.
     const trusted = remoteSubmission
@@ -443,6 +444,7 @@ const submit_agent: Operation = {
   mutating: true,
   scope: 'agent',
   handler: async (ctx, p) => {
+    await (await import('../executor/external/adapter.ts')).assertJobsNotExternal(ctx.engine, 'submit_agent');
     // Remote-callable but only when the OAuth client has scope=agent AND
     // a binding row. Local CLI callers (ctx.remote === false) skip the
     // binding check — `gbrain agent run` already runs through subagent.ts
@@ -846,6 +848,7 @@ const retry_job: Operation = {
   mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
+    await (await import('../executor/external/adapter.ts')).assertJobsNotExternal(ctx.engine, 'retry_job');
     if (ctx.dryRun) return { dry_run: true, action: 'retry_job', id: p.id };
     const owner = agentOwnerFence(ctx, 'retry_job');
     if (owner !== null) await assertJobOwned(ctx, p.id as number, owner);
@@ -916,6 +919,7 @@ const resume_job: Operation = {
   mutating: true,
   scope: 'admin',
   handler: async (ctx, p) => {
+    await (await import('../executor/external/adapter.ts')).assertJobsNotExternal(ctx.engine, 'resume_job');
     if (ctx.dryRun) return { dry_run: true, action: 'resume_job', id: p.id };
     const owner = agentOwnerFence(ctx, 'resume_job');
     if (owner !== null) await assertJobOwned(ctx, p.id as number, owner);
@@ -942,6 +946,7 @@ const replay_job: Operation = {
   scope: 'admin',
   mutating: true,
   handler: async (ctx, p) => {
+    await (await import('../executor/external/adapter.ts')).assertJobsNotExternal(ctx.engine, 'replay_job');
     if (ctx.dryRun) return { dry_run: true, action: 'replay_job', id: p.id };
     const owner = agentOwnerFence(ctx, 'replay_job');
     if (owner !== null) await assertJobOwned(ctx, p.id as number, owner);

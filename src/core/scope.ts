@@ -22,7 +22,7 @@
  * vs user-account-mgmt — neither implies the other).
  */
 
-export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm' | 'files' | 'declare_end_user' | 'known_names';
+export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm' | 'files' | 'declare_end_user' | 'known_names' | 'executor';
 
 export const ALLOWED_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
   'read',
@@ -38,6 +38,7 @@ export const ALLOWED_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
   'files',
   'declare_end_user',
   'known_names',
+  'executor',
 ]);
 
 /**
@@ -48,6 +49,7 @@ export const ALLOWED_SCOPES_LIST: ReadonlyArray<Scope> = Object.freeze([
   'admin',
   'agent',
   'declare_end_user',
+  'executor',
   'files',
   'known_names',
   'memory_confirm',
@@ -183,6 +185,9 @@ const IMPLIES: Record<Scope, ReadonlySet<Scope>> = {
   // Attribution only, never access. A sibling: admin does not imply it, so only a credential granted it may declare.
   declare_end_user: new Set(['declare_end_user']),
   known_names: new Set(['known_names']),
+  // External executor (jobs.executor = external): run_maintenance, plan/submit_maintenance_result, list_events. A sibling:
+  // admin does not imply it, so only a credential granted it (grant profile `executor`) drives brain maintenance.
+  executor: new Set(['executor']),
 };
 
 /**
