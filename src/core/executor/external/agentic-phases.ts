@@ -139,7 +139,9 @@ async function planEnrichThin(engine: BrainEngine, sourceId: string): Promise<Ca
   if ((await engine.getConfig('cycle.enrich_thin.enabled')) !== 'true') return [];
   const { DEFAULT_THIN_THRESHOLD } = await import('../../enrich/thin.ts');
   let types = ['person', 'company'];
-  try { const t = JSON.parse((await engine.getConfig('cycle.enrich_thin.types')) ?? 'null'); if (Array.isArray(t) && t.length) types = t.map(String); } catch { /* default */ }
+  const rawTypes = await engine.getConfig('cycle.enrich_thin.types');
+  // silent-read-ok: a malformed types setting keeps the default person/company list (the config read itself is outside the try)
+  try { const t = JSON.parse(rawTypes ?? 'null'); if (Array.isArray(t) && t.length) types = t.map(String); } catch { /* default */ }
   const rows = await engine.executeRaw<{ id: number | string; slug: string; title: string | null; type: string; body: string | null; inbound: number }>(
     `SELECT p.id, p.slug, p.title, p.type, p.compiled_truth AS body,
             (SELECT count(*)::int FROM links l WHERE l.to_page_id = p.id) AS inbound

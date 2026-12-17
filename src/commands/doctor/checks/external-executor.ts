@@ -6,6 +6,8 @@
  */
 import type { BrainEngine } from '../../../core/engine.ts';
 import type { Check } from '../../doctor.ts';
+import { rethrowCapabilityRefusal } from '../../../core/engine-capability-refusal.ts';
+import { checkError } from '../check-fix.ts';
 import { connectedEngine, type DoctorContext, type DoctorEntry } from '../context.ts';
 
 const DOCS = 'docs/guides/external-executor.md';
@@ -30,8 +32,8 @@ export async function externalExecutorCheck(engine: BrainEngine): Promise<Check>
     return { name: 'external_executor', status: 'ok', details,
       message: `jobs.executor is external: no worker, supervisor or autopilot runs here; ${events.n} outbox event(s) retained, ${captures.n} capture(s) queued, wake push ${details.wake_push}.` };
   } catch (error) {
-    return { name: 'external_executor', status: 'warn', message: `The executor setting could not be read: ${error instanceof Error ? error.message : String(error)}.`,
-      details: { health: 'unknown' }, fix_unavailable_reason: 'check_errored' };
+    rethrowCapabilityRefusal(error);
+    return checkError('external_executor', 'read the executor state', error);
   }
 }
 

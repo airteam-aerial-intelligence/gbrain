@@ -7,7 +7,8 @@ import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test
 import { createHmac } from 'node:crypto';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operationsByName } from '../src/core/operations.ts';
-import { JOBS_EXECUTOR_KEY, jobExecutorFor, recurringSchedulerFor, workSignalFor } from '../src/core/executor/index.ts';
+import { JOBS_EXECUTOR_KEY } from '../src/core/executor/config.ts';
+import { jobExecutorFor, recurringSchedulerFor, workSignalFor } from '../src/core/executor/registry.ts';
 import { listOutboxEvents, pruneOutbox, recordOutboxEvent, OUTBOX_SETTLE_MS } from '../src/core/executor/external/outbox.ts';
 import { buildWakeRequest, maybeSendWake, resolveSecretRef, validateWakeUrl, _resetWakeClockForTests, WAKE_SECRET_REF_KEY, WAKE_URL_KEY } from '../src/core/executor/external/wake.ts';
 import { maintenanceBusy, statsFromPhase } from '../src/core/executor/external/maintenance.ts';

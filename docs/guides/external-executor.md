@@ -18,7 +18,7 @@ default; nothing below applies until `jobs.executor` is `external`.
 ## Switching
 
 ```bash
-gbrain config set jobs.executor external      # or GBRAIN_JOBS_EXECUTOR=external
+gbrain config set jobs.executor external
 gbrain config set jobs.executor minions       # back to the built-in queue
 ```
 

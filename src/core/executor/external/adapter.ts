@@ -72,8 +72,8 @@ export class ExternalRecurringScheduler implements RecurringScheduler {
   refuseStart(component: ExecutorComponent): ExecutorRefusal {
     return {
       code: 'executor_external',
-      message: `jobs.executor is external: the external executor (carrier) runs this brain's ${component === 'autopilot' ? 'schedules' : 'jobs'}, so no ${component} starts here.`,
-      fix: `${EXTERNAL_FIX_TEXT}; to run Minions here again: gbrain config set jobs.executor minions`,
+      message: `jobs.executor is external: the external executor (carrier) runs this brain's ${component === 'autopilot' ? 'schedules' : 'jobs'}, so no ${component} starts here (${EXTERNAL_FIX_TEXT}). The fix switches this brain back to Minions.`,
+      fix: ['gbrain', 'config', 'set', 'jobs.executor', 'minions'],
     };
   }
 }

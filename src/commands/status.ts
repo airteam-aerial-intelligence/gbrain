@@ -37,6 +37,7 @@
  */
 
 import type { BrainEngine } from '../core/engine.ts';
+import { rethrowCapabilityRefusal } from '../core/engine-capability-refusal.ts';
 import { existsSync, readFileSync } from 'node:fs';
 import { gbrainPath, loadConfig, isThinClient } from '../core/config.ts';
 import { callRemoteTool, unpackToolResult } from '../core/mcp-client.ts';
@@ -607,6 +608,7 @@ async function buildLocalReport(
       const kind = await (await import('../core/executor/config.ts')).readConfiguredExecutorKind(engine);
       if (kind !== 'minions') report.executor = { kind, ...(kind === 'external' ? { outbox_events: Number((await engine.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM gbrain_events', []))[0]?.n ?? 0) } : {}) };
     } catch (err) {
+      rethrowCapabilityRefusal(err);
       warnings.push(`executor read failed: ${(err as Error).message}`);
     }
   }

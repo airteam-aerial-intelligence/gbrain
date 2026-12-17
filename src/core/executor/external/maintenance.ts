@@ -17,6 +17,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../../engine.ts';
+import { rethrowCapabilityRefusal } from '../../engine-capability-refusal.ts';
 import { opError } from '../../ops/contract.ts';
 import { executeRawJsonb } from '../../sql-query.ts';
 import type { PhaseResult } from '../../cycle.ts';
@@ -120,8 +121,9 @@ async function lockRetryAfter(engine: BrainEngine): Promise<{ ms: number; holder
          FROM gbrain_cycle_locks WHERE ttl_expires_at > now() ORDER BY ttl_expires_at LIMIT 1`, []);
     if (!rows[0]) return { ms: 15_000 };
     return { ms: Math.min(Number(rows[0].ms), 60_000), holder: `${rows[0].id} on ${rows[0].holder_host ?? 'unknown host'}` };
-  } catch {
-    return { ms: 15_000 };
+  } catch (e) {
+    rethrowCapabilityRefusal(e);
+    return { ms: 15_000 }; // silent-read-ok: the lock row is advisory for retry_after_ms; the busy answer itself already stands
   }
 }
 
