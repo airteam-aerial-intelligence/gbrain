@@ -102,6 +102,22 @@ function pick(details: Record<string, unknown>, keys: string[]): number {
   return 0;
 }
 
+/**
+ * Whether a phase stopped because its time slice ran out, so the executor
+ * should call again with next_cursor. Only a deadline counts: a phase that
+ * spent its cost budget is done for now (calling again would only repeat the
+ * refusal). Reads the phases' stop flags by value, never key names: results
+ * carry `deadline_hit: false`, `budget_exhausted: false` or `time_budget_ms`
+ * on every run, and matching those names made such phases (grade_takes,
+ * calibration_profile, content_repair) look unfinished forever.
+ */
+export function phaseHitDeadline(result: PhaseResult | null): boolean {
+  const d = (result?.details ?? {}) as Record<string, unknown>;
+  if (d.deadline_hit === true || d.skipped_by_brain_wide_walltime === true || d.reason === 'deadline') return true;
+  const reason = typeof d.stopped_reason === 'string' ? d.stopped_reason : '';
+  return /deadline|time_budget|walltime/i.test(reason);
+}
+
 /** Best-effort stats from a phase's free-form details. */
 export function statsFromPhase(result: PhaseResult | null): RunMaintenanceOutput['stats'] & { spent_usd: number } {
   const d = (result?.details ?? {}) as Record<string, unknown>;
@@ -169,8 +185,7 @@ async function runCyclePhaseSlice(engine: BrainEngine, phase: string,
     throw maintenanceBusy(ms, holder);
   }
   const { spent_usd, ...stats } = statsFromPhase(outcome.result);
-  const stoppedEarly = ctx.signal.aborted || Date.now() >= ctx.deadlineAtMs
-    || /deadline|budget_exhausted|time_budget|walltime/i.test(`${outcome.result?.summary ?? ''} ${JSON.stringify(outcome.result?.details ?? {}).slice(0, 4000)}`);
+  const stoppedEarly = ctx.signal.aborted || Date.now() >= ctx.deadlineAtMs || phaseHitDeadline(outcome.result);
   return {
     done: !stoppedEarly || outcome.status === 'clean',
     stats,
