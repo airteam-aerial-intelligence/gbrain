@@ -49,7 +49,7 @@ import { embeddingsDisabled } from './embedding-disabled.ts';
 import { opError } from './ops/contract.ts';
 import { readFix } from './ops/op-fix.ts';
 import { embedBackfillWorkerSurface } from './minions/embed-backfill-admission.ts';
-import { MinionQueue } from './minions/queue.ts';
+import { workSignalFor } from './executor/registry.ts';
 import { EMBED_BACKFILL_STALL_LIMIT, readEmbedBackfillBlockers, readEmbedBackfillStall } from './embed-backfill-stall.ts';
 import { parseUsdLimit, resolveSpendPosture, type SpendPosture } from './spend-posture.ts';
 
@@ -68,6 +68,8 @@ export type SubmitEmbedBackfillResult =
   /** #6803: the last EMBED_BACKFILL_STALL_LIMIT backfills failed identically with nothing embedded, and nothing has changed since. */
   | { status: 'stalled'; failures: number; remaining: number; blocked: number; lastFailedAt: string }
   | { status: 'no_worker_surface'; engineKind: 'pglite' | 'rust' | 'unknown' }
+  /** An executor without an in-process worker recorded an `embed_backlog` work signal instead of queueing a job. */
+  | { status: 'signalled'; eventId: number; duplicate: boolean }
   /** The brain is keyless by choice: nothing to embed. `notice` is set only the first time for this brain state. */
   | { status: 'embedding_disabled'; notice: Notice | null };
 
@@ -152,15 +154,18 @@ export async function submitEmbedBackfill(
     { docs: 'docs/guides/company-brain-ingestion.md#what-stays-opt-in',
       fix: readFix(`Shows source ${sourceId}'s profile and import state, read-only.`, { argv: ['gbrain', 'sources', 'status', sourceId, '--json'] }) });
 
-  const queue = new MinionQueue(engine);
   let bypassed: number | undefined;
   try {
     const idempotencyKey = `embed-backfill:${sourceId}:${bucketize(opts.nowMs ?? Date.now(), 5 * 60_000)}`;
-    const job = await queue.add('embed-backfill', { sourceId, batchSize: 500, reason: opts.reason }, {
+    // Executor port: minions queues the backfill job (admission below runs in its insert transaction); an executor
+    // without an in-process worker records an embed_backlog signal and the caller's executor runs the embed phase.
+    const receipt = await (await workSignalFor(engine)).emit({
+      type: 'embed_backlog', sourceId, payload: { reason: opts.reason ?? null }, idempotencyKey,
+      job: { name: 'embed-backfill', data: { sourceId, batchSize: 500, reason: opts.reason }, opts: {
       priority: opts.priority ?? 5,
       idempotency_key: idempotencyKey,
       maxWaiting: 1,
-    }, {
+    }, trusted: {
       admitInTransaction: (db, spec, policy) => db.transaction(async tx => {
         await tx.executeRaw(EMBED_BACKFILL_ADVISORY_LOCK_SQL, [sourceId]);
         const gate = await checkBackfillAdmission(tx, sourceId, opts);
@@ -171,7 +176,9 @@ export async function submitEmbedBackfill(
         }
         return admitJob(tx, spec, policy);
       }),
-    });
+    } } });
+    if (receipt.kind === 'event') return { status: 'signalled', eventId: receipt.eventId, duplicate: receipt.duplicate };
+    const job = receipt.job;
     return bypassed !== undefined
       ? { status: 'submitted', jobId: job.id, spendCapBypassed: true, spend24hUsd: bypassed }
       : { status: 'submitted', jobId: job.id, spendCapBypassed: false };

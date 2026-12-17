@@ -99,7 +99,7 @@ export interface IngestionDaemonOpts {
    *  wrapper so messages carry the source id. */
   logger: Logger;
   /** Where events go after validation + dedup + rate-limit. Production
-   *  wires this to MinionQueue.add('ingest_capture', ...). */
+   *  wires this to makeIngestCaptureDispatcher (work-signal-dispatcher.ts). */
   dispatch: IngestionDispatcher;
   /** Per-source rate limit override. */
   rateLimit?: Partial<RateLimitConfig>;

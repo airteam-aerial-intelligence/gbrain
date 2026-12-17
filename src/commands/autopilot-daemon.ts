@@ -118,6 +118,8 @@ export async function runAutopilotDaemon(engine: BrainEngine, args: string[]): P
     console.error('No repo path. Use --repo or run gbrain sync --repo first.');
     process.exit(1);
   }
+  // Executor port: an executor that schedules recurring work elsewhere refuses the daemon (minions never does).
+  await (await import('../core/executor/start-guard.ts')).exitIfExecutorRefusesStart(engine, 'autopilot', jsonMode);
 
   // Lock file to prevent concurrent instances (#14).
   // v0.37.7.0 #1226: route through gbrainPath() so the lockfile lives

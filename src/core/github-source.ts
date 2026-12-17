@@ -1487,6 +1487,8 @@ async function runExtractAndEmbed(
         process.stderr.write(`[github] large sync (${totalChanges} pages); embed-backfill not queued (${sub.status}) — ${drainHint}\n`);
       } else if (sub.status === 'embedding_disabled') {
         process.stderr.write(`[github] large sync (${totalChanges} pages); embed-backfill not queued: embedding is disabled on this brain (keyless by choice)\n`);
+      } else if (sub.status === 'signalled') {
+        process.stderr.write(`[github] large sync (${totalChanges} pages); embeds deferred: the external executor was signalled (event ${sub.eventId})\n`);
       } else { sub satisfies never; }
     } catch (err) {
       process.stderr.write(`[github] embed-backfill submission failed: ${err instanceof Error ? err.message : String(err)} — ${drainHint}\n`);
