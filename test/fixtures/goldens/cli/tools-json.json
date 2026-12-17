@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 383202,
-    "stdoutSha256": "71d6e1050dc96115aaf808f9e38705d66bffdb4ca62c2d82ee7dd824cc2af37b",
+    "stdoutBytes": 383213,
+    "stdoutSha256": "12cdf79c60ae81e059bf2e4a6f70f4e571485b1ca9c5fc4047d50bb2f1faf7ec",
     "toolNames": [
       "remember",
       "entity",
@@ -6584,7 +6584,7 @@
         "scope": "write"
       },
       {
-        "description": "Maintenance phases an external executor can run: kind inline (run_maintenance) or agentic (plan_maintenance + submit_maintenance_result), whether a phase needs a source, and whether it spends on a model.",
+        "description": "Maintenance phases an external executor can run: kind inline (run in bounded slices) or agentic (planned items an agent completes and submits back), whether a phase needs a source, and whether it spends on a model.",
         "idempotent": true,
         "local_only": false,
         "mutating": false,

@@ -117,6 +117,9 @@ gbrain validates every result before writing it:
 - Every write carries the derived-write trust of the rows the item's context
   exposed: an agent-written tier, lowered to the least trusted input. It also
   records taint edges to those rows, and the previous page is versioned.
+- Every page passes the page write gate at that tier before anything is
+  written; a quarantine or reject verdict refuses the whole submission with
+  `write_gate_rejected`. A segmented page is never rewritten.
 - Each item is accepted once. The same `idempotency_key` returns the first
   outcome; a different key gets `accepted: false` with reason
   `already_submitted`.

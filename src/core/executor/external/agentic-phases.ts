@@ -19,6 +19,9 @@
 import type { BrainEngine } from '../../engine.ts';
 import { maintenanceTransaction } from '../../persistence/attribution.ts';
 import { boundedBodyPrefixSql } from '../../page-window/bounded-lead.ts';
+import { assessPageForGate, DEFAULT_WRITE_GATE_CONFIG, writeGateApplies, writeGateRejectedError } from '../../write-gate.ts';
+import { gateInput } from '../../trust/gate-outcomes.ts';
+import type { WriteTrust } from '../../trust/tier.ts';
 import { opError } from '../../ops/contract.ts';
 import { executeRawJsonb } from '../../sql-query.ts';
 import { validateSlug } from '../../utils.ts';
@@ -247,6 +250,18 @@ export function validatePagesResult(result: unknown, prefixes: string[]): Result
   });
 }
 
+/**
+ * The page write gate at the derived tier, before anything is written: an
+ * executor's agent output is agent-written content, so a gate verdict other
+ * than allow or flag refuses the whole submission.
+ */
+async function gateDerivedPage(engine: BrainEngine, trust: WriteTrust, page: { title: string; compiled_truth: string; timeline?: string | null; frontmatter?: Record<string, unknown> | null }): Promise<void> {
+  const cfg = (await (await import('../../import-screen.ts')).loadImportSanityConfig(engine)).writeGate ?? DEFAULT_WRITE_GATE_CONFIG;
+  if (!writeGateApplies(trust.tier, cfg)) return;
+  const gate = assessPageForGate(page, gateInput(trust, null), cfg);
+  if (gate.verdict !== 'allow' && gate.verdict !== 'flag') throw writeGateRejectedError(gate);
+}
+
 async function writeDerivedPages(engine: BrainEngine, plan: StoredPlan, phase: string, pages: ResultPage[]): Promise<string[]> {
   const { deriveTrust, lowerToDerivedTier, recordTaintEdges } = await import('../../trust/taint.ts');
   // The same tiers the Minions pipeline gives these outputs (dream-taint.ts): a transcript's own cap, else the least trusted input row.
@@ -254,6 +269,7 @@ async function writeDerivedPages(engine: BrainEngine, plan: StoredPlan, phase: s
     ? await (await import('../../cycle/dream-taint.ts')).transcriptDerivation(engine,
       { filePath: String(plan.meta.raw_source), content: String(plan.context.transcript ?? '') }, (plan.meta.meeting_dir as string | null) ?? null)
     : await deriveTrust(engine, plan.taint, { channel: `derive:${phase}`, lowerTo: plan.taint.length ? [] : ['unknown'] });
+  for (const page of pages) await gateDerivedPage(engine, derivation.trust, { title: page.title, compiled_truth: page.body });
   const written: string[] = [];
   for (const page of pages) {
     const ok = await maintenanceTransaction(engine, async tx => {
@@ -324,6 +340,7 @@ async function writeEnrich(engine: BrainEngine, plan: StoredPlan, result: unknow
   const { deriveTrust, lowerToDerivedTier, recordTaintEdges } = await import('../../trust/taint.ts');
   const derivation = await deriveTrust(engine, plan.taint, { channel: 'derive:enrich_thin' });
   const body = r.body;
+  await gateDerivedPage(engine, derivation.trust, { title: String(plan.context.title ?? slug), compiled_truth: body });
   const ok = await maintenanceTransaction(engine, async tx => {
     const [page] = await tx.executeRaw<{ id: number; content_hash: string | null; body_storage: string | null; type: string; title: string; frontmatter: Record<string, unknown> | string | null; timeline: string | null }>(
       'SELECT id, content_hash, body_storage, type, title, frontmatter, timeline FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL', [plan.source_id, slug]);
