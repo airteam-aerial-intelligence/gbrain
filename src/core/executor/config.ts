@@ -31,9 +31,10 @@ export function normalizeExecutorValue(raw: string | null | undefined): string |
 /**
  * The configured kind, unvalidated (DB config > default). A config read error
  * propagates: defaulting to minions when the read fails could start a worker on
- * a brain whose work runs elsewhere.
+ * a brain whose work runs elsewhere. A caller with no engine, or an engine stub
+ * with no config surface, gets the default.
  */
-export async function readConfiguredExecutorKind(engine: Pick<BrainEngine, 'getConfig'> | null): Promise<ExecutorKind> {
-  if (!engine) return DEFAULT_EXECUTOR_KIND;
+export async function readConfiguredExecutorKind(engine: Partial<Pick<BrainEngine, 'getConfig'>> | null): Promise<ExecutorKind> {
+  if (!engine || typeof engine.getConfig !== 'function') return DEFAULT_EXECUTOR_KIND;
   return normalizeExecutorValue(await engine.getConfig(JOBS_EXECUTOR_KEY)) ?? DEFAULT_EXECUTOR_KIND;
 }
