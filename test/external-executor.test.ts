@@ -11,7 +11,8 @@ import { JOBS_EXECUTOR_KEY } from '../src/core/executor/config.ts';
 import { jobExecutorFor, recurringSchedulerFor, workSignalFor } from '../src/core/executor/registry.ts';
 import { listOutboxEvents, pruneOutbox, recordOutboxEvent, OUTBOX_SETTLE_MS } from '../src/core/executor/external/outbox.ts';
 import { buildWakeRequest, maybeSendWake, resolveSecretRef, validateWakeUrl, _resetWakeClockForTests, WAKE_SECRET_REF_KEY, WAKE_URL_KEY } from '../src/core/executor/external/wake.ts';
-import { maintenanceBusy, phaseHitDeadline, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
+import { cyclePhaseDeadlineAt, MAINTENANCE_CALL_MAX_MS, MAINTENANCE_SLICE_MS, maintenanceBusy, phaseHitDeadline, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
+import { CYCLE_DEADLINE_RESERVE_MS, effectivePhaseDeadlineMs } from '../src/core/cycle/base-phase.ts';
 import { AGENTIC_PHASES, validatePagesResult } from '../src/core/executor/external/agentic-phases.ts';
 import { parseCarrierRunId, withCarrierRunId } from '../src/core/executor/external/audit.ts';
 import { resolveGrantProfile } from '../src/core/grants/profiles.ts';
@@ -181,6 +182,21 @@ describe('maintenance slice completion', () => {
     expect(phaseHitDeadline(r({ stopped_reason: 'time_budget' }))).toBe(true);
     expect(phaseHitDeadline(r({ reason: 'deadline' }))).toBe(true);
     expect(phaseHitDeadline(r({ stopped_reason: null }))).toBe(false);
+  });
+});
+
+describe('maintenance slice deadline', () => {
+  test('a reserve-aware cycle phase gets the whole slice to work in', () => {
+    const now = 1_000_000;
+    // grade_takes / calibration_profile / propose_takes / facts_drain all
+    // subtract CYCLE_DEADLINE_RESERVE_MS; a slice shorter than the reserve
+    // left them no time, so they skipped on every call.
+    expect(effectivePhaseDeadlineMs(Number.MAX_SAFE_INTEGER, cyclePhaseDeadlineAt(now), now)).toBe(MAINTENANCE_SLICE_MS);
+    expect(cyclePhaseDeadlineAt(now) - CYCLE_DEADLINE_RESERVE_MS - now).toBeGreaterThan(0);
+  });
+
+  test('one call stays under a 90 s executor timeout', () => {
+    expect(MAINTENANCE_CALL_MAX_MS).toBeLessThan(90_000);
   });
 });
 
