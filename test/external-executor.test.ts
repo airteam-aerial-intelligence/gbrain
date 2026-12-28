@@ -12,11 +12,13 @@ import { jobExecutorFor, recurringSchedulerFor, workSignalFor } from '../src/cor
 import { listOutboxEvents, pruneOutbox, recordOutboxEvent, OUTBOX_SETTLE_MS } from '../src/core/executor/external/outbox.ts';
 import { buildWakeRequest, maybeSendWake, resolveSecretRef, validateWakeUrl, _resetWakeClockForTests, WAKE_SECRET_REF_KEY, WAKE_URL_KEY } from '../src/core/executor/external/wake.ts';
 import { cyclePhaseDeadlineAt, MAINTENANCE_CALL_MAX_MS, MAINTENANCE_SLICE_MS, maintenanceBusy, phaseHitDeadline, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
+import { sliceFromSync } from '../src/core/executor/external/source-sync.ts';
 import { CYCLE_DEADLINE_RESERVE_MS, effectivePhaseDeadlineMs } from '../src/core/cycle/base-phase.ts';
 import { AGENTIC_PHASES, validatePagesResult } from '../src/core/executor/external/agentic-phases.ts';
 import { parseCarrierRunId, withCarrierRunId } from '../src/core/executor/external/audit.ts';
 import { resolveGrantProfile } from '../src/core/grants/profiles.ts';
 import { OperationError } from '../src/core/ops/contract.ts';
+import { withEnv } from './helpers/with-env.ts';
 
 let engine: PGLiteEngine;
 beforeAll(async () => {
@@ -160,6 +162,32 @@ describe('maintenance operations', () => {
   test('stats are read from a phase result best-effort', () => {
     expect(statsFromPhase({ phase: 'embed', status: 'ok', duration_ms: 1, summary: '', details: { embedded: 4, skipped: 1, cost_usd: 0.25 } } as any))
       .toEqual({ processed: 0, written: 4, skipped: 1, errors: 0, spent_usd: 0.25 });
+  });
+});
+
+describe('sync of a named source', () => {
+  const addSource = (id: string, config: Record<string, unknown>) => engine.executeRaw(
+    'INSERT INTO sources(id,name,local_path,config) VALUES($1,$1,NULL,$2::text::jsonb) ON CONFLICT (id) DO UPDATE SET config=EXCLUDED.config', [id, JSON.stringify(config)]);
+
+  test('a Slack source syncs through its connector, not the brain checkout', async () => {
+    await addSource('slack-exec', { kind: 'slack', s_record: 'database', federated: false, s_channels: ['C0EXAMPLE1'] });
+    const outcome = await withEnv({ GBRAIN_SLACK_BOT_TOKEN: undefined }, () =>
+      call('run_maintenance', { phase: 'sync', source_id: 'slack-exec' }).then(r => JSON.stringify(r), e => String(e?.message ?? e)));
+    // Reaching the connector without a token names Slack; the cycle phase would answer no_brain_dir.
+    expect(outcome).toMatch(/slack/i);
+    expect(outcome).not.toContain('requires a local brain directory');
+  });
+
+  test('a source with automatic sync off is skipped', async () => {
+    await addSource('sync-off', { syncEnabled: false });
+    expect(await call('run_maintenance', { phase: 'sync', source_id: 'sync-off' })).toMatchObject({ done: true, status: 'skipped', summary: expect.stringContaining('syncEnabled=false') });
+  });
+
+  test('only a spent slice asks for another one', () => {
+    const base = { fromCommit: null, toCommit: '', added: 1, modified: 2, deleted: 0, renamed: 0, chunksCreated: 3, embedded: 0, pagesAffected: [] };
+    expect(sliceFromSync('s', { ...base, status: 'synced' } as any)).toMatchObject({ done: true, status: 'ok', stats: { written: 3, errors: 0 } });
+    expect(sliceFromSync('s', { ...base, status: 'partial', reason: 'timeout' } as any)).toMatchObject({ done: false, status: 'warn' });
+    expect(sliceFromSync('s', { ...base, status: 'partial', reason: 'connector_item_failures', failedFiles: 2 } as any)).toMatchObject({ done: true, status: 'warn', stats: { errors: 2 } });
   });
 });
 
