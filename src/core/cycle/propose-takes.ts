@@ -243,8 +243,8 @@ export interface ProposeTakesOpts extends BasePhaseOpts {
   /**
    * airteam: the phase runs alone in one short, repeatable slice of an external
    * executor. `budgetMs` replaces the budget derived from deadlineAtMs, whose
-   * minimum and headroom assume a full cycle. No model call starts with less
-   * than `minCallMs` left; the next slice takes that page.
+   * minimum and headroom assume a full cycle. No page starts with less than
+   * `minCallMs` left; the next slice takes it.
    */
   slice?: { budgetMs: number; minCallMs: number };
   /** Inject epoch-ms clock for deterministic deadline tests (default Date.now). */
@@ -496,9 +496,11 @@ function extractorCallTimeoutMs(maxTokens: number): number {
 /**
  * #5958: the configured per-call bound, held to the phase time left so it
  * never outlasts the phase deadline (never below the default 90s floor, which
- * the unconfigured path already allows). Unset: no override.
+ * the unconfigured path already allows). Unset: no override. A slice (`strict`)
+ * ends with its caller's timeout, so there the time left is the hard bound.
  */
-function phaseBoundedCallTimeout(configuredMs: number | undefined, phaseRemainingMs: number): { callBoundMs?: number } {
+function phaseBoundedCallTimeout(configuredMs: number | undefined, phaseRemainingMs: number, strict: boolean): { callBoundMs?: number } {
+  if (strict) return { callBoundMs: Math.min(configuredMs ?? phaseRemainingMs, phaseRemainingMs) };
   if (configuredMs === undefined) return {};
   return { callBoundMs: Math.min(configuredMs, Math.max(EXTRACTOR_CALL_TIMEOUT_MS, phaseRemainingMs)) };
 }
@@ -996,7 +998,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
       // Phase deadline check. Break (not throw) so the phase returns a
       // partial result with deadline_hit:true; work already banked stays.
       const elapsedMs = nowMs() - phaseStartMs;
-      if (elapsedMs > deadlineMs) {
+      if (elapsedMs > deadlineMs - (opts.slice?.minCallMs ?? 0)) {
         result.warnings.push(
           `phase deadline hit at page ${result.pages_scanned}/${pages.length} ` +
           `after ${(elapsedMs / 1000).toFixed(0)}s (cap ${(deadlineMs / 1000).toFixed(0)}s); partial completion`,
@@ -1031,11 +1033,6 @@ class ProposeTakesPhase extends BaseCyclePhase {
         await supersedeStalePendingProposals(engine, sourceId, page.slug, cacheKeys, promptVersion);
         result.cache_hits += 1; continue;
       }
-      const leftMs = deadlineMs - (nowMs() - phaseStartMs);
-      if (opts.slice && leftMs < opts.slice.minCallMs) {
-        result.deadline_hit = true;
-        break;
-      }
       result.cache_misses += 1;
 
       // Budget pre-check before the LLM call. Estimate: ~1500 input tokens + 500 output.
@@ -1068,9 +1065,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
           // #4494: configurable output caps (see resolution above).
           maxTokens: extractorMaxTokens,
           retryMaxTokens: extractorRetryMaxTokens,
-          ...(opts.slice
-            ? { callBoundMs: Math.min(callTimeout.value ?? leftMs, leftMs) }
-            : phaseBoundedCallTimeout(callTimeout.value, leftMs)),
+          ...phaseBoundedCallTimeout(callTimeout.value, deadlineMs - (nowMs() - phaseStartMs), opts.slice !== undefined),
           attributionRules, dateGrounding,
         });
       } catch (err) {

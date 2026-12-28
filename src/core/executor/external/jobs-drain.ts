@@ -111,13 +111,13 @@ async function runClaimedJob(engine: BrainEngine, queue: MinionQueue, job: Minio
 export async function runQueuedJobsSlice(engine: BrainEngine, names: readonly DrainedJob[],
   ctx: { deadlineAtMs: number; signal: AbortSignal; maxItems?: number; dryRun: boolean; handlers?: DrainHandlers }): Promise<JobsDrainSlice> {
   const stats = { processed: 0, written: 0, skipped: 0, errors: 0 };
-  if (ctx.dryRun) {
-    const [{ n }] = await engine.executeRaw<{ n: number | string }>(
-      "SELECT count(*)::int AS n FROM minion_jobs WHERE queue = $1 AND name = ANY($2) AND status IN ('waiting', 'delayed')", [QUEUE, [...names]]);
-    return { done: true, stats: { ...stats, skipped: Number(n) }, spent_usd: 0, status: 'skipped', summary: `${n} queued job(s)` };
-  }
   const { MinionQueue } = await import('../../minions/queue.ts');
   const queue = new MinionQueue(engine);
+  if (ctx.dryRun) {
+    const lists = await Promise.all(names.flatMap(name => (['waiting', 'delayed'] as const).map(status => queue.getJobs({ queue: QUEUE, name, status, limit: 500 }))));
+    const n = lists.reduce((sum, list) => sum + list.length, 0);
+    return { done: true, stats: { ...stats, skipped: n }, spent_usd: 0, status: 'skipped', summary: `${n} queued job(s)` };
+  }
   await queue.handleStalled();
   await queue.promoteDelayed();
   const handlers = ctx.handlers ?? await builtinHandlers(engine);

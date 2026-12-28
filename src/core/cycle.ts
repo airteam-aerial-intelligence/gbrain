@@ -648,8 +648,7 @@ export interface CycleOpts {
    * phases then use their configured timeouts unchanged.
    */
   deadlineAtMs?: number | null;
-  /** airteam: an external executor's slice runs propose_takes alone, on this budget (ProposeTakesOpts.slice). */
-  proposeTakesSlice?: { budgetMs: number; minCallMs: number };
+  proposeTakesSlice?: { budgetMs: number; minCallMs: number }; // airteam: propose_takes alone in an executor's slice (ProposeTakesOpts.slice)
   /** Internal: minion job id that owns any phase-created private dream-inline queues. */
   privateQueueOwnerJobId?: number | null;
   /**

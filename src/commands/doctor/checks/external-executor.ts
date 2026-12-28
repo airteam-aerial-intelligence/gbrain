@@ -20,10 +20,10 @@ export async function externalExecutorCheck(engine: BrainEngine): Promise<Check>
     if (kind !== 'external') return { name: 'external_executor', status: 'ok', message: `Background work runs on the ${kind} executor.`, details: { executor: kind } };
     const [events] = await engine.executeRaw<{ n: number | string; oldest: Date | string | null }>(
       'SELECT count(*)::int AS n, min(created_at) AS oldest FROM gbrain_events', []);
-    const [captures] = await engine.executeRaw<{ n: number | string; oldest: Date | string | null }>(
-      "SELECT count(*)::int AS n, min(created_at) AS oldest FROM minion_jobs WHERE name = 'ingest_capture' AND status IN ('waiting', 'delayed')", []);
-    const [jobs] = await engine.executeRaw<{ n: number | string; oldest: Date | string | null }>(
-      "SELECT count(*)::int AS n, min(created_at) AS oldest FROM minion_jobs WHERE queue = 'default' AND name <> 'ingest_capture' AND status IN ('waiting', 'delayed')", []);
+    const queued = await engine.executeRaw<{ capture: boolean; n: number | string; oldest: Date | string | null }>(
+      `SELECT name = 'ingest_capture' AS capture, count(*)::int AS n, min(created_at) AS oldest FROM minion_jobs
+        WHERE status IN ('waiting', 'delayed') AND (queue = 'default' OR name = 'ingest_capture') GROUP BY 1`, []);
+    const [captures, jobs] = [true, false].map(capture => queued.find(r => r.capture === capture) ?? { n: 0, oldest: null });
     const [{ wake_url }] = await engine.executeRaw<{ wake_url: string | null }>("SELECT (SELECT value FROM config WHERE key = 'executor.wake_url') AS wake_url", []);
     const oldestCapture = captures.oldest ? new Date(captures.oldest).getTime() : null;
     const details = { executor: kind, outbox_events: Number(events.n), queued_captures: Number(captures.n), queued_jobs: Number(jobs.n), wake_push: wake_url ? 'configured' : 'off', docs: DOCS };

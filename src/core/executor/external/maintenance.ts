@@ -205,12 +205,18 @@ export async function runMaintenance(engine: BrainEngine, input: RunMaintenanceI
     ? await syncSource(engine, input.source_id, { dryRun: !!input.dry_run, signal })
     : phase === INGEST_PHASE
     ? await runIngestSlice(engine, { deadlineAtMs: nowMs + MAINTENANCE_SLICE_MS, signal, maxItems: input.max_items, dryRun: !!input.dry_run })
-    : phase === JOBS_DRAIN_PHASE || (phase === FACTS_DRAIN_PHASE && engine.kind !== 'pglite')
+    : phase === JOBS_DRAIN_PHASE || (phase === FACTS_DRAIN_PHASE && await factsLeftToWorker(engine))
     ? await drainJobs(engine, phase, { deadlineAtMs: nowMs + MAINTENANCE_SLICE_MS, signal, maxItems: input.max_items, dryRun: !!input.dry_run })
     : await runCyclePhaseSlice(engine, phase, { sourceId: input.source_id, deadlineAtMs: cyclePhaseDeadlineAt(nowMs), signal, dryRun: !!input.dry_run, remote: opts.remote });
   const result: RunMaintenanceOutput = { ...out, phase, next_cursor: out.done ? null : `s${slice + 1}` };
   if (key) await storeRun(engine, key, cursorKey, phase, result);
   return result;
+}
+
+/** Whether this brain's facts_drain phase does nothing because a job worker is expected to run the facts-absorb jobs. */
+async function factsLeftToWorker(engine: BrainEngine): Promise<boolean> {
+  const { readFactsDrainStatus } = await import('../../facts/drain.ts');
+  return (await readFactsDrainStatus(engine)).health === 'not_applicable';
 }
 
 async function drainJobs(engine: BrainEngine, phase: string, ctx: { deadlineAtMs: number; signal: AbortSignal; maxItems?: number; dryRun: boolean }) {
