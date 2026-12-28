@@ -89,6 +89,11 @@ source's own sync lock instead of the cycle lease, and a held one answers
 `maintenance_busy`. A source with `config.syncEnabled=false` is skipped. The
 client must cover the source: an isolated one has to be named in its grant.
 
+Phases that read files (`lint`, `backlinks`, `extract` and others) run on the
+named source's own `local_path`. The default source falls back to
+`sync.repo_path`; any other source without a checkout skips them.
+`lint` also repairs fixable issues unless `cycle.lint_fix` is `false`.
+
 The `ingest` phase writes queued `POST /ingest` captures, up to `max_items`
 (default 50).
 
