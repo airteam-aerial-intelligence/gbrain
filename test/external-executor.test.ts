@@ -5,6 +5,9 @@
  */
 import { describe, test, expect, beforeAll, afterAll, afterEach } from 'bun:test';
 import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { operationsByName } from '../src/core/operations.ts';
 import { JOBS_EXECUTOR_KEY } from '../src/core/executor/config.ts';
@@ -188,6 +191,32 @@ describe('sync of a named source', () => {
     expect(sliceFromSync('s', { ...base, status: 'synced' } as any)).toMatchObject({ done: true, status: 'ok', stats: { written: 3, errors: 0 } });
     expect(sliceFromSync('s', { ...base, status: 'partial', reason: 'timeout' } as any)).toMatchObject({ done: false, status: 'warn' });
     expect(sliceFromSync('s', { ...base, status: 'partial', reason: 'connector_item_failures', failedFiles: 2 } as any)).toMatchObject({ done: true, status: 'warn', stats: { errors: 2 } });
+  });
+});
+
+describe('checkout of a file phase', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gbrain-exec-checkout-'));
+  writeFileSync(join(dir, 'page.md'), '# No frontmatter\n');
+  const setPath = (id: string, path: string | null) => engine.executeRaw(
+    'INSERT INTO sources(id,name,local_path) VALUES($1,$1,$2) ON CONFLICT (id) DO UPDATE SET local_path=EXCLUDED.local_path', [id, path]);
+  const lint = (source_id: string) => call('run_maintenance', { phase: 'lint', source_id, dry_run: true });
+  afterEach(async () => { await setPath('default', null); await engine.unsetConfig('sync.repo_path'); });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  test('the default source uses its own local_path without sync.repo_path', async () => {
+    await setPath('default', dir);
+    expect(await lint('default')).toMatchObject({ done: true, summary: expect.stringContaining('issue(s) found') });
+  });
+
+  test('the default source without a local_path still falls back to sync.repo_path', async () => {
+    await engine.setConfig('sync.repo_path', dir);
+    expect(await lint('default')).toMatchObject({ summary: expect.stringContaining('issue(s) found') });
+  });
+
+  test('another source without a local_path never runs on the default checkout', async () => {
+    await engine.setConfig('sync.repo_path', dir);
+    await setPath('no-path', null);
+    expect(await lint('no-path')).toMatchObject({ status: 'skipped', summary: expect.stringContaining('requires a local brain directory') });
   });
 });
 

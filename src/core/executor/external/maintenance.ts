@@ -7,6 +7,8 @@
  *   `retry_after_ms` (the holder's remaining lease, clamped to 5 s..5 min).
  * - `sync` of a named source runs that source's own sync (source-sync.ts), not
  *   the cycle's one-checkout sync phase.
+ * - A file phase (lint, backlinks, extract, ...) runs on the named source's own
+ *   checkout; see sourceCheckout().
  * - `ingest` is not a cycle phase: it runs queued `ingest_capture` work items
  *   (POST /ingest bodies) inline, claim by claim, under the same lease.
  * - Bounded: a phase may start new work for MAINTENANCE_SLICE_MS. Cycle
@@ -22,10 +24,13 @@
  *   gbrain_maintenance_runs; a repeat returns it without running again.
  */
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import type { BrainEngine } from '../../engine.ts';
 import { rethrowCapabilityRefusal } from '../../engine-capability-refusal.ts';
 import { opError } from '../../ops/contract.ts';
 import { executeRawJsonb } from '../../sql-query.ts';
+import { fetchSource } from '../../sources-load.ts';
 import type { PhaseResult } from '../../cycle.ts';
 import { isKnownPhase, phaseInfo, runPhase } from '../phases.ts';
 import { CYCLE_DEADLINE_RESERVE_MS } from '../../cycle/base-phase.ts';
@@ -206,9 +211,20 @@ async function syncSource(engine: BrainEngine, sourceId: string, opts: { dryRun:
   }
 }
 
+/**
+ * The checkout a phase of `sourceId` works on: the source's own local_path, as in `gbrain dream --source`.
+ * Without one, the default source falls back to `sync.repo_path` (undefined); any other source has none ('' = no
+ * checkout), so its phases never run on the default source's files.
+ */
+async function sourceCheckout(engine: BrainEngine, sourceId = 'default'): Promise<string | undefined> {
+  const path = (await fetchSource(engine, sourceId))?.local_path;
+  if (path && isAbsolute(path) && existsSync(path)) return path;
+  return sourceId === 'default' ? undefined : '';
+}
+
 async function runCyclePhaseSlice(engine: BrainEngine, phase: string,
   ctx: { sourceId?: string; deadlineAtMs: number; signal: AbortSignal; dryRun: boolean; remote: boolean }): Promise<Omit<RunMaintenanceOutput, 'phase' | 'next_cursor'>> {
-  const outcome = await runPhase(engine, phase, { ...ctx, remote: ctx.remote });
+  const outcome = await runPhase(engine, phase, { ...ctx, remote: ctx.remote, repoPath: await sourceCheckout(engine, ctx.sourceId) });
   if (outcome.status === 'skipped' && outcome.report.reason === 'cycle_already_running') {
     const { ms, holder } = await lockRetryAfter(engine);
     throw maintenanceBusy(ms, holder);
