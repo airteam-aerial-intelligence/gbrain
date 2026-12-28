@@ -34,6 +34,9 @@ In external mode:
   backlogs, `POST /ingest` captures and the facts-absorb hand-off. A captured
   body or a facts-absorb page also keeps its work item, which the executor
   runs through `run_maintenance` (phases `ingest` and `facts_drain`).
+- Finishing an initiative and binding a Slack channel to one still queue a job,
+  as does a large sync that defers its link extraction. The executor runs these
+  through the phase `jobs_drain`, so schedule it every few minutes.
 
 ## Credentials
 
@@ -56,7 +59,7 @@ These operations also work in `minions` mode, for testing.
 ### list_maintenance_phases (scope `read`)
 
 Returns `{ phases: [{ phase, description, kind, needs_source, spends_llm, default_max_items }] }`,
-one entry per dream-cycle phase plus `ingest`. `kind` is `inline` or `agentic`.
+one entry per dream-cycle phase plus `ingest` and `jobs_drain`. `kind` is `inline` or `agentic`.
 
 | kind | phases |
 |---|---|
@@ -96,6 +99,17 @@ named source's own `local_path`. The default source falls back to
 
 The `ingest` phase writes queued `POST /ingest` captures, up to `max_items`
 (default 50).
+
+The `jobs_drain` phase runs queued jobs, up to `max_items` (default 50):
+`facts-absorb`, `initiative_finish`, `sync` and `extract`. No other job runs.
+Each job keeps its own submission authority, retries and backoff. The phase
+takes no cycle lease, because a claim is atomic: it can run beside a worker.
+It also promotes delayed jobs that are due and requeues jobs whose runner died.
+On Postgres, `facts_drain` runs the `facts-absorb` jobs the same way; on PGLite
+it is the bounded [facts drain](facts-drain.md).
+
+`propose_takes` gets about 75 seconds per call and starts no model call in the
+last 25. Pages it did not reach follow in the next slice.
 
 `stats` and `spent_usd` are read from the phase's report on a best-effort
 basis. Phases keep their own budgets and caps. `max_usd` and `max_items` are
@@ -194,9 +208,11 @@ also reports:
 
 - outbox size;
 - queued captures;
+- queued jobs;
 - whether the wake push is configured.
 
-It warns when a captured body has waited more than 6 hours to be written.
+It warns when a captured body has waited more than 6 hours to be written, or a
+queued job more than 6 hours to run.
 
 ## Errors
 
@@ -219,7 +235,7 @@ conventions shaped the wire format, the difference is listed here:
   action object (`gbrain config get jobs.executor`, read-only). The text "use
   the external executor (carrier)" is in `suggestion`.
 - `run_maintenance` cursors count slices. The work position lives in brain
-  state. `max_items` and `max_usd` bound only the `ingest` phase. Cycle phases
-  use their configured budgets.
+  state. `max_items` bounds the `ingest` and `jobs_drain` phases only. Cycle
+  phases use their configured budgets.
 - `drift` and `enrich_thin` are agentic here, as the contract lists them.
   Upstream they make direct model calls rather than spawning subagents.

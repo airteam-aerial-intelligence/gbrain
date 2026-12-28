@@ -90,6 +90,8 @@ export interface PhaseRunContext {
   privateQueueOwnerJobId?: number | null;
   /** Fail-closed: anything but strict false is treated as a remote caller. */
   remote?: boolean;
+  /** propose_takes as the only phase of a short slice: its own budget instead of the cycle's (see ProposeTakesOpts.slice). */
+  proposeTakesSlice?: { budgetMs: number; minCallMs: number };
 }
 
 export interface PhaseRunOutcome {
@@ -122,6 +124,7 @@ export async function runPhase(engine: BrainEngine, phase: string, ctx: PhaseRun
     ...(ctx.sourceId ? { sourceId: ctx.sourceId } : {}),
     ...(ctx.privateQueueOwnerJobId != null ? { privateQueueOwnerJobId: ctx.privateQueueOwnerJobId } : {}),
     ...(ctx.remote !== undefined ? { remote: ctx.remote } : {}),
+    ...(ctx.proposeTakesSlice ? { proposeTakesSlice: ctx.proposeTakesSlice } : {}),
   });
   return { phase, status: report.status, result: report.phases.find(p => p.phase === phase) ?? null, report };
 }
