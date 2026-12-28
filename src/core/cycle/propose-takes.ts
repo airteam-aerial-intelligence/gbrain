@@ -240,6 +240,13 @@ export interface ProposeTakesOpts extends BasePhaseOpts {
   skipPagesWithFence?: boolean;
   /** Override the phase wall-clock deadline (tests). Default: 30 min. */
   deadlineMs?: number;
+  /**
+   * airteam: the phase runs alone in one short, repeatable slice of an external
+   * executor. `budgetMs` replaces the budget derived from deadlineAtMs, whose
+   * minimum and headroom assume a full cycle. No model call starts with less
+   * than `minCallMs` left; the next slice takes that page.
+   */
+  slice?: { budgetMs: number; minCallMs: number };
   /** Inject epoch-ms clock for deterministic deadline tests (default Date.now). */
   now?: () => number;
   /**
@@ -853,7 +860,7 @@ class ProposeTakesPhase extends BaseCyclePhase {
     // budget to start (see the honest-skip return after the provider probe).
     const nowMs = opts.now ?? Date.now;
     const resolvedDeadlineMs =
-      opts.deadlineMs ?? resolveProposeTakesDeadlineMs(opts.deadlineAtMs, nowMs());
+      opts.deadlineMs ?? opts.slice?.budgetMs ?? resolveProposeTakesDeadlineMs(opts.deadlineAtMs, nowMs());
     const phaseStartMs = nowMs();
     const proposalRunId = `propose-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}-${randomUUID().slice(0, 8)}`;
 
@@ -1024,6 +1031,11 @@ class ProposeTakesPhase extends BaseCyclePhase {
         await supersedeStalePendingProposals(engine, sourceId, page.slug, cacheKeys, promptVersion);
         result.cache_hits += 1; continue;
       }
+      const leftMs = deadlineMs - (nowMs() - phaseStartMs);
+      if (opts.slice && leftMs < opts.slice.minCallMs) {
+        result.deadline_hit = true;
+        break;
+      }
       result.cache_misses += 1;
 
       // Budget pre-check before the LLM call. Estimate: ~1500 input tokens + 500 output.
@@ -1056,7 +1068,9 @@ class ProposeTakesPhase extends BaseCyclePhase {
           // #4494: configurable output caps (see resolution above).
           maxTokens: extractorMaxTokens,
           retryMaxTokens: extractorRetryMaxTokens,
-          ...phaseBoundedCallTimeout(callTimeout.value, deadlineMs - (nowMs() - phaseStartMs)),
+          ...(opts.slice
+            ? { callBoundMs: Math.min(callTimeout.value ?? leftMs, leftMs) }
+            : phaseBoundedCallTimeout(callTimeout.value, leftMs)),
           attributionRules, dateGrounding,
         });
       } catch (err) {

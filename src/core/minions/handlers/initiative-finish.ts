@@ -13,6 +13,7 @@
 import type { BrainEngine } from '../../engine.ts';
 import type { MinionHandler, MinionJobContext } from '../types.ts';
 import { MinionQueue } from '../queue.ts';
+import { readConfiguredExecutorKind } from '../../executor/config.ts';
 import { resolveApiToken } from '../../connectors/credentials.ts';
 import { slackApi, type SlackApi } from '../../slack/client.ts';
 import { VERSION } from '../../../version.ts';
@@ -56,7 +57,24 @@ function wait(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+/** Under an external executor no worker would run a queued sync, so the job syncs the source itself. */
+async function inlineSync(engine: BrainEngine, sourceId: string, job: MinionJobContext, pollMs: number): Promise<string> {
+  const { runSourceSyncSlice, SourceSyncBusy } = await import('../../executor/external/source-sync.ts');
+  for (;;) {
+    if (job.signal.aborted) throw new Error('aborted');
+    try {
+      const r = await runSourceSyncSlice(engine, sourceId, { dryRun: false, signal: job.signal });
+      if (!r.done || r.stats.errors) throw new Error(r.summary);
+      return r.summary;
+    } catch (err) {
+      if (!(err instanceof SourceSyncBusy)) throw err;
+      await wait(pollMs, job.signal); // another sync holds the source; this one reads what it left
+    }
+  }
+}
+
 async function finalSync(engine: BrainEngine, sourceId: string, job: MinionJobContext, deps: InitiativeFinishDeps): Promise<string> {
+  if (await readConfiguredExecutorKind(engine) === 'external') return inlineSync(engine, sourceId, job, deps.pollMs ?? 2000);
   const queue = new MinionQueue(engine);
   const sync = await queue.add('sync', { sourceId, noExtract: false });
   const deadline = Date.now() + (deps.syncTimeoutMs ?? 10 * 60_000);

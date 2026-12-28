@@ -11,6 +11,11 @@
  *   checkout; see sourceCheckout().
  * - `ingest` is not a cycle phase: it runs queued `ingest_capture` work items
  *   (POST /ingest bodies) inline, claim by claim, under the same lease.
+ * - `jobs_drain` is not a cycle phase either: it runs the queued jobs no other
+ *   phase covers (jobs-drain.ts). On Postgres `facts_drain` runs its
+ *   facts-absorb jobs the same way, since the cycle phase leaves them to a worker.
+ * - `propose_takes` skips below a two-minute budget inside a full cycle. Here it
+ *   is the only phase, so it gets a budget of its own (PROPOSE_TAKES_SLICE).
  * - Bounded: a phase may start new work for MAINTENANCE_SLICE_MS. Cycle
  *   phases stop starting work CYCLE_DEADLINE_RESERVE_MS before the deadline
  *   they are given, so they get MAINTENANCE_SLICE_MS + that reserve (with a
@@ -44,7 +49,11 @@ export const MAINTENANCE_CALL_MAX_MS = MAINTENANCE_SLICE_MS + CYCLE_DEADLINE_RES
 export function cyclePhaseDeadlineAt(nowMs: number): number {
   return nowMs + MAINTENANCE_SLICE_MS + CYCLE_DEADLINE_RESERVE_MS;
 }
+/** propose_takes in a slice: its budget ends before the abort, and no model call starts with less than minCallMs left. */
+export const PROPOSE_TAKES_SLICE = { budgetMs: MAINTENANCE_CALL_MAX_MS - 10_000, minCallMs: 25_000 };
 const INGEST_PHASE = 'ingest';
+const JOBS_DRAIN_PHASE = 'jobs_drain';
+const FACTS_DRAIN_PHASE = 'facts_drain';
 const SYNC_PHASE = 'sync';
 /** A source's sync lock says nothing about its remaining time; ask again soon. */
 const SYNC_BUSY_RETRY_MS = 30_000;
@@ -94,6 +103,8 @@ export async function listMaintenancePhases(): Promise<MaintenancePhaseInfo[]> {
   });
   phases.push({ phase: INGEST_PHASE, description: 'Write captured POST /ingest bodies (queued ingest_capture work items) as pages', kind: 'inline',
     needs_source: false, spends_llm: false, default_max_items: 50 });
+  phases.push({ phase: JOBS_DRAIN_PHASE, description: 'Run queued jobs no other phase covers: facts-absorb, initiative_finish, sync and deferred link extraction', kind: 'inline',
+    needs_source: false, spends_llm: true, default_max_items: 50 });
   return phases;
 }
 
@@ -180,7 +191,7 @@ async function storeRun(engine: BrainEngine, key: string, cursor: string, phase:
 export async function runMaintenance(engine: BrainEngine, input: RunMaintenanceInput, opts: { remote: boolean; nowMs?: number }): Promise<RunMaintenanceOutput> {
   const phase = String(input.phase ?? '');
   if (AGENTIC_PHASES.has(phase)) throw invalid(`${phase} is an agentic phase: use plan_maintenance and submit_maintenance_result`);
-  if (phase !== INGEST_PHASE && !isKnownPhase(phase)) throw invalid(`unknown maintenance phase "${phase}"`);
+  if (phase !== INGEST_PHASE && phase !== JOBS_DRAIN_PHASE && !isKnownPhase(phase)) throw invalid(`unknown maintenance phase "${phase}"`);
   const slice = sliceNumber(input.cursor);
   const cursorKey = input.cursor ?? '';
   const key = input.idempotency_key ? String(input.idempotency_key).slice(0, 512) : null;
@@ -194,10 +205,17 @@ export async function runMaintenance(engine: BrainEngine, input: RunMaintenanceI
     ? await syncSource(engine, input.source_id, { dryRun: !!input.dry_run, signal })
     : phase === INGEST_PHASE
     ? await runIngestSlice(engine, { deadlineAtMs: nowMs + MAINTENANCE_SLICE_MS, signal, maxItems: input.max_items, dryRun: !!input.dry_run })
+    : phase === JOBS_DRAIN_PHASE || (phase === FACTS_DRAIN_PHASE && engine.kind !== 'pglite')
+    ? await drainJobs(engine, phase, { deadlineAtMs: nowMs + MAINTENANCE_SLICE_MS, signal, maxItems: input.max_items, dryRun: !!input.dry_run })
     : await runCyclePhaseSlice(engine, phase, { sourceId: input.source_id, deadlineAtMs: cyclePhaseDeadlineAt(nowMs), signal, dryRun: !!input.dry_run, remote: opts.remote });
   const result: RunMaintenanceOutput = { ...out, phase, next_cursor: out.done ? null : `s${slice + 1}` };
   if (key) await storeRun(engine, key, cursorKey, phase, result);
   return result;
+}
+
+async function drainJobs(engine: BrainEngine, phase: string, ctx: { deadlineAtMs: number; signal: AbortSignal; maxItems?: number; dryRun: boolean }) {
+  const { DRAINED_JOBS, FACTS_ABSORB_JOBS, runQueuedJobsSlice } = await import('./jobs-drain.ts');
+  return runQueuedJobsSlice(engine, phase === FACTS_DRAIN_PHASE ? FACTS_ABSORB_JOBS : DRAINED_JOBS, ctx);
 }
 
 async function syncSource(engine: BrainEngine, sourceId: string, opts: { dryRun: boolean; signal: AbortSignal }) {
@@ -223,7 +241,7 @@ async function sourceCheckout(engine: BrainEngine, sourceId = 'default'): Promis
 
 async function runCyclePhaseSlice(engine: BrainEngine, phase: string,
   ctx: { sourceId?: string; deadlineAtMs: number; signal: AbortSignal; dryRun: boolean; remote: boolean }): Promise<Omit<RunMaintenanceOutput, 'phase' | 'next_cursor'>> {
-  const outcome = await runPhase(engine, phase, { ...ctx, remote: ctx.remote, repoPath: await sourceCheckout(engine, ctx.sourceId) });
+  const outcome = await runPhase(engine, phase, { ...ctx, remote: ctx.remote, repoPath: await sourceCheckout(engine, ctx.sourceId), proposeTakesSlice: PROPOSE_TAKES_SLICE });
   if (outcome.status === 'skipped' && outcome.report.reason === 'cycle_already_running') {
     const { ms, holder } = await lockRetryAfter(engine);
     throw maintenanceBusy(ms, holder);

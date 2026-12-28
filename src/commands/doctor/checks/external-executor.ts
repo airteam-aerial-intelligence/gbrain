@@ -1,8 +1,8 @@
 /**
  * external_executor doctor check (airteam fork): which executor runs this
  * brain's background work and, under `jobs.executor = external`, whether the
- * executor is reading its outbox and whether captured bodies wait to be
- * written. Read-only.
+ * executor is reading its outbox, whether captured bodies wait to be written
+ * and whether queued jobs wait to run. Read-only.
  */
 import type { BrainEngine } from '../../../core/engine.ts';
 import type { Check } from '../../doctor.ts';
@@ -22,15 +22,21 @@ export async function externalExecutorCheck(engine: BrainEngine): Promise<Check>
       'SELECT count(*)::int AS n, min(created_at) AS oldest FROM gbrain_events', []);
     const [captures] = await engine.executeRaw<{ n: number | string; oldest: Date | string | null }>(
       "SELECT count(*)::int AS n, min(created_at) AS oldest FROM minion_jobs WHERE name = 'ingest_capture' AND status IN ('waiting', 'delayed')", []);
+    const [jobs] = await engine.executeRaw<{ n: number | string; oldest: Date | string | null }>(
+      "SELECT count(*)::int AS n, min(created_at) AS oldest FROM minion_jobs WHERE queue = 'default' AND name <> 'ingest_capture' AND status IN ('waiting', 'delayed')", []);
     const [{ wake_url }] = await engine.executeRaw<{ wake_url: string | null }>("SELECT (SELECT value FROM config WHERE key = 'executor.wake_url') AS wake_url", []);
     const oldestCapture = captures.oldest ? new Date(captures.oldest).getTime() : null;
-    const details = { executor: kind, outbox_events: Number(events.n), queued_captures: Number(captures.n), wake_push: wake_url ? 'configured' : 'off', docs: DOCS };
+    const details = { executor: kind, outbox_events: Number(events.n), queued_captures: Number(captures.n), queued_jobs: Number(jobs.n), wake_push: wake_url ? 'configured' : 'off', docs: DOCS };
     if (oldestCapture !== null && Date.now() - oldestCapture > STALE_MS) {
       return { name: 'external_executor', status: 'warn', details,
         message: `jobs.executor is external, and ${captures.n} captured body(ies) have waited over 6 hours to be written: the external executor is not running the ingest maintenance phase. Check its gbrain workflows. See ${DOCS}.` };
     }
+    if (jobs.oldest && Date.now() - new Date(jobs.oldest).getTime() > STALE_MS) {
+      return { name: 'external_executor', status: 'warn', details,
+        message: `jobs.executor is external, and the oldest of ${jobs.n} queued job(s) has waited over 6 hours: the external executor is not running the jobs_drain maintenance phase, or the job is one it does not run. List them: gbrain jobs list --status waiting. See ${DOCS}.` };
+    }
     return { name: 'external_executor', status: 'ok', details,
-      message: `jobs.executor is external: no worker, supervisor or autopilot runs here; ${events.n} outbox event(s) retained, ${captures.n} capture(s) queued, wake push ${details.wake_push}.` };
+      message: `jobs.executor is external: no worker, supervisor or autopilot runs here; ${events.n} outbox event(s) retained, ${captures.n} capture(s) and ${jobs.n} job(s) queued, wake push ${details.wake_push}.` };
   } catch (error) {
     rethrowCapabilityRefusal(error);
     return checkError('external_executor', 'read the executor state', error);

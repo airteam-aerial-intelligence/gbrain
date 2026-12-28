@@ -14,7 +14,10 @@ import { JOBS_EXECUTOR_KEY } from '../src/core/executor/config.ts';
 import { jobExecutorFor, recurringSchedulerFor, workSignalFor } from '../src/core/executor/registry.ts';
 import { listOutboxEvents, pruneOutbox, recordOutboxEvent, OUTBOX_SETTLE_MS } from '../src/core/executor/external/outbox.ts';
 import { buildWakeRequest, maybeSendWake, resolveSecretRef, validateWakeUrl, _resetWakeClockForTests, WAKE_SECRET_REF_KEY, WAKE_URL_KEY } from '../src/core/executor/external/wake.ts';
-import { cyclePhaseDeadlineAt, MAINTENANCE_CALL_MAX_MS, MAINTENANCE_SLICE_MS, maintenanceBusy, phaseHitDeadline, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
+import { cyclePhaseDeadlineAt, MAINTENANCE_CALL_MAX_MS, MAINTENANCE_SLICE_MS, PROPOSE_TAKES_SLICE, maintenanceBusy, phaseHitDeadline, statsFromPhase } from '../src/core/executor/external/maintenance.ts';
+import { DRAINED_JOBS, runQueuedJobsSlice, type DrainHandlers } from '../src/core/executor/external/jobs-drain.ts';
+import { JobDeferredError, UnrecoverableError } from '../src/core/minions/errors.ts';
+import { externalExecutorCheck } from '../src/commands/doctor/checks/external-executor.ts';
 import { sliceFromSync } from '../src/core/executor/external/source-sync.ts';
 import { CYCLE_DEADLINE_RESERVE_MS, effectivePhaseDeadlineMs } from '../src/core/cycle/base-phase.ts';
 import { AGENTIC_PHASES, validatePagesResult } from '../src/core/executor/external/agentic-phases.ts';
@@ -127,7 +130,7 @@ describe('maintenance operations', () => {
     const byName = new Map<string, any>(phases.map((p: any) => [p.phase, p]));
     expect(byName.size).toBe(phases.length);
     for (const name of AGENTIC_PHASES) expect(byName.get(name)?.kind).toBe('agentic');
-    for (const name of ['sync', 'embed', 'extract', 'lint', 'backlinks', 'facts_drain', 'ingest']) expect(byName.get(name)?.kind).toBe('inline');
+    for (const name of ['sync', 'embed', 'extract', 'lint', 'backlinks', 'facts_drain', 'ingest', 'jobs_drain']) expect(byName.get(name)?.kind).toBe('inline');
   });
 
   test('run_maintenance refuses an agentic or unknown phase', async () => {
@@ -165,6 +168,99 @@ describe('maintenance operations', () => {
   test('stats are read from a phase result best-effort', () => {
     expect(statsFromPhase({ phase: 'embed', status: 'ok', duration_ms: 1, summary: '', details: { embedded: 4, skipped: 1, cost_usd: 0.25 } } as any))
       .toEqual({ processed: 0, written: 4, skipped: 1, errors: 0, spent_usd: 0.25 });
+  });
+});
+
+describe('queued jobs without a worker', () => {
+  const slice = (handlers: DrainHandlers, over: Partial<Parameters<typeof runQueuedJobsSlice>[2]> = {}) =>
+    runQueuedJobsSlice(engine, DRAINED_JOBS, { deadlineAtMs: Date.now() + 20_000, signal: new AbortController().signal, dryRun: false, handlers, ...over });
+  const add = async (name: string, data: Record<string, unknown> = {}, opts: Record<string, unknown> = {}) => {
+    const { MinionQueue } = await import('../src/core/minions/queue.ts');
+    return (await new MinionQueue(engine).add(name, data, opts)).id;
+  };
+  const row = async (id: number) => (await engine.executeRaw<{ status: string; attempts_made: number; error_text: string | null; result: any }>(
+    'SELECT status, attempts_made, error_text, result FROM minion_jobs WHERE id = $1', [id]))[0];
+  afterEach(async () => { await engine.executeRaw('DELETE FROM minion_jobs', []); });
+
+  test('runs the listed jobs and leaves every other kind alone', async () => {
+    const ran: string[] = [];
+    const done = await add('facts-absorb', { slug: 'a' });
+    const other = await add('lint', {});
+    const r = await slice({ 'facts-absorb': async job => { ran.push(String(job.data.slug)); return { ok: 1 }; } });
+    expect(r).toMatchObject({ done: true, status: 'ok', stats: { processed: 1, written: 1, skipped: 0, errors: 0 } });
+    expect(ran).toEqual(['a']);
+    expect(await row(done)).toMatchObject({ status: 'completed', result: { ok: 1 } });
+    expect((await row(other)).status).toBe('waiting');
+  });
+
+  test('a deferred job waits without a spent attempt; a failure retries; an unrecoverable one is dead', async () => {
+    const deferred = await add('facts-absorb', {}, { max_attempts: 3 });
+    const failing = await add('sync', {}, { max_attempts: 3 });
+    const fatal = await add('initiative_finish', {}, { max_attempts: 3 });
+    const r = await slice({
+      'facts-absorb': async () => { throw new JobDeferredError('no_key', 'no key', 60_000); },
+      sync: async () => { throw new Error('boom'); },
+      initiative_finish: async () => { throw new UnrecoverableError('never'); },
+    });
+    expect(r).toMatchObject({ done: true, status: 'warn', stats: { processed: 3, written: 0, skipped: 1, errors: 2 } });
+    expect(await row(deferred)).toMatchObject({ status: 'delayed', attempts_made: 0 });
+    expect(await row(failing)).toMatchObject({ status: 'delayed', attempts_made: 1, error_text: 'boom' });
+    expect((await row(fatal)).status).toBe('dead');
+  });
+
+  test('promotes a due delayed job and requeues one whose runner died', async () => {
+    const delayed = await add('sync');
+    const orphan = await add('facts-absorb');
+    const { MinionQueue } = await import('../src/core/minions/queue.ts');
+    expect((await new MinionQueue(engine).claim('gone', 120_000, 'default', ['facts-absorb']))?.id).toBe(orphan);
+    await engine.executeRaw("UPDATE minion_jobs SET lock_until = now() - interval '1 hour' WHERE id = $1", [orphan]);
+    await engine.executeRaw("UPDATE minion_jobs SET status = 'delayed', delay_until = now() - interval '1 minute' WHERE id = $1", [delayed]);
+    const r = await slice({ sync: async () => ({}), 'facts-absorb': async () => ({}) });
+    expect(r.stats.written).toBe(2);
+    expect([(await row(delayed)).status, (await row(orphan)).status]).toEqual(['completed', 'completed']);
+  });
+
+  test('max_items and a spent deadline ask for another slice; a dry run claims nothing', async () => {
+    const id = await add('sync', { n: 1 });
+    await add('sync', { n: 2 });
+    expect(await slice({}, { dryRun: true })).toMatchObject({ done: true, status: 'skipped', stats: { skipped: 2 } });
+    expect(await slice({ sync: async () => ({}) }, { deadlineAtMs: Date.now() - 1 })).toMatchObject({ done: false, stats: { processed: 0 } });
+    expect((await row(id)).status).toBe('waiting');
+    expect(await slice({ sync: async () => ({}) }, { maxItems: 1 })).toMatchObject({ done: false, stats: { processed: 1 } });
+  });
+
+  test('run_maintenance jobs_drain runs the built-in handlers', async () => {
+    const id = await add('initiative_finish', { sourceId: 'default', slug: 'initiatives/none' }, { max_attempts: 1 });
+    expect(await call('run_maintenance', { phase: 'jobs_drain' })).toMatchObject({ phase: 'jobs_drain', done: true, stats: { processed: 1, errors: 1 } });
+    expect((await row(id)).error_text).toContain('no page initiatives/none');
+  });
+
+  test('finishing an initiative syncs its Slack source itself, queueing nothing', async () => {
+    await engine.setConfig(JOBS_EXECUTOR_KEY, 'external');
+    await engine.executeRaw(`INSERT INTO sources(id,name,local_path,config) VALUES('slack-fin','slack-fin',NULL,$1::text::jsonb)`,
+      [JSON.stringify({ kind: 'slack', s_channels_from: 'initiatives', syncEnabled: false })]);
+    const { localContext, writePage } = await import('../src/core/initiatives/store.ts');
+    const { makeInitiativeFinishHandler } = await import('../src/core/minions/handlers/initiative-finish.ts');
+    try {
+      await writePage(localContext(engine, 'default'), { sourceId: 'default', slug: 'initiatives/fin', type: 'initiative', title: 'Fin',
+        frontmatter: { status: 'cancelled', slack_channels: ['C0EXAMPLE1'] }, body: 'Fin.' });
+      const signal = new AbortController().signal;
+      const out = await makeInitiativeFinishHandler(engine, { slack: () => ({ postMessage: async () => ({ channel: 'C0EXAMPLE1', ts: '1' }) as never, leaveChannel: async () => {} }) })(
+        { id: 1, name: 'initiative_finish', data: { sourceId: 'default', slug: 'initiatives/fin', outcome: 'cancelled' }, attempts_made: 0, signal, shutdownSignal: signal } as never) as any;
+      expect(out.steps.find((s: any) => s.step === 'sync slack-fin')).toMatchObject({ ok: true, detail: expect.stringContaining('automatic sync is off') });
+      const [{ n }] = await engine.executeRaw<{ n: number }>("SELECT count(*)::int AS n FROM minion_jobs WHERE name = 'sync'", []);
+      expect(Number(n)).toBe(0);
+    } finally {
+      await engine.executeRaw("DELETE FROM sources WHERE id = 'slack-fin'", []);
+    }
+  });
+
+  test('doctor warns about a job that has waited over 6 hours', async () => {
+    await engine.setConfig(JOBS_EXECUTOR_KEY, 'external');
+    const id = await add('facts-absorb');
+    expect((await externalExecutorCheck(engine)).status).toBe('ok');
+    await engine.executeRaw("UPDATE minion_jobs SET created_at = now() - interval '7 hours' WHERE id = $1", [id]);
+    expect(await externalExecutorCheck(engine)).toMatchObject({ status: 'warn', message: expect.stringContaining('jobs_drain') });
   });
 });
 
@@ -255,6 +351,11 @@ describe('maintenance slice deadline', () => {
     // left them no time, so they skipped on every call.
     expect(effectivePhaseDeadlineMs(Number.MAX_SAFE_INTEGER, cyclePhaseDeadlineAt(now), now)).toBe(MAINTENANCE_SLICE_MS);
     expect(cyclePhaseDeadlineAt(now) - CYCLE_DEADLINE_RESERVE_MS - now).toBeGreaterThan(0);
+  });
+
+  test('propose_takes keeps room for a model call and ends before the abort', () => {
+    expect(PROPOSE_TAKES_SLICE.budgetMs).toBeLessThan(MAINTENANCE_CALL_MAX_MS);
+    expect(PROPOSE_TAKES_SLICE.minCallMs).toBeLessThan(PROPOSE_TAKES_SLICE.budgetMs / 2);
   });
 
   test('one call stays under a 90 s executor timeout', () => {
