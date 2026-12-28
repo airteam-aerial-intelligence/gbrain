@@ -5,6 +5,8 @@
  * - A cycle phase runs through runPhase (runCycle owns the gbrain_cycle_locks
  *   leases). A lease held elsewhere is `maintenance_busy` with
  *   `retry_after_ms` (the holder's remaining lease, clamped to 5 s..5 min).
+ * - `sync` of a named source runs that source's own sync (source-sync.ts), not
+ *   the cycle's one-checkout sync phase.
  * - `ingest` is not a cycle phase: it runs queued `ingest_capture` work items
  *   (POST /ingest bodies) inline, claim by claim, under the same lease.
  * - Bounded: a phase may start new work for MAINTENANCE_SLICE_MS. Cycle
@@ -39,6 +41,9 @@ export function cyclePhaseDeadlineAt(nowMs: number): number {
   return nowMs + MAINTENANCE_SLICE_MS + CYCLE_DEADLINE_RESERVE_MS;
 }
 const INGEST_PHASE = 'ingest';
+const SYNC_PHASE = 'sync';
+/** A source's sync lock says nothing about its remaining time; ask again soon. */
+const SYNC_BUSY_RETRY_MS = 30_000;
 
 export interface MaintenancePhaseInfo {
   phase: string;
@@ -181,12 +186,24 @@ export async function runMaintenance(engine: BrainEngine, input: RunMaintenanceI
   }
   const nowMs = opts.nowMs ?? Date.now();
   const signal = AbortSignal.timeout(MAINTENANCE_CALL_MAX_MS - (Date.now() - nowMs));
-  const out = phase === INGEST_PHASE
+  const out = phase === SYNC_PHASE && input.source_id
+    ? await syncSource(engine, input.source_id, { dryRun: !!input.dry_run, signal })
+    : phase === INGEST_PHASE
     ? await runIngestSlice(engine, { deadlineAtMs: nowMs + MAINTENANCE_SLICE_MS, signal, maxItems: input.max_items, dryRun: !!input.dry_run })
     : await runCyclePhaseSlice(engine, phase, { sourceId: input.source_id, deadlineAtMs: cyclePhaseDeadlineAt(nowMs), signal, dryRun: !!input.dry_run, remote: opts.remote });
   const result: RunMaintenanceOutput = { ...out, phase, next_cursor: out.done ? null : `s${slice + 1}` };
   if (key) await storeRun(engine, key, cursorKey, phase, result);
   return result;
+}
+
+async function syncSource(engine: BrainEngine, sourceId: string, opts: { dryRun: boolean; signal: AbortSignal }) {
+  const { runSourceSyncSlice, SourceSyncBusy } = await import('./source-sync.ts');
+  try {
+    return await runSourceSyncSlice(engine, sourceId, opts);
+  } catch (e) {
+    if (e instanceof SourceSyncBusy) throw maintenanceBusy(SYNC_BUSY_RETRY_MS, `a sync of source ${sourceId}`);
+    throw e;
+  }
 }
 
 async function runCyclePhaseSlice(engine: BrainEngine, phase: string,

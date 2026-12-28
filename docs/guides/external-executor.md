@@ -81,6 +81,14 @@ that state says. The cursor counts slices, which makes repeated calls safe.
 The same `idempotency_key` and `cursor` return the stored result without
 running again; results are kept 7 days.
 
+The `sync` phase syncs the source the call names (default: the grant's source),
+as `gbrain sync --source` does: a connector source such as Slack or GitHub
+materializes its items, any other source imports its checkout at local HEAD.
+It never pulls and never embeds; run the `embed` phase after it. It takes the
+source's own sync lock instead of the cycle lease, and a held one answers
+`maintenance_busy`. A source with `config.syncEnabled=false` is skipped. The
+client must cover the source: an isolated one has to be named in its grant.
+
 The `ingest` phase writes queued `POST /ingest` captures, up to `max_items`
 (default 50).
 
