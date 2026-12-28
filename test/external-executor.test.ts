@@ -18,6 +18,7 @@ import { AGENTIC_PHASES, validatePagesResult } from '../src/core/executor/extern
 import { parseCarrierRunId, withCarrierRunId } from '../src/core/executor/external/audit.ts';
 import { resolveGrantProfile } from '../src/core/grants/profiles.ts';
 import { OperationError } from '../src/core/ops/contract.ts';
+import { withEnv } from './helpers/with-env.ts';
 
 let engine: PGLiteEngine;
 beforeAll(async () => {
@@ -170,16 +171,11 @@ describe('sync of a named source', () => {
 
   test('a Slack source syncs through its connector, not the brain checkout', async () => {
     await addSource('slack-exec', { kind: 'slack', s_record: 'database', federated: false, s_channels: ['C0EXAMPLE1'] });
-    const saved = process.env.GBRAIN_SLACK_BOT_TOKEN;
-    delete process.env.GBRAIN_SLACK_BOT_TOKEN;
-    try {
-      const outcome = await call('run_maintenance', { phase: 'sync', source_id: 'slack-exec' }).then(r => JSON.stringify(r), e => String(e?.message ?? e));
-      // Reaching the connector without a token names Slack; the cycle phase would answer no_brain_dir.
-      expect(outcome).toMatch(/slack/i);
-      expect(outcome).not.toContain('requires a local brain directory');
-    } finally {
-      if (saved !== undefined) process.env.GBRAIN_SLACK_BOT_TOKEN = saved;
-    }
+    const outcome = await withEnv({ GBRAIN_SLACK_BOT_TOKEN: undefined }, () =>
+      call('run_maintenance', { phase: 'sync', source_id: 'slack-exec' }).then(r => JSON.stringify(r), e => String(e?.message ?? e)));
+    // Reaching the connector without a token names Slack; the cycle phase would answer no_brain_dir.
+    expect(outcome).toMatch(/slack/i);
+    expect(outcome).not.toContain('requires a local brain directory');
   });
 
   test('a source with automatic sync off is skipped', async () => {
