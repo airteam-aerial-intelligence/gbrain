@@ -24,7 +24,6 @@
  *   gbrain_maintenance_runs; a repeat returns it without running again.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import type { BrainEngine } from '../../engine.ts';
 import { rethrowCapabilityRefusal } from '../../engine-capability-refusal.ts';
@@ -214,11 +213,11 @@ async function syncSource(engine: BrainEngine, sourceId: string, opts: { dryRun:
 /**
  * The checkout a phase of `sourceId` works on: the source's own local_path, as in `gbrain dream --source`.
  * Without one, the default source falls back to `sync.repo_path` (undefined); any other source has none ('' = no
- * checkout), so its phases never run on the default source's files.
+ * checkout), so its phases never run on the default source's files. A recorded path that is gone fails the phase.
  */
 async function sourceCheckout(engine: BrainEngine, sourceId = 'default'): Promise<string | undefined> {
   const path = (await fetchSource(engine, sourceId))?.local_path;
-  if (path && isAbsolute(path) && existsSync(path)) return path;
+  if (path && isAbsolute(path)) return path;
   return sourceId === 'default' ? undefined : '';
 }
 

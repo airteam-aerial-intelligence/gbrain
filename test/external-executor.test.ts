@@ -213,6 +213,11 @@ describe('checkout of a file phase', () => {
     expect(await lint('default')).toMatchObject({ summary: expect.stringContaining('issue(s) found') });
   });
 
+  test('a recorded checkout that is gone fails the phase instead of skipping it', async () => {
+    await setPath('default', join(dir, 'gone'));
+    expect(await lint('default')).toMatchObject({ status: 'fail' });
+  });
+
   test('another source without a local_path never runs on the default checkout', async () => {
     await engine.setConfig('sync.repo_path', dir);
     await setPath('no-path', null);
