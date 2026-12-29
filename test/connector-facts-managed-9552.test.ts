@@ -106,6 +106,25 @@ test('managed brain: a Slack page and a meeting page a connector publishes are q
   }
 }), 180_000);
 
+test('managed brain: a Slack source that reads initiative channels keeps medium facts, any other Slack source only high ones', async () => withEnv({ ...env, ...KEYS }, async () => {
+  for (const engine of engines) {
+    configureGateway({ embedding_disabled: true, env: KEYS } as never);
+    await engine.setConfig('facts.extraction_model', MODEL);
+    const kept: Record<string, unknown> = {};
+    for (const [id, extra] of [['slack-initiatives', { s_channels_from: 'initiatives' }], ['slack-plain', {}]] as const) {
+      const config = { kind: 'slack', s_channels: 'CGENERAL01', s_record: 'database', federated: false, ...extra };
+      await managedSource(engine, id, config);
+      await runSlackSync(engine, id, parseSlackSourceConfig(config, ''), extract,
+        { api: slackApi({ token: slackTestToken(), userAgent: 'gbrain-test', fetchImpl: slackFetch(workspace()), sleep: async () => {}, minDelayMs: 0 }) });
+      await settleConnectorWrites(engine, id);
+      await waitFor(async () => (await openEffects(engine, id)) === 0, { timeoutMs: 30_000 });
+      kept[id] = (await engine.executeRaw<{ f: string }>(
+        `SELECT data->>'notabilityFilter' AS f FROM minion_jobs WHERE name='facts-absorb' AND data->>'sourceId'=$1`, [id])).map(r => r.f);
+    }
+    expect(kept).toEqual({ 'slack-initiatives': ['medium-and-up'], 'slack-plain': ['high-only'] });
+  }
+}), 120_000);
+
 test('managed brain: a Gmail import queues no fact extraction, as on an unmanaged brain', async () => withEnv({ ...env, ...KEYS }, async () => {
   for (const engine of engines) {
     configureGateway({ embedding_disabled: true, env: KEYS } as never);
