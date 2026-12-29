@@ -110,11 +110,13 @@ def release(name: str, version: str | None = None) -> Package | None:
             return None
         raise
     if line:
-        good = {v: f for v, f in found["releases"].items() if re.fullmatch(re.escape(line) + r"[\d.]+", v) and f}
+        same_line = re.compile(re.escape(line[:-1]) + r"(\.\d+)*")
+        usable = {v: [f for f in files if not f["yanked"]] for v, files in found["releases"].items()}
+        good = {v: files for v, files in usable.items() if files and same_line.fullmatch(v)}
         if not good:
             return None
         newest = max(good, key=order)
-        return Package(name, newest, tuple(f["filename"] for f in good[newest] if not f["yanked"]))
+        return Package(name, newest, tuple(f["filename"] for f in good[newest]))
     return Package(name, found["info"]["version"], tuple(f["filename"] for f in found["urls"] if not f["yanked"]))
 
 
@@ -322,16 +324,19 @@ def covered(name: str, before: str, after: str, base: str, updated: set[str]) ->
     return True if changed else None
 
 
+def made_by(commit: dict[str, Any], logins: set[str]) -> bool:
+    """Whether GitHub made this commit for one of LOGINS. Anybody can write another author into a commit of
+    their own, and sign it, but only GitHub signs as this committer."""
+    author, committer = ((commit.get(who) or {}).get("login") for who in ("author", "committer"))
+    return author in logins and committer == "web-flow" and commit["commit"]["verification"]["verified"]
+
+
 def is_leftover(repo: str, number: int, base: str) -> bool:
     """Whether BASE has every version that Dependabot's commit brings."""
     first, *later = pages(f"repos/{repo}/pulls/{number}/commits")
     # Closing drops what others added. Carrier's fixes were for this update, which BASE has without them.
     machines = {DEPENDABOT, UPDATER, os.environ.get("CARRIER_BOT", "")}
-    if any((commit["author"] or {}).get("login") not in machines for commit in later):
-        return False
-    # Only GitHub signs as this committer; the author can be written into any commit.
-    author, committer = ((first.get(who) or {}).get("login") for who in ("author", "committer"))
-    if (author, committer) != (DEPENDABOT, "web-flow") or not first["commit"]["verification"]["verified"]:
+    if not made_by(first, {DEPENDABOT}) or not all(made_by(commit, machines) for commit in later):
         return False
     names = re.findall(r"^- dependency-name: ['\"]?(.+?)['\"]?$", first["commit"]["message"], re.M)
     updated = {same(name) for name in names}
@@ -407,14 +412,28 @@ def wait(repo: str, base: str, pull: dict[str, Any], dry: bool) -> str | None:
     if not dry:
         if pull["mergeable"] is not False:
             api(f"repos/{repo}/pulls/{number}/update-branch", "-X", "PUT", "-f", f"expected_head_sha={head}")
-            time.sleep(15)  # GitHub does it in the background, and starts no checks for it
-            for workflow in os.environ.get("CI_ON_PULL", "").split():
-                command = ["gh", "workflow", "run", workflow, "-R", repo, "--ref", pull["head"]["ref"]]
-                subprocess.run(command, check=True, capture_output=True, text=True)
         # With a conflict carrier merges BASE itself.
         write(f"{RETURNED}\nAll packages support the new version now. Carrier gets this pull request again.")
         api(f"repos/{repo}/issues/{number}/labels/{LABEL}", "-X", "DELETE")
+        if pull["mergeable"] is not False:
+            start_checks(repo, pull)
     return "handed back to carrier: all packages support it now"
+
+
+def start_checks(repo: str, pull: dict[str, Any]) -> None:
+    """GitHub merges BASE into the branch in the background, and starts no checks for it."""
+    for _ in range(12):
+        time.sleep(5)
+        if api(f"repos/{repo}/pulls/{pull['number']}")["head"]["sha"] != pull["head"]["sha"]:
+            break
+    for workflow in os.environ.get("CI_ON_PULL", "").split():
+        done = gh_run("workflow", "run", workflow, "-R", repo, "--ref", pull["head"]["ref"])
+        if done.returncode:
+            raise RuntimeError(f"GitHub did not start {workflow} on {pull['head']['ref']}: {done.stderr.strip()}")
+
+
+def gh_run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["gh", *args], capture_output=True, text=True)
 
 
 def look(repo: str, base: str, number: int, dry: bool) -> str | None:

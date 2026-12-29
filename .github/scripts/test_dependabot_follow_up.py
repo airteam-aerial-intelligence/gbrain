@@ -2,6 +2,7 @@
 
 import io
 import json
+import subprocess
 import unittest
 from typing import Any
 from unittest.mock import patch
@@ -119,7 +120,7 @@ class Wait(unittest.TestCase):
         def api(path: str, *args: str) -> Any:
             if "-X" in args or "-f" in args:
                 calls.append((args[1] if args[0] == "-X" else "POST", path.split("o/r/")[1]))
-            return {"behind_by": behind}
+            return {"behind_by": behind, "head": {"sha": "new"}}
 
         comments = [{"id": 5, "user": {"login": job.UPDATER}, "body": comment}] if comment else []
         comments.append({"id": 6, "user": {"login": "somebody"}, "body": job.WAITING})
@@ -131,7 +132,7 @@ class Wait(unittest.TestCase):
             patch.object(job, "updates", lambda *_: raised),
             patch.object(job, "held_up", lambda *_: blocked),
         ):
-            pull = {"number": 7, "head": {"sha": "abc"}, "mergeable": mergeable}
+            pull = {"number": 7, "head": {"sha": "abc", "ref": "dependabot/x"}, "mergeable": mergeable}
             return job.wait("o/r", "staging", pull, False), calls
 
     def test_the_reason_is_written_once(self) -> None:
@@ -152,6 +153,32 @@ class Wait(unittest.TestCase):
     def test_it_goes_back_only_once_and_only_if_packages_held_it_up(self) -> None:
         self.assertEqual(self.wait([], job.RETURNED)[1], [])
         self.assertEqual(self.wait([], None)[1], [])
+
+
+class StartChecks(unittest.TestCase):
+    def start(self, code: int) -> list[tuple[str, ...]]:
+        calls: list[tuple[str, ...]] = []
+
+        def run(*args: str) -> Any:
+            calls.append(args)
+            return subprocess.CompletedProcess(args, code, "", "no such workflow")
+
+        heads = iter(["old", "new"])
+        with (
+            patch("time.sleep"),
+            patch.dict("os.environ", {"CI_ON_PULL": "ci.yml"}),
+            patch.object(job, "api", lambda _: {"head": {"sha": next(heads)}}),
+            patch.object(job, "gh_run", run),
+        ):
+            job.start_checks("o/r", {"number": 7, "head": {"sha": "old", "ref": "dependabot/x"}})
+        return calls
+
+    def test_they_start_on_the_new_commit(self) -> None:
+        self.assertEqual(self.start(0), [("workflow", "run", "ci.yml", "-R", "o/r", "--ref", "dependabot/x")])
+
+    def test_a_failed_start_is_reported_and_stops_no_other_update(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "no such workflow"):  # main catches it for each update
+            self.start(1)
 
 
 class Node(unittest.TestCase):
@@ -207,6 +234,7 @@ class Leftovers(unittest.TestCase):
         self.assertFalse(reaches("3.0.*", "3.1.*"))
         self.assertEqual(job.pinned("flask==2.3.*  # web\nredis==5.0.1\n"), [("flask", "2.3.*"), ("redis", "5.0.1")])
         files = {v: [{"filename": f"flask-{v}.whl", "yanked": False}] for v in ("2.3.9", "2.3.10", "2.3.11rc1", "3.0")}
+        files["2.3.12"] = [{"filename": "flask-2.3.12.whl", "yanked": True}]
         answer = io.BytesIO(json.dumps({"info": {"version": "3.0"}, "releases": files, "urls": []}).encode())
         with patch("urllib.request.urlopen", lambda *_, **__: answer):
             self.assertEqual(job.release("flask-of-this-test", "2.3.*").version, "2.3.10")
@@ -264,19 +292,21 @@ class Look(unittest.TestCase):
         self.assertEqual(self.look(True, mergeable=False)[-1], "state=closed")
 
     def test_what_a_person_added_is_not_closed(self) -> None:
-        def commit(login: str | None) -> dict[str, Any]:
+        def commit(login: str | None, by: str = "web-flow") -> dict[str, Any]:
             message = "- dependency-name: foo"
             made = {"message": message, "verification": {"verified": True}}
-            who = {"author": login and {"login": login}, "committer": {"login": "web-flow"}}
+            who = {"author": login and {"login": login}, "committer": {"login": by}}
             return {"sha": "a", "commit": made, "parents": [{"sha": "0"}]} | who
 
-        for login, leftover in [
-            (job.UPDATER, True),
-            ("carrier[bot]", True),
-            ("ada", False),
-            (None, False),
+        ours = commit(job.DEPENDABOT)
+        for commits, leftover in [
+            ([ours, commit(job.UPDATER)], True),
+            ([ours, commit("carrier[bot]")], True),
+            ([ours, commit("ada")], False),
+            ([ours, commit(None)], False),
+            ([ours, commit("carrier[bot]", by="ada")], False),
+            ([commit(job.DEPENDABOT, by="ada")], False),
         ]:
-            commits = [commit(job.DEPENDABOT), commit(login)]
             files = {"files": [{"filename": "requirements.txt", "status": "modified"}]}
             texts = {"0": "foo==1", "a": "foo==2", "staging": "foo==2"}
             with (
@@ -285,7 +315,7 @@ class Look(unittest.TestCase):
                 patch.object(job, "api", lambda *_, found=files: found),
                 patch.object(job, "content", lambda _repo, _path, ref, found=texts: found[ref]),
             ):
-                self.assertEqual(job.is_leftover("o/r", 7, "staging"), leftover, login)
+                self.assertEqual(job.is_leftover("o/r", 7, "staging"), leftover, commits)
 
     def test_everything_else_stays_open(self) -> None:
         self.assertEqual(self.look(True), [])

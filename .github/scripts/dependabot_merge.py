@@ -283,17 +283,21 @@ def decide(repo: str, number: int, base: str, required: str, bot: str) -> tuple[
         raise Waiting(head)
     red = not_green(runs, api(f"repos/{repo}/commits/{head}/status"), required)
     if red:
-        if updated and "carrier-approved" in labels and "is red" in red and "--dry-run" not in sys.argv:
-            api(f"repos/{repo}/issues/{number}/labels/carrier-approved", "-X", "DELETE")
-            red += f". It was green before {base} was merged into it: carrier looks at it again"
+        if "carrier-approved" in labels and "is red" in red and "--dry-run" not in sys.argv:
+            comments = pages(f"repos/{repo}/issues/{number}/comments")
+            # The label keeps carrier away. It stays only where carrier approved this very commit.
+            if updated or approved_commit(comments, bot, base) != head:
+                api(f"repos/{repo}/issues/{number}/labels/carrier-approved", "-X", "DELETE")
+                red += ". Carrier approved it before this commit, and looks at it again"
         return None, red
     big = f"it repairs {base}" if is_repair(pull, bot) else not_plain(commits, labels)
+    files = pages(f"repos/{repo}/pulls/{number}/files")
+    if any(OWN.match(file.get(name) or "") for file in files for name in NAMES):
+        return None, "it changes the scripts or workflows of this job: a person merges it"
     if not big:
         return head, "minor or patch update, all checks green"
     comments = pages(f"repos/{repo}/issues/{number}/comments")
     events = pages(f"repos/{repo}/issues/{number}/events")
-    if any(OWN.match(f.get(name) or "") for f in pages(f"repos/{repo}/pulls/{number}/files") for name in NAMES):
-        return None, "it changes the scripts or workflows of this job: a person merges it"
     # Carrier looked at the update alone, or at what it became with BASE merged into it.
     seen = [commit["sha"] for commit in everything[len(commits) - 1 :]]
     questions = [not_approved(labels, events, comments, bot, sha, base) for sha in seen]

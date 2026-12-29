@@ -71,7 +71,9 @@ class Hub:
         if path.endswith("/commits"):
             number = int(path.split("/")[4])
             text = message(("1.0", "2.0", "major")) if number == self.major else None
+            by = {"login": BOT} if number == self.repair else {}
             first = commit(text=text) | {"sha": f"h{number}", "parents": [{"sha": "0"}]}
+            first["author"] = by or first["author"]
             mine = update(f"h{number}+", [f"h{number}", "m"])
             mine["commit"]["committer"] = {"date": "2026-12-29T10:00:00Z"}
             return [first] if self.heads[number] == f"h{number}" else [first, mine]
@@ -253,7 +255,8 @@ class Tests(unittest.TestCase):
             Hub({1: 0, 2: 0}, breaks={"m0"}, repair=2, approved=False),
             Hub({1: 0, 2: 0}, breaks={"m0", "h2"}, repair=2),
         ):
-            hub.run()
+            with mock.patch.object(merge, "approved_commit", lambda *_: "h2"):
+                hub.run()
             self.assertEqual(hub.done, [])
 
     def test_only_carrier_repairs(self):
@@ -346,10 +349,19 @@ class Tests(unittest.TestCase):
 
     def test_a_person_merges_what_changes_this_job(self):
         for file in (".github/scripts/dependabot_merge.py", ".github/workflows/dependabot-merge.yml"):
-            hub = Hub({1: 0}, repair=1)
-            hub.file = file
-            hub.run()
-            self.assertEqual(hub.done, [], file)
+            for repair in (0, 1):  # a minor update, and a repair by carrier
+                hub = Hub({1: 0}, repair=repair)
+                hub.file = file
+                hub.run()
+                self.assertEqual(hub.done, [], (file, repair))
+
+    def test_a_red_commit_carrier_did_not_approve_goes_back_to_it(self):
+        for approved, done in (("h1", []), ("h0", ["ask again 1"])):
+            hub = Hub({1: 0}, breaks={"h1"})
+            hub.major = 1
+            with mock.patch.object(merge, "approved_commit", lambda *_, sha=approved: sha):
+                hub.run()
+            self.assertEqual(hub.done, done, approved)
 
     def test_a_person_cannot_pass_for_a_bot(self):
         person = {"committer": {"login": "ada"}}
