@@ -59,6 +59,7 @@ on:
       - TLA+ specs
       - Stable daily
       - Upgrade matrix
+      - Dependabot merge
     types: [completed]
     branches: [master]
   workflow_dispatch:
