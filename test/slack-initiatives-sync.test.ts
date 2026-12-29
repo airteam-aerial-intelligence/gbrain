@@ -21,6 +21,8 @@ import { slackSourceConfig } from '../src/core/slack/source-add.ts';
 import { parseSourceLifecycleArgs } from '../src/commands/sources-lifecycle-args.ts';
 import type { SlackInitiativesDeps } from '../src/core/slack/intake-sync.ts';
 import type { InitiativesConfig } from '../src/core/initiatives/model.ts';
+import { routeInitiativeFacts } from '../src/core/initiatives/route-facts.ts';
+import { connectorFactsSession } from '../src/core/facts/retire.ts';
 
 const NOW = Date.parse('2026-06-15T12:00:00Z');
 const HOUR = 3_600_000;
@@ -276,5 +278,26 @@ describe('client helpers', () => {
       fetchImpl: async () => json({ ok: false, error: 'not_in_channel' }) });
     await notIn.leaveChannel('CPUBLIC001');
     expect((await notIn.joinChannel('CPUBLIC001').catch(e => e)).channelId).toBe('CPUBLIC001');
+  });
+});
+
+describe('initiative fact routing', () => {
+  test('a fact from a day page (lowercase slug) reaches the initiative bound to the channel id, once', async () => {
+    const { id } = await source({ s_channels_from: 'initiatives' });
+    const slug = 'initiatives/route-real';
+    await engine.putPage(slug, { type: 'initiative', title: 'Route real', compiled_truth: 'Synthetic initiative.',
+      frontmatter: { type: 'initiative', status: 'in-progress', slack_channels: ['CROUTE0001'] } }, { sourceId: 'default' });
+    const add = (fact: string, day: string) => engine.executeRaw(
+      `INSERT INTO facts (fact, source, source_id, source_session, visibility) VALUES ($1, 'sync:import', $2, $3, 'world')`,
+      [fact, id, connectorFactsSession(id, day)]);
+    await add('The synthetic release moved to July.', 'slack/croute0001/2026-06-14');
+    await add('A fact from a channel no initiative is bound to.', 'slack/cother0001/2026-06-14');
+
+    const first = await routeInitiativeFacts(engine, ICFG, id, { channelNames: { CROUTE0001: 'proj-route' } });
+    expect(first).toMatchObject({ scanned: 2, routed: 1, skipped: 1, errors: [] });
+    const rows = await engine.executeRaw<{ fact: string }>(
+      `SELECT fact FROM facts WHERE source_id='default' AND entity_slug=$1 AND expired_at IS NULL`, [slug]);
+    expect(rows.map(r => r.fact)).toEqual(['The synthetic release moved to July.']);
+    expect(await routeInitiativeFacts(engine, ICFG, id)).toMatchObject({ scanned: 0, routed: 0 });
   });
 });
