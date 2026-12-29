@@ -4,8 +4,7 @@
  * validates and writes each result (`submit_maintenance_result`).
  *
  * The phases are the ones whose upstream run hands work to a model agent
- * (synthesize and patterns spawn subagents; drift and enrich_thin make judged
- * model calls). gbrain keeps every write decision: the result shape is checked
+ * (synthesize and patterns spawn subagents; drift makes judged model calls). gbrain keeps every write decision: the result shape is checked
  * per phase, pages land only under the item's slug_prefixes, a page that is not
  * this pipeline's own output is never overwritten, and every write carries the
  * derived-write trust cap of the rows the item's context exposed
@@ -16,6 +15,7 @@
  * submitted once. A repeated submit with the same idempotency_key returns the
  * first outcome; a planned item is re-offered until it is submitted.
  */
+import { RETIRED_PHASES } from '../phases.ts';
 import type { BrainEngine } from '../../engine.ts';
 import { maintenanceTransaction } from '../../persistence/attribution.ts';
 import { boundedBodyPrefixSql } from '../../page-window/bounded-lead.ts';
@@ -28,7 +28,7 @@ import { validateSlug } from '../../utils.ts';
 import type { PageType } from '../../types.ts';
 import type { TaintRef } from '../../trust/taint.ts';
 
-export const AGENTIC_PHASES: ReadonlySet<string> = new Set(['synthesize', 'patterns', 'drift', 'enrich_thin']);
+export const AGENTIC_PHASES: ReadonlySet<string> = new Set(['synthesize', 'patterns', 'drift']);
 const MAX_PLAN_ITEMS = 25;
 const MAX_RESULT_PAGES = 20;
 const MAX_PAGE_BODY = 100_000;
@@ -139,42 +139,6 @@ async function planDrift(engine: BrainEngine, cycleDate: string): Promise<Candid
   return out;
 }
 
-async function planEnrichThin(engine: BrainEngine, sourceId: string): Promise<Candidate[]> {
-  if ((await engine.getConfig('cycle.enrich_thin.enabled')) !== 'true') return [];
-  const { DEFAULT_THIN_THRESHOLD } = await import('../../enrich/thin.ts');
-  let types = ['person', 'company'];
-  const rawTypes = await engine.getConfig('cycle.enrich_thin.types');
-  // silent-read-ok: a malformed types setting keeps the default person/company list (the config read itself is outside the try)
-  try { const t = JSON.parse(rawTypes ?? 'null'); if (Array.isArray(t) && t.length) types = t.map(String); } catch { /* default */ }
-  const rows = await engine.executeRaw<{ id: number | string; slug: string; title: string | null; type: string; body: string | null; content_hash: string; inbound: number }>(
-    `SELECT p.id, p.slug, p.title, p.type, ${boundedBodyPrefixSql('p')} AS body, p.content_hash,
-            (SELECT count(*)::int FROM links l WHERE l.to_page_id = p.id) AS inbound
-       FROM pages p
-      WHERE p.source_id = $1 AND p.deleted_at IS NULL AND p.type = ANY($2::text[]) AND p.content_hash IS NOT NULL
-        AND length(${boundedBodyPrefixSql('p')}) < $3
-      ORDER BY inbound DESC, p.updated_at DESC LIMIT 50`, [sourceId, types, DEFAULT_THIN_THRESHOLD]);
-  const out: Candidate[] = [];
-  for (const r of rows.filter(r => Number(r.inbound) > 0)) {
-    const refs = await engine.executeRaw<{ id: number | string; slug: string; excerpt: string }>(
-      `SELECT f.id, f.slug, left(${boundedBodyPrefixSql('f')}, 1500) AS excerpt FROM links l JOIN pages f ON f.id = l.from_page_id
-        WHERE l.to_page_id = $1 AND f.deleted_at IS NULL AND COALESCE(f.frontmatter->>'visibility','') <> 'private' LIMIT 8`, [Number(r.id)]);
-    out.push({
-      item_id: `enrich:${sourceId}:${r.slug}:${r.content_hash.slice(0, 12)}`,
-      instructions: `Write a fuller profile of this ${r.type} page from the evidence (pages that mention it) and what the read operations find. `
-        + 'Keep every fact that is already on the page, cite where each new fact comes from with [[slug]], and invent nothing. '
-        + 'Return result = { "body": "<markdown, the complete new page body>" }, or { "skip": true } when the evidence adds nothing.',
-      context: { slug: r.slug, title: r.title ?? r.slug, type: r.type, current_body: r.body ?? '', evidence: refs.map(x => ({ slug: x.slug, excerpt: x.excerpt })) },
-      slug_prefixes: [r.slug],
-      allowed_operations: READ_OPS,
-      max_usd: 0.35,
-      source_id: sourceId,
-      taint: [{ table: 'pages', id: Number(r.id) }, ...refs.map(x => ({ table: 'pages' as const, id: Number(x.id) }))],
-      meta: { slug: r.slug, title: r.title ?? r.slug, type: r.type },
-    });
-  }
-  return out;
-}
-
 // ── plan ─────────────────────────────────────────────────────────────
 
 export interface PlanInput { phase: string; source_id?: string; max_items?: number; cursor?: string | null }
@@ -189,14 +153,14 @@ function offsetOf(cursor: string | null | undefined): number {
 
 export async function planMaintenance(engine: BrainEngine, input: PlanInput): Promise<PlanOutput> {
   const phase = String(input.phase ?? '');
+  if (RETIRED_PHASES.has(phase)) return { phase, items: [], next_cursor: null, done: true };
   if (!AGENTIC_PHASES.has(phase)) throw invalid(`${phase || '(none)'} is not an agentic phase: inline phases run through run_maintenance`);
   const sourceId = input.source_id ?? 'default';
   const { resolveCycleDate } = await import('../../cycle/cycle-date.ts');
   const cycleDate = await resolveCycleDate(engine);
   const all = phase === 'synthesize' ? await planSynthesize(engine, sourceId)
     : phase === 'patterns' ? await planPatterns(engine, sourceId, cycleDate)
-    : phase === 'drift' ? await planDrift(engine, cycleDate)
-    : await planEnrichThin(engine, sourceId);
+    : await planDrift(engine, cycleDate);
   const submitted = all.length ? new Set((await engine.executeRaw<{ item_id: string }>(
     "SELECT item_id FROM gbrain_maintenance_items WHERE phase = $1 AND state = 'submitted' AND item_id = ANY($2::text[])",
     [phase, all.map(c => c.item_id)])).map(r => r.item_id)) : new Set<string>();
@@ -332,31 +296,6 @@ async function writeDriftReport(engine: BrainEngine, cycleDate: string): Promise
   return [slug];
 }
 
-async function writeEnrich(engine: BrainEngine, plan: StoredPlan, result: unknown): Promise<string[]> {
-  const r = (result ?? {}) as Record<string, unknown>;
-  if (r.skip === true) return [];
-  if (typeof r.body !== 'string' || r.body.trim().length < 200 || r.body.length > 20_000) throw invalid('result.body must be markdown of 200..20000 characters, or result.skip true');
-  const slug = String(plan.meta.slug);
-  const { deriveTrust, lowerToDerivedTier, recordTaintEdges } = await import('../../trust/taint.ts');
-  const derivation = await deriveTrust(engine, plan.taint, { channel: 'derive:enrich_thin' });
-  const body = r.body;
-  await gateDerivedPage(engine, derivation.trust, { title: String(plan.context.title ?? slug), compiled_truth: body });
-  const ok = await maintenanceTransaction(engine, async tx => {
-    const [page] = await tx.executeRaw<{ id: number; content_hash: string | null; body_storage: string | null; type: string; title: string; frontmatter: Record<string, unknown> | string | null; timeline: string | null }>(
-      'SELECT id, content_hash, body_storage, type, title, frontmatter, timeline FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL', [plan.source_id, slug]);
-    if (!page?.content_hash || page.body_storage === 'segmented') return false; // inline-only writer
-    if (!plan.item_id.endsWith(`:${page.content_hash.slice(0, 12)}`)) return false; // the page changed since it was planned
-    await tx.createVersion(slug, { sourceId: plan.source_id });
-    const fm = (typeof page.frontmatter === 'string' ? JSON.parse(page.frontmatter) : page.frontmatter) ?? {};
-    const saved = await tx.putPage(slug, { type: page.type as PageType, title: page.title, compiled_truth: body, timeline: page.timeline ?? '',
-      frontmatter: { ...fm, enriched_by: 'external_executor', maintenance_item: plan.item_id } }, { sourceId: plan.source_id });
-    await lowerToDerivedTier(tx as never, 'pages', [Number(saved.id)], derivation.trust);
-    await recordTaintEdges(tx, { table: 'pages', id: Number(saved.id), sourceId: plan.source_id }, derivation.inputs);
-    return true;
-  });
-  return ok ? [slug] : [];
-}
-
 export async function submitMaintenanceResult(engine: BrainEngine, input: SubmitInput): Promise<SubmitOutput> {
   const phase = String(input.phase ?? '');
   if (!AGENTIC_PHASES.has(phase)) throw invalid(`${phase || '(none)'} is not an agentic phase`);
@@ -380,8 +319,6 @@ export async function submitMaintenanceResult(engine: BrainEngine, input: Submit
     extra = { verdict };
     await markSubmitted(engine, phase, input, { accepted: true, written: [], ...extra });
     written = await writeDriftReport(engine, String(plan.meta.cycle_date));
-  } else if (phase === 'enrich_thin') {
-    written = await writeEnrich(engine, plan, input.result);
   } else {
     written = await writeDerivedPages(engine, plan, phase, validatePagesResult(input.result, plan.slug_prefixes));
   }

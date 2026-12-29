@@ -1,21 +1,21 @@
 /**
- * decide storage: receipts, the spend ledger, calibrations and internal state,
- * read and written through the BrainEngine decide-store members (SQL once in
- * engine-sql/decide-store.ts, a record store on the Rust engine), so a brain that
- * is not SQL serves them too. This file keeps the buffering, the caches and the
- * share maths; it holds no SQL.
+ * decide storage: receipts, the spend ledger, calibrations and internal state, read and written
+ * through the BrainEngine decide-store members, so a brain that is not SQL serves them too. This
+ * file keeps the buffering, the caches and the share maths; it holds no SQL.
  *
  * Receipts and spend rows are buffered per process and flushed
  * fire-and-forget off the hot path (threshold or 5 s unref'd timer). The
  * buffers register with the background-work registry: the CLI's bounded
  * teardown drain ('exit') flushes residual rows with a 500 ms bound, and
- * engine disconnect ('disconnect') awaits only the in-flight flush. A hard
+ * engine disconnect ('disconnect') awaits only the in-flight flush. A receipt
+ * still being built (its salt is read from the brain first) counts as residual. A hard
  * kill loses buffered rows; the daily cap is soft in both directions.
  */
 import { createHmac, randomBytes } from 'node:crypto';
 import type { BrainEngine } from '../../engine.ts';
 import type { DecideCalibration } from '../../engine-sql/decide-store.ts';
 import { engineKey } from '../../engine-key.ts';
+import { isReadOnlyEngine } from '../../read-only-state.ts';
 import { registerBackgroundWorkDrainer, type BackgroundWorkDrainMode } from '../../background-work.ts';
 import { isValidOutcome } from './outcomes.ts';
 import type { DecideLane, DecideSlot, QuestionKind } from './types.ts';
@@ -131,12 +131,23 @@ export function recordReceipts(engine: BrainEngine, rows: readonly ReceiptRow[])
   for (const r of rows) {
     if (!isValidOutcome(r.slot, r.outcome)) throw new Error(`decide: outcome '${r.outcome}' is not in the canonical vocabulary for ${r.slot}`);
   }
+  if (isReadOnlyEngine(engine)) return;
   receipts.push(engine, rows);
 }
 
 export function recordSpend(engine: BrainEngine, row: SpendRow): void {
+  if (isReadOnlyEngine(engine)) return;
   spend.push(engine, [row]);
   bumpSpendCache(engine, row);
+}
+
+/** Receipts whose rows are still being built, so not in the buffer yet. */
+const building = new Set<Promise<void>>();
+
+export function trackReceiptBuild(build: Promise<void>): Promise<void> {
+  building.add(build);
+  void build.finally(() => building.delete(build));
+  return build;
 }
 
 /** Flush both buffers now (CLI commands that read what they just wrote, tests). */
@@ -148,7 +159,10 @@ export async function drainDecideWrites(timeoutMs: number, mode: BackgroundWorkD
   const bound = Math.min(timeoutMs, EXIT_FLUSH_BOUND_MS);
   const work = (async () => {
     await Promise.all([receipts.pending(), spend.pending()].map((p) => p?.catch(() => {})));
-    if (mode === 'exit') await flushDecideWrites();
+    while (mode === 'exit' && (building.size > 0 || receipts.hasBuffered() || spend.hasBuffered())) {
+      await Promise.all(building);
+      await flushDecideWrites();
+    }
   })();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<'timeout'>((resolve) => { timer = setTimeout(() => resolve('timeout'), bound); timer.unref?.(); });
@@ -164,6 +178,7 @@ registerBackgroundWorkDrainer({ name: 'decide-receipts', order: 6, drain: drainD
 export function __resetDecideStoreForTests(): void {
   receipts.reset();
   spend.reset();
+  building.clear();
   spendCache = new WeakMap();
   saltCache = new WeakMap();
 }
@@ -193,6 +208,9 @@ export function receiptSalt(engine: BrainEngine): Promise<string> {
   let cached = saltCache.get(engine);
   if (!cached) {
     cached = (async () => {
+      if (isReadOnlyEngine(engine)) {
+        return (await engine.readDecideState(SALT_KEY)) ?? randomBytes(32).toString('hex');
+      }
       const value = await engine.ensureDecideState(SALT_KEY, randomBytes(32).toString('hex'));
       if (!value) throw new Error('decide: receipt salt unavailable');
       return value;

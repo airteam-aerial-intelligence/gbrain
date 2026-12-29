@@ -16,31 +16,31 @@ const load_chunks = () => import('./ops/chunks.ts') as Promise<Record<string, un
 const load_claims = () => import('./ops/claims.ts') as Promise<Record<string, unknown>>;
 const load_code_intel = () => import('./ops/code-intel.ts') as Promise<Record<string, unknown>>;
 const load_connectors = () => import('./ops/connectors.ts') as Promise<Record<string, unknown>>;
+const load_continuity = () => import('./ops/continuity.ts') as Promise<Record<string, unknown>>;
 const load_correct = () => import('./ops/correct.ts') as Promise<Record<string, unknown>>;
 const load_embedding_migration = () => import('./ops/embedding-migration.ts') as Promise<Record<string, unknown>>;
 const load_entity_identity = () => import('./ops/entity-identity.ts') as Promise<Record<string, unknown>>;
-const load_executor = () => import('./ops/executor.ts') as Promise<Record<string, unknown>>;
+const load_episodes = () => import('./ops/episodes.ts') as Promise<Record<string, unknown>>;
 const load_extraction = () => import('./ops/extraction.ts') as Promise<Record<string, unknown>>;
 const load_facts = () => import('./ops/facts.ts') as Promise<Record<string, unknown>>;
 const load_feedback = () => import('./ops/feedback.ts') as Promise<Record<string, unknown>>;
-const load_file_transfer = () => import('./ops/file-transfer.ts') as Promise<Record<string, unknown>>;
 const load_files = () => import('./ops/files.ts') as Promise<Record<string, unknown>>;
 const load_find_pages = () => import('./ops/find-pages.ts') as Promise<Record<string, unknown>>;
 const load_graph_rank = () => import('./ops/graph-rank.ts') as Promise<Record<string, unknown>>;
 const load_household = () => import('./ops/household.ts') as Promise<Record<string, unknown>>;
 const load_image = () => import('./ops/image.ts') as Promise<Record<string, unknown>>;
 const load_ingest_log = () => import('./ops/ingest-log.ts') as Promise<Record<string, unknown>>;
-const load_initiatives = () => import('./ops/initiatives.ts') as Promise<Record<string, unknown>>;
 const load_insights = () => import('./ops/insights.ts') as Promise<Record<string, unknown>>;
 const load_jobs = () => import('./ops/jobs.ts') as Promise<Record<string, unknown>>;
 const load_known_names = () => import('./ops/known-names.ts') as Promise<Record<string, unknown>>;
 const load_learned = () => import('./ops/learned.ts') as Promise<Record<string, unknown>>;
 const load_ledger = () => import('./ops/ledger.ts') as Promise<Record<string, unknown>>;
+const load_libraries = () => import('./ops/libraries.ts') as Promise<Record<string, unknown>>;
 const load_links = () => import('./ops/links.ts') as Promise<Record<string, unknown>>;
+const load_list_pages = () => import('./ops/list-pages.ts') as Promise<Record<string, unknown>>;
 const load_loops = () => import('./ops/loops.ts') as Promise<Record<string, unknown>>;
 const load_memory_settings = () => import('./ops/memory-settings.ts') as Promise<Record<string, unknown>>;
 const load_notices = () => import('./ops/notices.ts') as Promise<Record<string, unknown>>;
-const load_notifications = () => import('./ops/notifications.ts') as Promise<Record<string, unknown>>;
 const load_onboarding = () => import('./ops/onboarding.ts') as Promise<Record<string, unknown>>;
 const load_orphans = () => import('./ops/orphans.ts') as Promise<Record<string, unknown>>;
 const load_page_append = () => import('./ops/page-append.ts') as Promise<Record<string, unknown>>;
@@ -48,6 +48,7 @@ const load_page_batch = () => import('./ops/page-batch.ts') as Promise<Record<st
 const load_page_edit = () => import('./ops/page-edit.ts') as Promise<Record<string, unknown>>;
 const load_page_upload = () => import('./ops/page-upload.ts') as Promise<Record<string, unknown>>;
 const load_pages = () => import('./ops/pages.ts') as Promise<Record<string, unknown>>;
+const load_payments = () => import('./ops/payments.ts') as Promise<Record<string, unknown>>;
 const load_persistence = () => import('./ops/persistence.ts') as Promise<Record<string, unknown>>;
 const load_policy = () => import('./ops/policy.ts') as Promise<Record<string, unknown>>;
 const load_propose = () => import('./ops/propose.ts') as Promise<Record<string, unknown>>;
@@ -64,10 +65,10 @@ const load_secrets = () => import('./ops/secrets.ts') as Promise<Record<string, 
 const load_skillopt = () => import('./ops/skillopt.ts') as Promise<Record<string, unknown>>;
 const load_skills_catalog = () => import('./ops/skills-catalog.ts') as Promise<Record<string, unknown>>;
 const load_sources = () => import('./ops/sources.ts') as Promise<Record<string, unknown>>;
+const load_stats = () => import('./ops/stats.ts') as Promise<Record<string, unknown>>;
 const load_storage_manifest = () => import('./ops/storage-manifest.ts') as Promise<Record<string, unknown>>;
 const load_sync_status = () => import('./ops/sync-status.ts') as Promise<Record<string, unknown>>;
 const load_tags = () => import('./ops/tags.ts') as Promise<Record<string, unknown>>;
-const load_take_proposals = () => import('./ops/take-proposals.ts') as Promise<Record<string, unknown>>;
 const load_takes = () => import('./ops/takes.ts') as Promise<Record<string, unknown>>;
 const load_timeline = () => import('./ops/timeline.ts') as Promise<Record<string, unknown>>;
 const load_transcripts = () => import('./ops/transcripts.ts') as Promise<Record<string, unknown>>;
@@ -83,14 +84,14 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "entity": [load_verbs, "verbOperations"],
   "synthesize": [load_verbs, "verbOperations"],
   "forget": [load_verbs, "verbOperations"],
-  "get_page": [load_pages, "pagesOperations"],
-  "put_page": [load_pages, "pagesOperations"],
-  "delete_page": [load_pages, "pagesOperations"],
-  "list_pages": [load_pages, "pagesOperations"],
-  "restore_page": [load_pages, "pagesOperations"],
-  "purge_deleted_pages": [load_pages, "pagesOperations"],
-  "capture": [load_pages, "pagesOperations"],
-  "fetch": [load_pages, "pagesOperations"],
+  "get_page": [load_pages, "pagesCoreOperations"],
+  "put_page": [load_pages, "pagesCoreOperations"],
+  "delete_page": [load_pages, "pagesCoreOperations"],
+  "list_pages": [load_list_pages, "listPagesOperations"],
+  "restore_page": [load_pages, "pagesLifecycleOperations"],
+  "purge_deleted_pages": [load_pages, "pagesLifecycleOperations"],
+  "capture": [load_pages, "pagesLifecycleOperations"],
+  "fetch": [load_pages, "pagesLifecycleOperations"],
   "find_pages": [load_find_pages, "findPagesOperations"],
   "edit_page": [load_page_edit, "pageEditOperations"],
   "append_page": [load_page_append, "pageAppendOperations"],
@@ -128,7 +129,7 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "get_timeline": [load_timeline, "timelineOperations"],
   "find_conflicts": [load_views, "viewsOperations"],
   "entity_timeline": [load_views, "viewsOperations"],
-  "get_stats": [load_admin, "adminOperations"],
+  "get_stats": [load_stats, "statsOperations"],
   "get_health": [load_admin, "adminOperations"],
   "run_doctor": [load_admin, "adminOperations"],
   "get_brain_health": [load_admin, "adminOperations"],
@@ -171,19 +172,18 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "file_url": [load_files, "filesOperations"],
   "file_register": [load_files, "filesOperations"],
   "file_verify": [load_files, "filesOperations"],
-  "file_upload_begin": [load_file_transfer, "fileTransferOperations"],
-  "file_upload_part": [load_file_transfer, "fileTransferOperations"],
-  "file_upload_commit": [load_file_transfer, "fileTransferOperations"],
-  "file_upload_abort": [load_file_transfer, "fileTransferOperations"],
-  "file_get": [load_file_transfer, "fileTransferOperations"],
   "storage_find": [load_storage_manifest, "storageManifestOperations"],
   "storage_get": [load_storage_manifest, "storageManifestOperations"],
   "storage_list": [load_storage_manifest, "storageManifestOperations"],
   "storage_register": [load_storage_manifest, "storageManifestOperations"],
   "storage_update": [load_storage_manifest, "storageManifestOperations"],
   "reveal_secret": [load_secrets, "secretsOperations"],
+  "request_purchase": [load_payments, "paymentsOperations"],
+  "purchase_status": [load_payments, "paymentsOperations"],
   "check_claims": [load_claims, "claimsOperations"],
   "correct": [load_correct, "correctOperations"],
+  "save_scoped_correction": [load_correct, "correctOperations"],
+  "correct_explain": [load_correct, "correctOperations"],
   "policy_check": [load_policy, "policyOperations"],
   "agent_policy": [load_policy, "policyOperations"],
   "policy_snapshot": [load_policy, "policyOperations"],
@@ -213,11 +213,6 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "accept_wakeshift_terms": [load_wakeshift, "wakeshiftOperations"],
   "list_watches": [load_wakeshift, "wakeshiftOperations"],
   "unwatch": [load_wakeshift, "wakeshiftOperations"],
-  "list_maintenance_phases": [load_executor, "executorOperations"],
-  "run_maintenance": [load_executor, "executorOperations"],
-  "plan_maintenance": [load_executor, "executorOperations"],
-  "submit_maintenance_result": [load_executor, "executorOperations"],
-  "list_events": [load_executor, "executorOperations"],
   "find_orphans": [load_orphans, "orphansOperations"],
   "rank_entities": [load_graph_rank, "graphRankOperations"],
   "get_calibration_profile": [load_calibration, "calibrationOperations"],
@@ -232,22 +227,6 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "takes_supersede": [load_takes, "takesOperations"],
   "takes_remove": [load_takes, "takesOperations"],
   "takes_rebuild": [load_takes, "takesOperations"],
-  "takes_proposals_list": [load_take_proposals, "takeProposalOperations"],
-  "takes_proposal_get": [load_take_proposals, "takeProposalOperations"],
-  "takes_proposal_accept": [load_take_proposals, "takeProposalOperations"],
-  "takes_proposal_reject": [load_take_proposals, "takeProposalOperations"],
-  "notify_status": [load_notifications, "notificationsOperations"],
-  "notify_backfill": [load_notifications, "notificationsOperations"],
-  "notify_drain": [load_notifications, "notificationsOperations"],
-  "notify_retry": [load_notifications, "notificationsOperations"],
-  "initiatives_list": [load_initiatives, "initiativeOperations"],
-  "initiative_status": [load_initiatives, "initiativeOperations"],
-  "initiative_start": [load_initiatives, "initiativeOperations"],
-  "initiative_bind_slack": [load_initiatives, "initiativeOperations"],
-  "finish_initiative": [load_initiatives, "initiativeOperations"],
-  "initiative_merge_apply": [load_initiatives, "initiativeOperations"],
-  "idea_submit": [load_initiatives, "initiativeOperations"],
-  "idea_resolve": [load_initiatives, "initiativeOperations"],
   "whoami": [load_sources, "sourcesOperations"],
   "sources_add": [load_sources, "sourcesOperations"],
   "sources_list": [load_sources, "sourcesOperations"],
@@ -259,6 +238,7 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "get_recent_salience": [load_salience, "salienceOperations"],
   "find_anomalies": [load_salience, "salienceOperations"],
   "get_recent_transcripts": [load_transcripts, "transcriptsOperations"],
+  "episode_query": [load_episodes, "episodesOperations"],
   "connectors_status": [load_connectors, "connectorsOperations"],
   "connector_sync": [load_connectors, "connectorsOperations"],
   "chronicle_day": [load_chronicle, "chronicleOperations"],
@@ -314,6 +294,8 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "reload_schema_pack": [load_schema_packs, "schemaPacksOperations"],
   "run_onboard": [load_skillopt, "skilloptOperations"],
   "run_skillopt": [load_skillopt, "skilloptOperations"],
+  "library_list": [load_libraries, "libraryOperations"],
+  "library_cite": [load_libraries, "libraryOperations"],
   "open_loops": [load_loops, "loopsOperations"],
   "loops_close": [load_loops, "loopsOperations"],
   "loops_mute": [load_loops, "loopsOperations"],
@@ -336,4 +318,6 @@ export const OPERATION_LOADERS: Record<string, readonly [() => Promise<Record<st
   "onboarding_off": [load_onboarding, "onboardingOperations"],
   "propose_jobs": [load_propose, "proposeOperations"],
   "propose_decide": [load_propose, "proposeOperations"],
+  "task_context": [load_continuity, "continuityOperations"],
+  "action_propose": [load_continuity, "continuityOperations"],
 };

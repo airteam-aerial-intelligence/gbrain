@@ -28,19 +28,20 @@ import { sqlQueryForEngine } from '../src/core/sql-query.ts';
 import { dispatchToolCall, type ToolResult } from '../src/mcp/dispatch.ts';
 import { __resetPrivateVisibilityCacheForTests } from '../src/core/search/private-visibility.ts';
 import { __resetHotMemoryCacheForTests, getBrainHotMemoryMeta } from '../src/core/facts/meta-hook.ts';
+import { withTrustPromotion } from '../src/core/persistence/context.ts';
 import { addGroup, addMember, bindCredential } from '../src/core/access/members.ts';
 import { linkMember } from '../src/core/access/actor.ts';
 import { memberPageSlug } from '../src/core/access/member-facts.ts';
 import { decideSingleFact, type SingleFactIntent } from '../src/core/facts/single-prepare.ts';
 import { prepareMemoryMutation } from '../src/core/persistence/memory-prepare.ts';
 import { runFactsRelink } from '../src/core/facts/relink.ts';
-import { runPhaseConsolidate } from '../src/core/cycle/phases/consolidate.ts';
 import { serializePageToMarkdown } from '../src/core/markdown.ts';
 import { lintContent } from '../src/commands/lint.ts';
 import type { AuthInfo } from '../src/core/ops/contract.ts';
 import { testBackends } from './helpers/test-backends.ts';
 import { isolatedPersistencePostgres } from './helpers/persistence-postgres.ts';
 import { withEnv } from './helpers/with-env.ts';
+import { readingEveryName, untimed } from './helpers/card-every-name.ts';
 import { readsUnscopedOnPurpose } from './helpers/reads-unscoped.ts';
 
 const DIMS = 1536;
@@ -165,6 +166,21 @@ for (const kind of testBackends()) {
       expect(row).toMatchObject({ visibility: 'private', source_markdown_slug: 'memory/members/bob-example' });
     }, 60_000);
 
+    test('an entity with no world fact: its card lists the member\'s own saved fact and nobody else\'s, as reading every name does', async () => {
+      const [world] = await engine.executeRaw<{ n: number }>("SELECT count(*)::int AS n FROM facts WHERE entity_slug = $1 AND visibility = 'world'", [ACME]);
+      expect(world!.n).toBe(0);
+      for (const [name, own] of [['alice', 'alice'], ['bobToken', 'bob'], ['bob', 'bob'], ['bare', null], ['unbound', null]] as const) {
+        for (const [op, params] of [['entity', { name: ACME }], ['context_pack', { entities: [ACME] }]] as const) {
+          if (op === 'entity' && !['bobToken', 'unbound'].includes(name)) continue;
+          const read = () => call(who[name](), op, params);
+          const out = await read();
+          expect({ name, op, isError: out.isError, alice: out.text.includes(CANARY.alice), bob: out.text.includes(CANARY.bob) })
+            .toEqual({ name, op, isError: false, alice: own === 'alice', bob: own === 'bob' });
+          expect(untimed(out.text)).toBe(untimed((await readingEveryName(engine, read)).text));
+        }
+      }
+    }, 60_000);
+
     test('each member recalls only its own facts; the bare client and an unbound credential recall neither', async () => {
       const mine = await call(who.alice(), 'recall', { query: 'harbor' });
       expect(mine.all).toContain(CANARY.alice);
@@ -179,6 +195,36 @@ for (const kind of testBackends()) {
         }
       }
     }, 60_000);
+
+    test('a member forget gives one fixed answer for a claim saved elsewhere', async () => {
+      const page = 'memory/members/bob-example';
+      await importFromContent(engine, 'notes/board-example', '---\ntype: note\nvisibility: private\n---\n# Board\n', { sourceId: SRC });
+      const forget = async (id: number) => {
+        const out = await call(who.bobToken(), 'forget', { id: String(id) });
+        return { isError: out.isError, text: out.text.replaceAll(`#${id}`, '#ID') };
+      };
+      const answers: string[] = [];
+      for (const [where, source, context] of [['notes/board-example', 'owner', null], [page, 'mcp:put_page', 'notes/board-example']] as const) {
+        for (const confirmed of [true, false]) {
+          const claim = `Bob chairs the harbor board (${where}, ${confirmed})`;
+          const saved = await remember(who.bobToken(), claim);
+          expect(saved.isError).toBe(false);
+          const own = Number(saved.json.id);
+          const [hidden] = await engine.executeRaw<{ id: number }>(`INSERT INTO facts (source_id, fact, kind, visibility, source, context, entity_slug, source_markdown_slug)
+            VALUES ($1, $2, 'fact', 'private', $3, $4, $5, $6) RETURNING id`, [SRC, claim, source, context, page, where]);
+          if (confirmed) await engine.transaction(tx => withTrustPromotion(tx, 'user_confirmed', () => tx.executeRaw("UPDATE facts SET trust_tier = 'user_confirmed' WHERE id = $1", [hidden!.id])));
+          const out = await forget(own);
+          expect(out.isError).toBe(true);
+          expect(out.text).toContain('claim_linked');
+          answers.push(out.text.replaceAll(/[0-9a-f]{8}-[0-9a-f-]{27}/g, 'UUID'));
+          const rows = await engine.executeRaw<{ expired_at: unknown }>('SELECT expired_at FROM facts WHERE id = ANY($1::bigint[])', [[own, hidden!.id]]);
+          expect(rows.map(r => r.expired_at)).toEqual([null, null]);
+          await engine.expireFactsByIds(SRC, [Number(hidden!.id)]);
+          expect((await forget(own)).isError).toBe(false);
+        }
+      }
+      expect(new Set(answers).size).toBe(1);
+    }, 120_000);
 
     test('a member fact is read only while its member page itself is readable: a page an operator marked private hides its facts too', async () => {
       const page = 'memory/members/alice-example';
@@ -559,26 +605,6 @@ for (const kind of testBackends()) {
       await withEnv({ ANTHROPIC_API_KEY: undefined, OPENAI_API_KEY: undefined }, () => runFactsRelink(engine, { sourceId: SRC, llm: false, config: {} as never }));
       const after = await engine.executeRaw<Record<string, unknown>>('SELECT source_markdown_slug FROM facts WHERE fact LIKE $1', ['%' + CANARY.alice + '%']);
       expect(after.every(r => r.source_markdown_slug === 'memory/members/alice-example')).toBe(true);
-    }, 60_000);
-
-    test('consolidation never turns member facts into takes on the entity page', async () => {
-      const BETA = 'companies/beta-example';
-      await importFromContent(engine, BETA, '---\ntype: company\ntitle: Beta Example\n---\n# Beta Example\n\nBeta example ships ledgers.', { sourceId: SRC });
-      expect((await remember(who.alice(), 'Beta example ledger launch slips to spring quarter ' + CANARY.alice + 'take', { entity: BETA })).isError).toBe(false);
-      const local = await dispatchToolCall(engine, 'remember', { fact: 'Beta example ledger launch slips to spring quarter controltake', provenance: 'operator', entity: BETA }, { remote: false, sourceId: SRC });
-      expect(local.isError).not.toBe(true);
-      // Two more copies of each (the write path would dedup them), so each page holds a cluster of three.
-      for (let n = 0; n < 2; n++) {
-        await engine.executeRaw(`INSERT INTO facts (source_id, entity_slug, fact, kind, visibility, notability, source, source_markdown_slug, confidence, embedding, embedding_model, embedded_text_hash, valid_from)
-          SELECT source_id, entity_slug, fact, kind, visibility, notability, source, source_markdown_slug, confidence, embedding, embedding_model, embedded_text_hash, valid_from - interval '1 day'
-          FROM facts WHERE entity_slug = $1 AND row_num IS NOT NULL`, [BETA]);
-      }
-      await engine.executeRaw("UPDATE facts SET valid_from = valid_from - interval '3 days' WHERE entity_slug = $1", [BETA]);
-      const result = await runPhaseConsolidate(engine, { sourceId: SRC, minOldestAgeMs: 0, minFactsPerBucket: 2 });
-      expect(result.status).not.toBe('fail');
-      const takes = (await engine.executeRaw<{ claim: string }>('SELECT t.claim FROM takes t JOIN pages p ON p.id = t.page_id WHERE p.source_id = $1', [SRC])).map(t => t.claim).join('\n');
-      expect(takes).toContain('controltake');
-      expect(takes).not.toContain(CANARY.alice);
     }, 60_000);
   });
 }

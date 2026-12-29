@@ -40,7 +40,6 @@ const D: Record<CyclePhase, [string, boolean, boolean]> = {
   patterns: ['Find cross-session patterns in recent reflections', true, true],
   synthesize_concepts: ['Synthesize concept pages from atoms (pack-gated)', true, false],
   recompute_emotional_weight: ['Recompute page emotional weight from tags and takes', false, false],
-  consolidate: ['Consolidate clusters of facts into takes', true, false],
   propose_takes: ['Propose gradeable takes from prose for review', true, false],
   grade_takes: ['Grade unresolved takes against evidence', true, false],
   calibration_profile: ['Aggregate resolved takes into a calibration profile', true, false],
@@ -49,12 +48,11 @@ const D: Record<CyclePhase, [string, boolean, boolean]> = {
   synthesize_people: ['Label people candidates with a model (default off)', true, false],
   drift: ['Judge soft-band takes against recent evidence and write a drift report', true, false],
   standing_questions: ['Refresh pinned standing questions', true, false],
-  ideas: ['Update idea lifecycle status and cluster similar ideas', false, false],
   chronicle: ['Extract Life Chronicle events from meetings, conversations and calendar pages', true, false],
   facts_drain: ['Run queued facts-absorb work inline, bounded per run and per day', true, false],
   conversation_facts_backfill: ['Backfill facts from older conversation pages', true, false],
-  enrich_thin: ['Enrich a few thin (stub) pages per source', true, false],
   skillopt: ['Optimize skills from recorded outcomes', true, false],
+  ideas: ['Update idea lifecycle status and cluster similar ideas', false, false],
   embed: ['Embed pages and chunks that have no current embedding', true, false],
   orphans: ['Find and report orphan pages', false, false],
   'schema-suggest': ['Suggest schema-pack changes from page usage', false, false],
@@ -62,6 +60,9 @@ const D: Record<CyclePhase, [string, boolean, boolean]> = {
   purge: ['Hard-delete soft-deleted pages and expired archived sources past the recovery window', false, false],
   bookkeeping_gc: ['Collect retention-bound bookkeeping rows and files', false, false],
 };
+
+/** Airteam fork: phases upstream removed that an executor workflow may still name; they end at once with nothing done. */
+export const RETIRED_PHASES: ReadonlySet<string> = new Set(['consolidate', 'enrich_thin']);
 
 /** Every cycle phase, in cycle order, with its catalogue entry. */
 export async function listPhases(): Promise<PhaseInfo[]> {

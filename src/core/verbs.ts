@@ -26,8 +26,10 @@
  */
 
 import { recordFunnelEvent, recordRememberOutcome } from './funnel.ts';
+import { appliesRemoteReadPolicy } from './search/private-visibility.ts';
 import type { Operation } from './operations.ts';
-import { WRITE_RECEIPT_SCHEMA, WRITE_REQUEST_PARAM, AGENT_CONTENT_PARAMS, CONTENT_ORIGIN_PARAM } from './persistence/params.ts';
+import type { ThinkResult } from './think/index.ts';
+import { WRITE_RECEIPT_SCHEMA, WRITE_REQUEST_PARAM, WRITE_WAIT_PARAM, PAGE_MUTATION_PARAMS, CONTENT_ORIGIN_PARAM } from './persistence/params.ts';
 import { WRITE_ERROR_CODES } from './persistence/types.ts';
 import { isStrictIsoDateTime } from './utils.ts';
 import { ENTITY_INCLUDE_META_PARAM, includeFullMeta, leanEntityCard } from './lean-meta.ts';
@@ -71,11 +73,11 @@ const remember: Operation = {
   description: 'Save {fact, provenance (required), `entity` (subject; recall needs it)} or items[]. Branch on `status`; write_pending: poll get_write_request.',
   callShape: REMEMBER_CALL_SHAPE,
   params: {
-    ...AGENT_CONTENT_PARAMS,
+    ...PAGE_MUTATION_PARAMS,
     fact: { type: 'string', description: 'One claim.' },
     items: {
       type: 'array',
-      description: '≤20 of {fact,entity,provenance,kind,ttl,visibility}',
+      description: '≤20 of {fact,entity,provenance,kind,ttl,visibility,content_origin}',
       items: { type: 'object' },
     },
     provenance: {
@@ -121,18 +123,39 @@ const remember: Operation = {
     claim_unit: { type: 'string', description: 'Typed claim unit, e.g. USD.', fullSurfaceOnly: true },
     claim_period: { type: 'string', description: 'Typed claim period, e.g. monthly.', fullSurfaceOnly: true },
     facet: { type: 'string', description: 'Profile facet (diet, allergy, size.shoe, brand, style, constraint, schedule, household, instruction, other); no entity: your own profile.', fullSurfaceOnly: true },
+    promote_from_library: { type: 'boolean', description: 'Explicit opt-in to save a quoted reference-library excerpt into personal memory (requires provenance).', fullSurfaceOnly: true },
+    wait_ms: { ...WRITE_WAIT_PARAM, fullSurfaceOnly: true },
+    // Listed last: before `fact` and `provenance`, a small model made up names for the fields after it.
+    content_origin: { ...CONTENT_ORIGIN_PARAM, fullSurfaceOnly: false },
   },
   mutating: true,
   scope: 'write',
   verb: true,
   annotations: { title: 'remember (memory write)', destructiveHint: false, idempotentHint: true },
   handler: async (ctx, p) => {
-    const [{ verbError }, { parseTtlParam }] = await Promise.all([import('./ops/contract.ts'), import('./ops/facts.ts')]);
+    const [{ verbError }, { parseTtlParam }, { memoryWaitLeft }] = await Promise.all([import('./ops/contract.ts'), import('./ops/facts.ts'), import('./persistence/verb-errors.ts')]);
+    const { wait_ms: wireWait, ...call } = p;
+    const waitLeft = memoryWaitLeft(wireWait);
+    p = call;
     if (p.items !== undefined) {
       const { runRememberBatch } = await import('./remember-batch.ts');
-      return runRememberBatch(ctx, p, remember.handler, (code, message, suggestion) => verbError(code as never, message, suggestion));
+      return runRememberBatch(ctx, p, remember.handler, (code, message, suggestion) => verbError(code as never, message, suggestion), waitLeft);
     }
     p = await (await import('./profile/remember.ts')).profileRemember(ctx, p);
+    const { checkLibraryFactPromotion, withoutQuoteMarker } = await import('./libraries/taint.ts');
+    if (typeof p.fact === 'string') {
+      const promoCheck = checkLibraryFactPromotion(p.fact, {
+        explicitPromotion: p.promote_from_library === true,
+        provenance: typeof p.provenance === 'string' ? p.provenance : undefined,
+      });
+      if (promoCheck.blocked) {
+        throw verbError('library_promotion_forbidden', promoCheck.reason!, 'Keep library findings as citations, or pass promote_from_library: true with provenance when the user explicitly asks to save an excerpt.');
+      }
+      if (promoCheck.slugs.length > 0) {
+        // The user asked for it, so from here on it is their own fact: with the marker of a fresh excerpt, every conversation that finds it would lose its replies.
+        p = { ...p, fact: withoutQuoteMarker(p.fact as string, promoCheck.slugs), provenance: withoutQuoteMarker(p.provenance as string, promoCheck.slugs) };
+      }
+    }
     const { unquoteFactText } = await import('./search/transcript-quote.ts');
     // #8377: a fact an agent copied out of a quoted read (recall, context_pack, hot memory) is stored without the fence.
     const fact = typeof p.fact === 'string' ? (ctx.remote === false ? p.fact : unquoteFactText(p.fact)).trim() : '';
@@ -232,7 +255,8 @@ const remember: Operation = {
       );
     }
     if (ctx.dryRun) {
-      parseTtlParam(p.ttl); // Dry runs still validate without admitting intent.
+      const { assertTtlAfterValidFrom } = await import('./facts/ttl-parse.ts');
+      assertTtlAfterValidFrom(parseTtlParam(p.ttl), p.valid_from, verbError); // Dry runs still validate without admitting intent.
       return {
         dry_run: true,
         action: 'remember',
@@ -244,7 +268,7 @@ const remember: Operation = {
     const { submitRememberMutation } = await import('./persistence/memory-mutations.ts');
     const { runMemoryWrite } = await import('./persistence/verb-errors.ts');
     const result = await runMemoryWrite(() => submitRememberMutation(ctx, { ...p, fact, provenance, kind, visibility, ...claim, ...(replaces !== undefined ? { replaces } : {}) },
-      undefined, { visibilityDefaulted: typeof p.visibility !== 'string' }));
+      waitLeft, { visibilityDefaulted: typeof p.visibility !== 'string' }));
     // F8: the explanation the CLI formatter prints, as a model-visible notice.
     if ((result as { degraded_dedup?: boolean } | null)?.degraded_dedup) {
       const { degradedDedupNotice } = await import('./interop-notices.ts');
@@ -297,7 +321,7 @@ const entity: Operation = {
           `Pass either name: "Alice Example" for one full card, or names: ["Alice Example", "WGCO"] (up to ${ENTITY_NAMES_MAX}) for compact rows.`);
       }
       const t0 = Date.now();
-      const { degraded, ...out } = await lookupEntityNames(ctx.engine, walk.home, names, { remote: ctx.remote !== false, sources: walk.sources, pinnedSource: typeof p.source_id === 'string' && p.source_id.trim() !== '', surfaceCeiling: ctx.surfaceCeiling, variants: p.variants !== false,
+      const { degraded, ...out } = await lookupEntityNames(ctx.engine, walk.home, names, { remote: appliesRemoteReadPolicy(ctx.remote), sources: walk.sources, pinnedSource: typeof p.source_id === 'string' && p.source_id.trim() !== '', surfaceCeiling: ctx.surfaceCeiling, variants: p.variants !== false,
         emitNotice: n => ctx.emitNotice?.(n) });
       // A failed lookup read is marked degraded (the shape search uses), never left as a clean found:false row.
       if (degraded?.length) ctx.emitResponseMeta?.('retrieval', { degraded });
@@ -317,8 +341,8 @@ const entity: Operation = {
     const t0 = Date.now();
     const { buildEntityCard } = await import('./verbs/entity-card.ts');
     const result = await buildEntityCard(ctx.engine, walk.home, name, {
-      remote: ctx.remote !== false, includeReferences: true, surfaceCeiling: ctx.surfaceCeiling, sources: walk.sources, variants: p.variants !== false,
-      omitQuarantined: ctx.remote !== false, // #5575: like get_page, a remote reader never gets a quarantined page's card
+      remote: appliesRemoteReadPolicy(ctx.remote), includeReferences: true, surfaceCeiling: ctx.surfaceCeiling, sources: walk.sources, variants: p.variants !== false,
+      omitQuarantined: appliesRemoteReadPolicy(ctx.remote), // #5575: like get_page, a remote reader never gets a quarantined page's card
       emitNotice: n => ctx.emitNotice?.(n),
     });
     // A failed lookup read rides _meta.retrieval.degraded: the call is marked `[gbrain degraded: entity_lookup_failed]`
@@ -367,6 +391,103 @@ const SYNTHESIS_FAILURE_CODES: Record<string, string> = {
   no_llm: 'NO_ANTHROPIC_API_KEY',
 };
 
+/** What an answer of `synthesize` is made from. */
+export type SynthesisResult = Pick<ThinkResult, 'answer' | 'answer_raw' | 'quote_check' | 'unverified_quotes' | 'citations' | 'gaps' | 'pagesGathered' | 'takesGathered' | 'modelUsed' | 'warnings' | 'synthesis_status' | 'extractive' | 'evidence_truncated' | 'usage'>;
+
+/** What `synthesize` says when no model could be asked. */
+export async function refuseUnanswered(result: Pick<ThinkResult, 'warnings'>): Promise<void> {
+  const { verbError } = await import('./ops/contract.ts');
+  // [c10] runThink degrades gracefully to a no-LLM stub RESULT; the protocol
+  // contract converts that state into an explicit `unavailable` error so
+  // agents branch on configure/retry instead of relaying a fake answer.
+  // Deliberately unconditional (fires even with a non-empty gather): an
+  // unconfigured key routed to the extractive fallback would be masked on
+  // every call and never get fixed.
+  if (result.warnings.includes('PAID_CALLS_OFF')) {
+    throw verbError('unavailable', 'synthesize needs a paid model call, and the owner turned those off for this connection.',
+      'Answer from recall and entity results instead; both work here. Only the owner can turn paid calls back on for this connection.', 'paid_calls_off');
+  }
+  if (result.warnings.includes('NO_ANTHROPIC_API_KEY')) {
+    // F9: a key enables paid calls, so the fix asks; the key never rides a command line.
+    const { chatKeyFix } = await import('./interop-notices.ts');
+    const e = verbError(
+      'unavailable',
+      'synthesize needs an LLM and none is configured.',
+      'Ask the user whether to add a chat-model API key (Anthropic or OpenAI; each synthesized answer is a paid call). Meanwhile recall and entity work without one: answer from their results.',
+      'chat gateway unconfigured (NO_ANTHROPIC_API_KEY)',
+    );
+    e.fix = chatKeyFix();
+    throw e;
+  }
+}
+
+/** The answer of `synthesize`, from what `think` or another engine made of the pages it found. */
+export async function synthesisAnswer(result: SynthesisResult, feedbackMeta: object = {}): Promise<object> {
+  const { verbError } = await import('./ops/contract.ts');
+  // Best-effort cost block [E5/m3]: actual tokens when the gateway reported
+  // usage, priced via the canonical table; nulls when accounting is absent.
+  const { canonicalLookup } = await import('./model-pricing.ts');
+  const usage = result.usage ?? null;
+  const pricing = canonicalLookup(result.modelUsed);
+  const usdEstimate =
+    usage && pricing
+      ? (usage.input_tokens * pricing.input + usage.output_tokens * pricing.output) / 1_000_000
+      : null;
+  const cost = {
+    model: result.modelUsed,
+    input_tokens: usage?.input_tokens ?? null,
+    output_tokens: usage?.output_tokens ?? null,
+    usd_estimate: usdEstimate,
+  };
+
+  // [WP2/T5+E2] compose-status precedence: 'ok' → the synthesized answer;
+  // any compose failure with a NON-EMPTY gather → the extractive fallback
+  // (quotes/cites ONLY gathered pages); compose failure with an EMPTY
+  // gather → typed error. An answer is NEVER fabricated from nothing
+  // (ENG-19). Defensive ?? 'ok' mirrors synthesisOk's back-compat posture.
+  const status = result.synthesis_status ?? 'ok';
+  if (status !== 'ok') {
+    if (result.extractive) {
+      return {
+        answer: result.extractive.answer,
+        sources: result.extractive.citations.map(c => c.page_slug),
+        citations: sourceQualifiedCitations(result.extractive.citations),
+        gaps: result.gaps,
+        cost,
+        synthesis_status: 'extractive_fallback',
+        pages_gathered: result.pagesGathered,
+        takes_gathered: result.takesGathered,
+        evidence_truncated: result.evidence_truncated ?? false,
+        warnings: result.warnings,
+        ...feedbackMeta,
+        protocol_version: MEMORY_VERBS_VERSION,
+      };
+    }
+    throw verbError(
+      'unavailable',
+      `retrieved ${result.pagesGathered} pages; compose failed: ${SYNTHESIS_FAILURE_CODES[status] ?? status}`,
+      'The LLM compose step failed and retrieval found nothing to fall back on. Rephrase or broaden the question (or the since/until window); if the code names the model or provider, fix the model config and retry.',
+      result.warnings.length > 0 ? result.warnings.join('; ') : undefined,
+    );
+  }
+
+  return {
+    answer: result.answer,
+    ...(result.answer_raw !== undefined ? { answer_raw: result.answer_raw, quote_check: result.quote_check, unverified_quotes: result.unverified_quotes } : {}),
+    sources: result.citations.map(c => c.page_slug),
+    citations: sourceQualifiedCitations(result.citations),
+    gaps: result.gaps,
+    cost,
+    synthesis_status: 'ok',
+    pages_gathered: result.pagesGathered,
+    takes_gathered: result.takesGathered,
+    evidence_truncated: result.evidence_truncated ?? false,
+    warnings: result.warnings,
+    ...feedbackMeta,
+    protocol_version: MEMORY_VERBS_VERSION,
+  };
+}
+
 const synthesize: Operation = {
   name: 'synthesize',
   mutating: false,
@@ -404,94 +525,15 @@ const synthesize: Operation = {
       ...(scope.sourceId !== undefined ? { sourceId: scope.sourceId } : {}),
       ...(scope.sourceIds !== undefined ? { allowedSources: scope.sourceIds } : {}),
       // Fail-closed: only a context that explicitly says local gets local.
-      remote: ctx.remote !== false,
+      remote: appliesRemoteReadPolicy(ctx.remote),
       // #3734: activate takes' vector retrieval arm for the synthesize verb.
       embedQuestion: (q) => embedQueryWithPrefix(ctx.engine, q),
     });
 
-    // [c10] runThink degrades gracefully to a no-LLM stub RESULT; the protocol
-    // contract converts that state into an explicit `unavailable` error so
-    // agents branch on configure/retry instead of relaying a fake answer.
-    // Deliberately unconditional (fires even with a non-empty gather): an
-    // unconfigured key routed to the extractive fallback would be masked on
-    // every call and never get fixed.
-    if (result.warnings.includes('NO_ANTHROPIC_API_KEY')) {
-      // F9: a key enables paid calls, so the fix asks; the key never rides a command line.
-      const { chatKeyFix } = await import('./interop-notices.ts');
-      const e = verbError(
-        'unavailable',
-        'synthesize needs an LLM and none is configured.',
-        'Ask the user whether to add a chat-model API key (Anthropic or OpenAI; each synthesized answer is a paid call). Meanwhile recall and entity work without one: answer from their results.',
-        'chat gateway unconfigured (NO_ANTHROPIC_API_KEY)',
-      );
-      e.fix = chatKeyFix();
-      throw e;
-    }
-
-    // Best-effort cost block [E5/m3]: actual tokens when the gateway reported
-    // usage, priced via the canonical table; nulls when accounting is absent.
-    const { canonicalLookup } = await import('./model-pricing.ts');
-    const usage = result.usage ?? null;
-    const pricing = canonicalLookup(result.modelUsed);
-    const usdEstimate =
-      usage && pricing
-        ? (usage.input_tokens * pricing.input + usage.output_tokens * pricing.output) / 1_000_000
-        : null;
-    const cost = {
-      model: result.modelUsed,
-      input_tokens: usage?.input_tokens ?? null,
-      output_tokens: usage?.output_tokens ?? null,
-      usd_estimate: usdEstimate,
-    };
-
-    // [WP2/T5+E2] compose-status precedence: 'ok' → the synthesized answer;
-    // any compose failure with a NON-EMPTY gather → the extractive fallback
-    // (quotes/cites ONLY gathered pages); compose failure with an EMPTY
-    // gather → typed error. An answer is NEVER fabricated from nothing
-    // (ENG-19). Defensive ?? 'ok' mirrors synthesisOk's back-compat posture.
-    const status = result.synthesis_status ?? 'ok';
+    await refuseUnanswered(result);
     const { recordThinkAnswer, feedbackMetaFields } = await import('./feedback/record.ts');
     const feedbackMeta = feedbackMetaFields(await recordThinkAnswer(ctx, 'synthesize', result));
-    if (status !== 'ok') {
-      if (result.extractive) {
-        return {
-          answer: result.extractive.answer,
-          sources: result.extractive.citations.map(c => c.page_slug),
-          citations: sourceQualifiedCitations(result.extractive.citations),
-          gaps: result.gaps,
-          cost,
-          synthesis_status: 'extractive_fallback',
-          pages_gathered: result.pagesGathered,
-          takes_gathered: result.takesGathered,
-          evidence_truncated: result.evidence_truncated ?? false,
-          warnings: result.warnings,
-          ...feedbackMeta,
-          protocol_version: MEMORY_VERBS_VERSION,
-        };
-      }
-      throw verbError(
-        'unavailable',
-        `retrieved ${result.pagesGathered} pages; compose failed: ${SYNTHESIS_FAILURE_CODES[status] ?? status}`,
-        'The LLM compose step failed and retrieval found nothing to fall back on. Rephrase or broaden the question (or the since/until window); if the code names the model or provider, fix the model config and retry.',
-        result.warnings.length > 0 ? result.warnings.join('; ') : undefined,
-      );
-    }
-
-    return {
-      answer: result.answer,
-      ...(result.answer_raw !== undefined ? { answer_raw: result.answer_raw, quote_check: result.quote_check, unverified_quotes: result.unverified_quotes } : {}),
-      sources: result.citations.map(c => c.page_slug),
-      citations: sourceQualifiedCitations(result.citations),
-      gaps: result.gaps,
-      cost,
-      synthesis_status: 'ok',
-      pages_gathered: result.pagesGathered,
-      takes_gathered: result.takesGathered,
-      evidence_truncated: result.evidence_truncated ?? false,
-      warnings: result.warnings,
-      ...feedbackMeta,
-      protocol_version: MEMORY_VERBS_VERSION,
-    };
+    return synthesisAnswer(result, feedbackMeta);
   },
   cliHints: { name: 'synthesize', positional: ['question'] },
 };
@@ -507,20 +549,24 @@ const forget: Operation = {
   name: 'forget',
   idempotent: true,
   outputRedaction: 'no_stored_text',
-  description: 'Expire a fact by fact_id (not slug). Idempotent; audit kept.',
+  description: 'Expire fact_id and all facts with its words, any date. Idempotent.',
   params: {
     request_id: WRITE_REQUEST_PARAM,
     fact_id: { type: 'string', description: 'From remember/recall.' },
     id: { type: 'string', description: 'fact_id alias.' },
     reason: { type: 'string', description: 'Audit note.' },
     semantic_review: { type: 'boolean', description: 'false: skip overnight rewording review.', fullSurfaceOnly: true },
+    wait_ms: { ...WRITE_WAIT_PARAM, fullSurfaceOnly: true },
   },
   mutating: true,
   scope: 'write',
   verb: true,
   annotations: { title: 'forget (expire a fact)', destructiveHint: true, idempotentHint: true },
   handler: async (ctx, p) => {
-    const { verbError } = await import('./ops/contract.ts');
+    const [{ verbError }, { memoryWaitLeft }] = await Promise.all([import('./ops/contract.ts'), import('./persistence/verb-errors.ts')]);
+    const { wait_ms: wireWait, ...call } = p;
+    const waitLeft = memoryWaitLeft(wireWait);
+    p = call;
     const toId = (key: 'fact_id' | 'id', v: unknown) => {
       if (v === undefined || v === null) return '';
       if (typeof v === 'string') return v.trim();
@@ -561,7 +607,7 @@ const forget: Operation = {
     const { fact_id: _factId, ...rest } = p;
     const { submitForgetMutation } = await import('./persistence/memory-mutations.ts');
     const { runMemoryWrite } = await import('./persistence/verb-errors.ts');
-    const out = await runMemoryWrite(() => submitForgetMutation(ctx, 'forget', { ...rest, id: rawId, ...(reason ? { reason } : {}) }));
+    const out = await runMemoryWrite(() => submitForgetMutation(ctx, 'forget', { ...rest, id: rawId, ...(reason ? { reason } : {}) }, waitLeft));
     recordFunnelEvent('withdrawal');
     return out;
   },
@@ -910,6 +956,7 @@ export const RESPONSE_SCHEMAS: Record<VerbName, Record<string, unknown>> = {
       id: { type: 'string' },
       expired: { type: 'boolean', description: 'true = this call expired the fact; false = it was ALREADY expired (idempotent re-forget).' },
       reason: { type: ['string', 'null'] },
+      also_expired: { type: 'array', items: { type: 'string' }, description: 'Other facts this call expired (up to 100): they had the same text (letter case and sentence punctuation aside), whatever their date or number. Absent when there were none.' },
       write_request: WRITE_RECEIPT_SCHEMA,
       similar_active: {
         type: 'object',
@@ -936,8 +983,8 @@ export const RESPONSE_SCHEMAS: Record<VerbName, Record<string, unknown>> = {
       },
     },
   },
-  // v0.45.7 (issue #1) — ambient recall. World-only by default; include_private
-  // widens all arms (local trusted callers only). protocol_version stays 1.
+  // v0.45.7 (issue #1) — ambient recall. Private records for the brain owner only
+  // (context/own-session.ts). protocol_version stays 1.
   context_pack: {
     type: 'object',
     required: ['protocol_version', 'entities', 'cards', 'open_threads', 'facts'],

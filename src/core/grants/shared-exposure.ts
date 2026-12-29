@@ -29,13 +29,15 @@ import { renderCliNotices } from '../agent-markers.ts';
 import { isHumanStderr } from '../interaction.ts';
 import { hasScope } from '../scope.ts';
 import { localFederatedSourceIds, resolveSourceWithTier } from '../source-resolver.ts';
+import { NO_SOURCES } from '../source-id.ts';
 import { privatePagesFilterFragmentFast, resolveExcludePrivatePages } from '../search/private-visibility.ts';
 import { pageTypesForAllowed } from '../facts/conversation-types.ts';
 import type { PrincipalGrant } from './model.ts';
 import { expandReadShared } from './read-shared.ts';
 import { sqlQueryForEngine } from '../sql-query.ts';
 import { brainServes } from '../access/serves.ts';
-import { memberFloorScope } from '../access/member-sources.ts';
+import { isSourceFederated } from '../sources-load.ts';
+import { memberFloorScope, type ReadScopeOpts } from '../access/member-sources.ts';
 import { STDIO_MAY_ACT_FOR_KEY } from '../access/audience.ts';
 
 export const NOTICE_CODE = 'unscoped_multi_user_token';
@@ -69,7 +71,7 @@ export interface ChatCensus { sources: string[]; chat_pages: number; channels: n
  * resolves them: an unscoped legacy token reads the default source plus every
  * federated source (serve-http's noGrantFederatedScope), minus other members'
  * personal sources when it is bound to a member other than the owner
- * (GST-3747, memberFloorScope); an unscoped OAuth
+ * (GST-3747, memberFloorScope), and for an on_behalf_of `audience` minus those not bound to each person it names; an unscoped OAuth
  * client reads `default`; a scalar grant its source; a federated grant its
  * read set. A credential without read scope reads nothing.
  *
@@ -80,20 +82,20 @@ export interface ChatCensus { sources: string[]; chat_pages: number; channels: n
  * grant) reads nothing whatever the switch says. When the shared set cannot be
  * read the stored list stands, as the verifiers do.
  */
-export async function credentialReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant, 'principal' | 'scopes' | 'sources' | 'readShared'>, member: string | null = null): Promise<string[]> {
+export async function credentialReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant, 'principal' | 'scopes' | 'sources' | 'readShared'>, member: string | null = null, audience: readonly string[] | null = null): Promise<string[]> {
   if (!hasScope(grant.scopes, 'read')) return [];
-  const stored = await storedReadSources(engine, grant, member);
+  const stored = await storedReadSources(engine, grant, member, audience);
   if (grant.readShared !== true || grant.sources.kind === 'none' || (grant.sources.kind === 'default' && grant.principal.kind === 'legacy_token')) return stored;
   return (await expandReadShared(sqlQueryForEngine(engine), stored, member)).sources;
 }
 
-async function storedReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant, 'principal' | 'sources'>, member: string | null): Promise<string[]> {
+async function storedReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant, 'principal' | 'sources'>, member: string | null, audience: readonly string[] | null): Promise<string[]> {
   switch (grant.sources.kind) {
     case 'default': {
       if (grant.principal.kind !== 'legacy_token') return ['default'];
       const floor = await localFederatedSourceIds(engine, 'default', 'seed_default').catch(() => undefined);
-      if (!floor) return ['default'];
-      return (await memberFloorScope(engine, { sourceId: 'default', localFederatedSourceIds: floor }, async () => member)).localFederatedSourceIds ?? floor;
+      const scope: ReadScopeOpts = await memberFloorScope(engine, { sourceId: 'default', localFederatedSourceIds: floor }, async () => member, audience);
+      return scope.localFederatedSourceIds ?? (scope.sourceId === NO_SOURCES ? [] : ['default']);
     }
     case 'scalar': return [grant.sources.writeSource];
     case 'federated': return [...grant.sources.readSources];
@@ -108,19 +110,41 @@ async function storedReadSources(engine: BrainEngine, grant: Pick<PrincipalGrant
  * the switch do not, unless they name it.
  */
 export async function federateReaders(engine: BrainEngine, sourceId: string): Promise<{ tokens: { read: string[]; not: string[] }; clients: { read: string[]; not: string[] } }> {
-  const { grantFromTokenRow, grantFromRow, grantFromClient } = await import('./model.ts');
   const out = { tokens: { read: [] as string[], not: [] as string[] }, clients: { read: [] as string[], not: [] as string[] } };
+  for (const { kind, name, reads } of await liveCredentialReads(engine)) out[kind][reads.includes(sourceId) ? 'read' : 'not'].push(name);
+  return out;
+}
+
+/** Every live token and OAuth client with the sources it reads (credentialReadSources). */
+async function liveCredentialReads(engine: BrainEngine): Promise<Array<{ kind: 'tokens' | 'clients'; name: string; reads: string[] }>> {
+  const { grantFromTokenRow, grantFromRow, grantFromClient } = await import('./model.ts');
+  const out: Array<{ kind: 'tokens' | 'clients'; name: string; reads: string[] }> = [];
   const member = (row: Record<string, unknown>) => typeof row.member_id === 'string' ? row.member_id : null;
   for (const row of await engine.executeRaw<Record<string, unknown>>('SELECT * FROM access_tokens WHERE revoked_at IS NULL ORDER BY name, id')) {
-    const reads = await credentialReadSources(engine, grantFromTokenRow(row), member(row));
-    out.tokens[reads.includes(sourceId) ? 'read' : 'not'].push(String(row.name));
+    out.push({ kind: 'tokens', name: String(row.name), reads: await credentialReadSources(engine, grantFromTokenRow(row), member(row)) });
   }
   for (const row of await engine.executeRaw<Record<string, unknown>>("SELECT * FROM oauth_clients WHERE (to_jsonb(oauth_clients)->>'deleted_at') IS NULL ORDER BY client_name, client_id")) {
     const grant = grantFromRow(row);
-    const reads = await credentialReadSources(engine, grantFromClient(grant), member(row));
-    out.clients[reads.includes(sourceId) ? 'read' : 'not'].push(grant.clientName || grant.clientId);
+    out.push({ kind: 'clients', name: grant.clientName || grant.clientId, reads: await credentialReadSources(engine, grantFromClient(grant), member(row)) });
   }
   return out;
+}
+
+/**
+ * Who reads source `to` and not source `from`, as the subject and verb of a sentence ("the connection x reads"), or null when nobody
+ * does: everyone, when only `to` is on the floor of the connections without a source list; the people `from` is
+ * reserved for being fewer (access_member_sources); or single connections with a list. This is what a page gains by
+ * moving from one to the other (persistence/page-move.ts).
+ */
+export async function readersGained(engine: BrainEngine, from: { id: string; config: unknown }, to: { id: string; config: unknown }): Promise<string | null> {
+  const floor = (source: { id: string; config: unknown }) => source.id === 'default' || isSourceFederated(source.config);
+  if (floor(to) && !floor(from)) return 'every connection without its own list of sources reads';
+  const bound = await engine.executeRaw<{ source_id: string; member_id: string }>('SELECT source_id, member_id FROM access_member_sources WHERE source_id IN ($1, $2) ORDER BY member_id', [from.id, to.id]);
+  const [own, theirs] = [from.id, to.id].map(id => bound.filter(row => row.source_id === id).map(row => row.member_id)) as [string[], string[]];
+  if (own.length && (!theirs.length || theirs.some(member => !own.includes(member)))) return `more people than ${own.join(', ')} can read`;
+  const gained = (await liveCredentialReads(engine)).filter(({ reads }) => reads.includes(to.id) && !reads.includes(from.id)).map(({ name }) => name);
+  if (!gained.length) return null;
+  return gained.length === 1 ? `the connection ${gained[0]} reads` : `${gained.length} connections (${gained.slice(0, 3).join(', ')}${gained.length > 3 ? ', ...' : ''}) read`;
 }
 
 /** What a local stdio server reads with no per-call source_ids (src/mcp/server.ts resolveMcpStdioSourceScope). */

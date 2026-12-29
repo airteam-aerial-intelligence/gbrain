@@ -133,11 +133,11 @@ export const HANDLER_COVERAGE: Record<string, { covered: ContractCase } | { exem
   'autopilot-global-maintenance': { exempt: 'brain-wide maintenance; selects no connector source' },
   'backlinks': { exempt: 'filesystem back-link writer for checkout sources; refused on managed brains (backlinks-managed-refusal test)' },
   'chronicle_extract': { exempt: 'Life Chronicle extraction over conversation transcripts, not connector pages; owned by wave 7 (ops/chronicle.ts)' },
-  'consolidate': { exempt: 'dream consolidate phase over the facts table; not scoped to a connector source' },
+  'consolidate': { exempt: 'the step is gone; a queued job ends as skipped and writes nothing' },
   'contextual_reindex_per_chunk': { exempt: 'chunk-level reindex child of contextual retrieval; writes content_chunks only (unguarded)' },
   'embed': { exempt: 'chunk embedding; writes content_chunks only (unguarded); embed_backfill drives the source-scoped path' },
   'embed-catch-up': { exempt: 'brain-wide embedding catch-up over the same path embed_backfill drives' },
-  'enrich': { exempt: 'operator-requested entity enrichment; not an automatic connector job' },
+  'enrich': { exempt: 'a job an older version queued for the removed thin-page filling; its handler does nothing' },
   'extract-ner': { exempt: 'opt-in NER over checkout sources; not dispatched for connector sources' },
   'extract-takes-from-pages': { exempt: 'takes extraction; covered by managed-takes tests, not dispatched for connector sources' },
   'extract-timeline-from-meetings': { exempt: 'operator-requested backfill; the db timeline path is covered by extract_timeline_db' },
@@ -164,6 +164,7 @@ export const HANDLER_COVERAGE: Record<string, { covered: ContractCase } | { exem
   'unify-types': { exempt: 'operator type unification migration' },
   // Airteam fork.
   'initiative_finish': { exempt: 'finishes one initiative in the configured initiatives source (Slack sync, merge plan); runs no connector-source maintenance; test/initiatives-merge.test.ts drives it' },
+  'unify-types-checked': { exempt: 'operator type unification migration, as a submitted unify-types is queued' },
 };
 
 const USAGE = { input_tokens: 10, output_tokens: 10, cache_read_tokens: 0, cache_creation_tokens: 0 };

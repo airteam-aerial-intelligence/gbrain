@@ -4,7 +4,7 @@
 <!-- Regenerate: bun run scripts/generate-tool-catalog.ts -->
 <!-- Freshness-guarded by scripts/check-tool-catalog-fresh.sh (bun run verify). -->
 
-Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **Starter** marks membership in the ~35-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
+Every non-localOnly operation on the MCP surface: 207 tools across 36 areas. **Starter** marks membership in the ~37-op `starter` surface (`src/mcp/surface.ts`); **Gate** names the config key that must be true before remote callers see/call the op (`gbrain config set <key> true`). What a given token actually sees is further filtered per request by scope, bound-client fence, publish gates, and the per-client surface — see `docs/operations/mcp-surface-runbook.md`. Area names are non-contractual groupings.
 
 ## action-ledger
 
@@ -23,7 +23,7 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `get_health` | Brain health dashboard (embed coverage, stale pages, orphans) — remote callers see counters confined to their source grant. | admin |  |  |
 | `get_stats` | Brain statistics (page count, chunk count, etc.) — remote callers see counters confined to their source grant. | admin |  |  |
 | `get_status_snapshot` | Snapshot for `gbrain status` thin-client mode: sync freshness + last cycle + queue depths + worker liveness. | admin |  |  |
-| `get_usage` | Aggregate usage + cost of all provider calls (chat, expansion, embedding, rerank, subagent) from the chat_usage_log ledger (per-model, per-phase and per-kind token counts, cache reads/writes, USD estimates) with explicit coverage fields. | admin |  |  |
+| `get_usage` | Aggregate chat usage + cost from the chat_usage_log ledger (per-model and per-phase token counts, cache reads/writes, USD estimates) with explicit coverage fields. | admin |  |  |
 | `get_write_attribution` | Admin read: who created and who last changed a page, or one of its facts, takes or timeline entries. | admin |  |  |
 | `mute_notice` | Mute a coaching or info notice (or first_run_decisions) for this client. | write | yes |  |
 | `quarantine_list` | List quarantined (hidden) and optionally content-flagged pages by scanning page frontmatter, newest-updated first. | admin |  |  |
@@ -56,6 +56,13 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `chronicle_since` | Life Chronicle: events + timeline entries on or after a date, optionally filtered by event kind. | read |  |  |
 | `volunteer_chronicle` | Life Chronicle agent-orientation: the recent timeline (last N days) + the current validity-resolved ontology for the named entities, in one zero-LLM payload, so an agent orients before acting. | read |  |  |
 
+## continuity
+
+| Tool | Description | Scope | Starter | Gate |
+|---|---|---|---|---|
+| `action_propose` | Proposal-only worker submission of an outbound action intent (always starts in proposed state). | write |  |  |
+| `task_context` | Read-only lookup of the active cross-harness task, append-only owner corrections, pending action intents, and bounded Turn-1 continuity envelope (<= 2 KB). | read |  |  |
+
 ## correct
 
 | Tool | Description | Scope | Starter | Gate |
@@ -77,23 +84,17 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `extract_entities` | Extract entity names (people, companies) from text and create/update their brain stub pages. | write |  |  |
 | `extraction_pending` | List what waits for review: unverified auto-extracted entity stubs (pending; promote or reject them with extraction_review), facts saved without an entity (unattributed; relink each with remember entity + replaces, never forget first), and, when include names it, recently created entity pages whose name is one edit or one acronym letter from another entity (possible_duplicates; flag only, never merged). | read |  |  |
 
+## episodes
+
+| Tool | Description | Scope | Starter | Gate |
+|---|---|---|---|---|
+| `episode_query` | Read-only cited projection over enrolled engineering episodes for one exact source and project (timeline, tree, search, recurrence, or event view). | read |  | `mcp.publish_episodes` |
+
 ## facts
 
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `purge_fact` | Owner-only, trusted local CLI on the brain host (`gbrain forget <id> --purge`). | admin |  |  |
-
-## files
-
-| Tool | Description | Scope | Starter | Gate |
-|---|---|---|---|---|
-| `file_get` | Return a stored file's bytes: png/jpeg/gif/webp images as an image you can see, any other file as data_base64. | files |  |  |
-| `file_list` | List files stored in the brain's file storage, optionally for one page. | files |  |  |
-| `file_upload_abort` | Drop a pending upload begun with file_upload_begin and every byte staged for it. | files |  |  |
-| `file_upload_begin` | Start uploading a file (image, PDF, any binary) into the brain's file storage from anywhere, remote callers included. | files |  |  |
-| `file_upload_commit` | Finish an upload begun with file_upload_begin: checks the received bytes against the declared size and SHA-256, stores the file (<page_slug>/<filename>, or unsorted/<hash>-<filename>) and records it, and with import: true turns an image into a searchable image page. | files |  |  |
-| `file_upload_part` | Send one part of an upload begun with file_upload_begin in mode "parts": the base64 of bytes [(part-1)*part_max_bytes, part*part_max_bytes). | files |  |  |
-| `file_url` | Return a URL for a stored file: on S3-compatible and Supabase storage a signed download link valid for one hour. | files |  |  |
 
 ## household
 
@@ -109,7 +110,7 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | Tool | Description | Scope | Starter | Gate |
 |---|---|---|---|---|
 | `get_brain_identity` | Brain identity + counters for thin-client banner — remote callers see counters confined to their source grant. | read |  |  |
-| `whoami` | Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user. | read | yes |  |
+| `whoami` | Your identity: transport, scopes and, over OAuth, client, source_id and federated_read. | read | yes |  |
 
 ## ingest
 
@@ -117,19 +118,6 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 |---|---|---|---|---|
 | `get_ingest_log` | Recent ingestion log entries: what was already imported, and when. | read | yes |  |
 | `log_ingest` | Record one ingestion event (source type, reference, pages updated, summary) in the brain's ingest log. | write |  |  |
-
-## initiatives
-
-| Tool | Description | Scope | Starter | Gate |
-|---|---|---|---|---|
-| `finish_initiative` | Finish an active initiative as done or cancelled. | write |  |  |
-| `idea_resolve` | Set an idea's status by hand and record who did it, when and why: accepted (approved, not planned yet), rejected, obsolete, withdrawn, or open to reopen. | write |  |  |
-| `idea_submit` | Add an idea (problem + proposal). | write |  |  |
-| `initiative_bind_slack` | Bind a Slack channel (name or id) to an active initiative: its messages and threads are synced and their facts land on the initiative. | write |  |  |
-| `initiative_merge_apply` | Apply the merge plan of a finished (done) initiative to its target pages: facts added, replaced (old kept as history) or withdrawn, new project pages created, timeline entries linking back. | write |  |  |
-| `initiative_start` | Create an initiative: requirements as the page body, the ideas it implements, the project/concept pages it changes (targets; none = it becomes a new project), tracker key and optionally a Slack channel to bind. | write |  |  |
-| `initiative_status` | One initiative: status, recent facts collected (Slack, meetings, remember) with provenance, ideas it implements, targets, Slack channels, merge state and the finish job (finish_job: queued, active, completed or failed). | read |  |  |
-| `initiatives_list` | List ideas or initiatives with status (filter by status). | read |  |  |
 
 ## insights
 
@@ -156,25 +144,27 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `get_job` | Get job status and details by ID. | admin |  |  |
 | `get_job_progress` | Get structured progress for a running job. | admin |  |  |
 | `get_job_stats` | Job queue statistics. | admin |  |  |
-| `list_events` | Read work signals from the brain's outbox (source_changed, ingest_received, github_webhook, facts_pending, embed_backlog), oldest first, after a cursor. | executor |  |  |
 | `list_jobs` | List background jobs with optional status/queue/name filters; pass fields to project each job to the columns you need. | admin |  |  |
-| `list_maintenance_phases` | Maintenance phases an external executor can run: kind inline (run in bounded slices) or agentic (planned items an agent completes and submits back), whether a phase needs a source, and whether it spends on a model. | read |  |  |
 | `list_watches` | List what this connection is watching through Wakeshift (jobs, write requests and crons: open watches, plus ones that ended in the last day) with their state: open, delivered, dead or ended. | write |  | `mcp.publish_wakeshift` |
 | `pause_job` | Pause a waiting, active or delayed background job. | admin |  |  |
-| `plan_maintenance` | Plan work items for an agentic maintenance phase (synthesize, patterns, drift, enrich_thin). | executor |  |  |
 | `replay_job` | Replay a completed/failed/dead job, optionally with modified data | admin |  |  |
 | `resume_job` | Resume a paused background job (back to waiting). | admin |  |  |
 | `retry_job` | Re-queue a failed or dead background job. | admin |  |  |
-| `run_maintenance` | Run one bounded slice (about 60 s) of an inline maintenance phase under the brain cycle lock. | executor |  |  |
 | `send_job_message` | Send a sidechannel message to a running job's inbox (for jobs that read steering messages). | admin |  |  |
 | `submit_agent` | Submit an agent job (agent scope; client-bound tools and budget). | agent | yes |  |
 | `submit_job` | Submit a background job. | admin |  |  |
-| `submit_maintenance_result` | Submit the result of one planned agentic maintenance item. | executor |  |  |
 | `unwatch` | Stop watching: ends this connection's open Wakeshift watches on one job, write request or cron (or one watch by its id), so no wake comes for it. | write |  | `mcp.publish_wakeshift` |
 | `wait_job` | Wait until a job is completed, failed, dead or cancelled (at most 55 s per call), then return it like get_job plus terminal. | admin |  |  |
 | `watch_cron` | This tool notifies you: it has gbrain wake this conversation through Wakeshift the next time the named cron reports its run (ok or failed) with gbrain wakeshift emit. | admin |  | `mcp.publish_wakeshift` |
 | `watch_job` | This tool notifies you: it has gbrain wake this conversation through Wakeshift when job id finishes (completed, failed, dead or cancelled), so you can stop polling. | admin |  | `mcp.publish_wakeshift` |
 | `watch_write_request` | This tool notifies you: it has gbrain wake this conversation through Wakeshift when your write request settles (committed, failed, conflict or cancelled), so you can stop polling get_write_request after write_pending. | write |  | `mcp.publish_wakeshift` |
+
+## libraries
+
+| Tool | Description | Scope | Starter | Gate |
+|---|---|---|---|---|
+| `library_cite` | Reopen and cryptographically verify a cit:v1 reference-library citation from read-only storage or local cache. | read | yes |  |
+| `library_list` | List attached external reference libraries authorized for this caller (read-only). | read | yes |  |
 
 ## links
 
@@ -225,9 +215,10 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `context_pack` | Core memory, cards, threads, facts (max 8 entities, zero LLM). | read | yes |  |
 | `delta` | Pages, facts, thread events changed since a cursor, zero LLM. | read | yes |  |
 | `entity` | Entity card, zero LLM. | read | yes |  |
-| `forget` | Expire a fact by fact_id (not slug). | write | yes |  |
-| `recall` | Facts by entity, since or session_id; `query` also searches pages. | read | yes |  |
+| `forget` | Expire fact_id and all facts with its words, any date. | write | yes |  |
+| `recall` | Facts by entity, since or session_id; `query` also searches pages; for a period: since + until. | read | yes |  |
 | `remember` | Save {fact, provenance (required), `entity` (subject; recall needs it)} or items[]. | write | yes |  |
+| `save_scoped_correction` | Propose a correction the user should never have to repeat. | write |  |  |
 | `synthesize` | [EXPENSIVE / SLOW: LLM calls] Cited answer to a broad question across pages. | read | yes |  |
 
 ## onboarding
@@ -259,7 +250,7 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `capture` | Quick note ("just remember this"): slugged under inbox/ by date + hash (idempotent). | write | yes |  |
 | `commit_page_upload` | Write an upload's page once every part is sent; returns put_page's receipt. | write |  |  |
 | `delete_page` | Soft-delete a page and remove its markdown file from the source working tree (the source local_path, or sync.repo_path when the source has none). | write |  |  |
-| `edit_page` | Partial edit: prefer this over put_page for small changes. | write | yes |  |
+| `edit_page` | Small changes: prefer this over put_page. | write | yes |  |
 | `fetch` | Fetch the full text of one search result by its opaque, source-qualified `id` (OpenAI deep-research contract: the search/fetch pair). | read |  |  |
 | `find_pages` | Find pages by name or path (what ls/find would answer), sorted by slug. | read |  |  |
 | `get_chunks` | Return a page's indexed content chunks (the units search ranks), in chunk_index order, 50 at a time by default. | read |  |  |
@@ -283,6 +274,13 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `unpurge_page` | Owner-only (`gbrain pages unpurge <slug>`). | admin |  |  |
 | `upload_page_part` | Send the next part of an upload: part equals next_part, the whole call within part_max_frame_bytes, cut between code points. | write |  |  |
 | `whois` | Exact identity lookup: entity pages whose email, phone, title or declared alias equals an email address, phone number or name, ignoring case, accents and quotes; phones compare in one canonical form (+, country code, digits). | read |  |  |
+
+## payments
+
+| Tool | Description | Scope | Starter | Gate |
+|---|---|---|---|---|
+| `purchase_status` | Where a purchase you asked for stands: waiting, confirmed by the shop, refused, at the bank, or not sure. | read |  |  |
+| `request_purchase` | Ask the owner to pay for one thing with the card saved in GBrain. | write |  |  |
 
 ## questions
 
@@ -379,10 +377,6 @@ Every non-localOnly operation on the MCP surface: 223 tools across 34 areas. **S
 | `takes_add` | Record a take (typed claim) on a page: fact / take / bet / hunch, with a holder (who holds the belief: world, people/<slug>, companies/<slug>, or brain), weight 0..1, and optional source/since date. | write |  |  |
 | `takes_calibration` | Calibration curve: resolved correct/incorrect bets binned by stated weight; observed vs predicted per bucket. | read |  |  |
 | `takes_list` | List takes (typed/weighted/attributed claims) filtered by holder/kind/active/etc. | read |  |  |
-| `takes_proposal_accept` | Accept a pending take proposal: writes it as a take into the page's takes fence (markdown-canonical, the same write takes_add makes) and marks the proposal accepted. | write |  |  |
-| `takes_proposal_get` | Read one take proposal by id (any status): claim, kind, holder, weight, page, and the decision once made. | read |  |  |
-| `takes_proposal_reject` | Reject a pending take proposal (optional reason). | write |  |  |
-| `takes_proposals_list` | List take proposals: claims the dream cycle proposed from pages, waiting for review (accept with takes_proposal_accept, reject with takes_proposal_reject). | read |  |  |
 | `takes_resolve` | Resolve a take: quality correct / incorrect / partial / unresolvable, with optional evidence text and measured value/unit. | write |  |  |
 | `takes_scorecard` | Calibration scorecard for resolved bets: counts, accuracy, Brier (correct ∨ incorrect only), partial_rate. | read |  |  |
 | `takes_search` | Keyword search across takes (pg_trgm similarity over claim text) | read |  |  |

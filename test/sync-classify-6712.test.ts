@@ -30,7 +30,8 @@ function reference(s: SyncPathState): SyncClass {
   if (!s.hold) return rest;
   if (s.level !== null && (rest === 'matched' || rest === 'import')) return 'held';
   const dirtySettled = (s.tree !== null && !!s.record?.blobOids.includes(s.tree)) || (s.diskOid !== null && !!s.record?.blobOids.includes(s.diskOid)) || s.published;
-  return SETTLED.has(rest) || (rest === 'dirty' && dirtySettled) ? 'held' : rest;
+  const spellingSettled = s.spelling === 'legacy' && !(s.retried && !s.hold);
+  return SETTLED.has(rest) || (rest === 'dirty' && dirtySettled) || (rest === 'spelling' && spellingSettled) ? 'held' : rest;
 }
 
 function referenceAfterHold(s: SyncPathState): SyncClass {
@@ -68,7 +69,11 @@ function referenceAfterHold(s: SyncPathState): SyncClass {
     case 'FdP': case 'Fdp': {
       if (adoptable) return 'adopt';
       const keepDbWrite = !s.attested && s.record?.revision != null && s.keepDb && s.mode === 'committed' && s.dirty === 'clean';
-      return s.hold?.retried && !keepDbWrite && !s.attested && !s.dbOnly ? 'drift' : 'db_ahead';
+      if (s.hold?.retried && !keepDbWrite && !s.attested && !s.dbOnly) return 'drift';
+      // #13300: the page's own last write was in this file, and the clean checkout has the last imported bytes back.
+      const writtenHash = s.dbOnly ? null : s.attested?.hash ?? null;
+      const undone = writtenHash !== null && s.levelSha256 !== null && s.levelSha256 !== writtenHash && s.mode === 'committed' && (CLEAN.has(s.dirty) || s.dirty === 'deleted');
+      return undone ? 'drift' : 'db_ahead';
     }
     case 'fDP': case 'fdP': return adoptable ? 'adopt' : 'import';
     case 'fdp':
@@ -119,11 +124,19 @@ describe('rows (v3.2 §2.3)', () => {
     ['10 a baseline-equal legacy marker without a deletion settles nothing (b1)', { page: null, record: null, marker: { kind: 'legacy', blobOids: ['A'] } }, 'import', false],
     ['10 a legacy-marked path under a full obligation imports (b5)', { page: null, record: null, marker: { kind: 'legacy', blobOids: ['A'], deletion: 'req-1' }, fullObligation: true }, 'import', false],
     ['10 a legacy-marked file that changed imports', { tree: 'B', level: 'B', page: null, record: null, marker: { kind: 'legacy', blobOids: ['A'] } }, 'import', false],
+    ['10 an unheld retried proven legacy deletion stays legacy_same (never silently resurrects deleted page)', { page: null, record: null, marker: { kind: 'legacy', blobOids: ['A'], deletion: 'req-1' }, retried: true }, 'legacy_same', true],
+    ['10 an unheld retried unproven legacy marker imports', { page: null, record: null, marker: { kind: 'legacy', blobOids: ['A'] }, retried: true }, 'import', false],
+    ['10 a held retried legacy-marked path still stands as held', { page: null, record: null, marker: { kind: 'legacy', blobOids: ['A'], deletion: 'req-1' }, hold: { atLevel: true, rescreenDue: false, retried: true }, retried: true }, 'held', true],
+    ['8 an unheld retried deleted-marked path stays deleted_same (never resurrects purged page)', { page: null, record: null, marker: { kind: 'deleted', blobOids: ['A'] }, retried: true }, 'deleted_same', true],
+    ['2 an unheld retried legacy spelling twin refuses so sync holds it (#12197)', { page: null, record: null, spelling: 'legacy', retried: true }, 'spelling', false],
     ['11 dirty, absorbed', { dirty: 'modified', diskOid: 'C' }, 'dirty', true],
     ['11 dirty, not absorbed', { tree: 'B', level: 'B', dirty: 'modified', diskOid: 'C' }, 'dirty', false],
     ['11 dirty unknown is never clean', { tree: 'B', level: 'B', dirty: 'unknown', diskOid: null }, 'dirty', false],
     ['11 dirty, published', { tree: 'B', level: 'B', dirty: 'staged', diskOid: 'C', published: true }, 'dirty', true],
     ['12 matched', {}, 'matched', true],
+    ['12 #13300 a write undone in its own file is held, not kept', { page: { live: true, revision: 'R2', originMatches: true }, attested: { hash: sha('B'), arm1: false } }, 'drift', false],
+    ['12 #13300 the same page while its write is still open waits for it', { page: { live: true, revision: 'R2', originMatches: true }, attested: { hash: sha('B'), arm1: false }, openWork: true }, 'drift', false],
+    ['12 #13300 the same page over uncommitted bytes', { page: { live: true, revision: 'R2', originMatches: true }, attested: { hash: sha('B'), arm1: false }, dirty: 'modified' }, 'dirty', true],
     ['13 adopt by hash', { tree: 'B', level: 'B', levelSha256: 'h', attested: { hash: 'h', arm1: false } }, 'adopt', true],
     ['13 adopt by revision (arm 1, pre-PR 0 record)', { record: { blobOids: ['A'], revision: null, parserSame: true }, attested: { hash: null, arm1: true } }, 'adopt', true],
     ['14 reparse: parser changed on fileSame ∧ dbSame', { record: { blobOids: ['A'], revision: 'R1', parserSame: false } }, 'reparse', false],
@@ -198,7 +211,7 @@ const stateArb: fc.Arbitrary<SyncPathState> = fc.record({
     { atLevel: true, rescreenDue: true, retried: false }, { atLevel: true, rescreenDue: false, retried: true }, { atLevel: true, rescreenDue: false, retried: false, deletionSide: true }),
   marker: fc.constantFrom<SyncPathState['marker']>(null, { kind: 'deleted', blobOids: ['A'] }, { kind: 'deleted', blobOids: [] }, { kind: 'legacy', blobOids: ['A'] }, { kind: 'legacy', blobOids: ['A'], deletion: 'req-1' }),
   baseline: fc.constantFrom<string | null>(null, 'A', 'B'),
-  spelling: fc.boolean(), episodeUnsatisfied: fc.boolean(), fullObligation: fc.boolean(), keepDb: fc.boolean(), openWork: fc.boolean(),
+  spelling: fc.constantFrom<SyncPathState['spelling']>(false, true, 'legacy'), retried: fc.boolean(), episodeUnsatisfied: fc.boolean(), fullObligation: fc.boolean(), keepDb: fc.boolean(), openWork: fc.boolean(),
   removedFile: fc.constantFrom<true | undefined>(undefined, true),
 }).map(({ working, removedFile, ...raw }) => {
   // Consistency the pass guarantees: committed L = T[p] and Dp only for T paths; working L = the bytes, present ⇔ L.

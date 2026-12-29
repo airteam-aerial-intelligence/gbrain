@@ -23,9 +23,15 @@
  * gateway-down errors are absorbed into NULL-embedding rows.
  */
 
+import { onOffWord } from '../config-switches.ts';
+import { anyEmbedSkippedByOwner } from '../embed-skip.ts';
 import { observationDateLine, observationDateRule, parseExtractedEventDate, type ObservationDate } from '../ai/date-grounding.ts';
-import { chat, embedOne, isAvailable, getEmbeddingModel } from '../ai/gateway.ts';
-import { classifyGlobalLlmError, UNPARSEABLE_RESPONSE_CODE } from '../ai/errors.ts';
+import { isSpendHookStop } from '../spend-hook/setting.ts';
+import { BudgetExhausted } from '../budget/budget-tracker.ts';
+import { chat, embed, isAvailable, getEmbeddingModel } from '../ai/gateway.ts';
+import { classifyGlobalLlmError, readProviderFailureSignals, UNPARSEABLE_RESPONSE_CODE } from '../ai/errors.ts';
+import { isEmbeddingZeroNormError } from '../ai/embedding-guard.ts';
+import { readPartialEmbedProgress } from '../ai/embed-batch-plan.ts';
 import { stripReasoningBlocks } from '../llm-json.ts';
 import type { ChatResult } from '../ai/gateway.ts';
 import { INJECTION_PATTERNS, restoreNeutralized } from '../think/sanitize.ts';
@@ -33,11 +39,13 @@ import { resolveModelDetailed, type ResolveSource } from '../model-config.ts';
 import { normalizeModelId, splitProviderModelId } from '../model-id.ts';
 import type { BrainEngine, NewFact, FactKind, FactAttribution } from '../engine.ts';
 import { normalizeExtractedMetricLabel } from './extract-from-fence.ts';
+import { rethrowIfAborted } from '../abort-check.ts';
 import { classifyNoiseTurn, isAgentMetaTalk } from '../transcripts/agent-noise-scrubber.ts';
 import { resolveNoiseScrubberConfig } from './noise-scrubber-config.ts';
 import { CHANGE_CUE } from './slots.ts';
 import { isNullLikeEntity } from './write-single.ts';
 import { isAIInvocationPolicyError } from '../ai/invocation-guard.ts';
+import { withoutLibraryText } from '../libraries/envelope-markers.ts';
 
 /**
  * v0.31 (D15): kill-switch for fact extraction.
@@ -150,15 +158,12 @@ export interface ExtractorVariant {
   attribution?: boolean;
 }
 
-const flagIs = (v: string | null, values: readonly string[]) => v != null && values.includes(v.trim().toLowerCase());
-const FLAG_ON = ['true', 'on', '1'] as const;
-const FLAG_OFF = ['false', 'off', '0'] as const;
 const readFlag = (engine: BrainEngine, key: string) => Promise.resolve().then(() => engine.getConfig(key)).catch(() => null);
 
 export async function getExtractorVariant(engine?: BrainEngine): Promise<ExtractorVariant> {
   if (!engine) return {};
   const [grounding, attribution] = await Promise.all([readFlag(engine, 'extraction.date_grounding'), readFlag(engine, 'facts.attribution')]);
-  return { dateGrounding: !flagIs(grounding, FLAG_OFF), attribution: !flagIs(attribution, FLAG_OFF) };
+  return { dateGrounding: onOffWord(grounding) !== false, attribution: onOffWord(attribution) !== false };
 }
 
 /**
@@ -166,7 +171,7 @@ export async function getExtractorVariant(engine?: BrainEngine): Promise<Extract
  * per-consumer check (preregistration amendment 3, results in
  * docs/eval/decisions/p2-e2-heldout/): dream synthesis, extract_atoms and
  * propose_takes passed and follow the fact-extraction default (on unless the
- * setting is false/off/0); life chronicle events did not clear the
+ * setting is an off word); life chronicle events did not clear the
  * unresolved-phrase criterion and stays on its current prompt unless the
  * setting is explicitly true.
  */
@@ -176,7 +181,7 @@ const OPT_IN_CONSUMERS: ReadonlySet<DateGroundingConsumer> = new Set(['chronicle
 export async function isConsumerDateGroundingOn(engine: BrainEngine | undefined, consumer: DateGroundingConsumer): Promise<boolean> {
   if (!engine) return false;
   const raw = await readFlag(engine, 'extraction.date_grounding');
-  return OPT_IN_CONSUMERS.has(consumer) ? flagIs(raw, FLAG_ON) : !flagIs(raw, FLAG_OFF);
+  return onOffWord(raw) ?? !OPT_IN_CONSUMERS.has(consumer);
 }
 
 /**
@@ -291,6 +296,8 @@ export interface ExtractInput {
   /** Abort signal for shutdown propagation. */
   abortSignal?: AbortSignal;
   embedding?: FactEmbeddingSignature | null;
+  /** The pages the turn comes from: while the owner's `embed_skip` is on one of them, the facts get no vector (#13533). */
+  origin?: { sourceId: string; slugs: ReadonlyArray<string | null | undefined> };
   /** Cap on number of facts returned per turn. Defaults to 10. */
   maxFactsPerTurn?: number;
   /**
@@ -659,10 +666,11 @@ export async function extractFactsFromTurnWithOutcome(
   input: ExtractInput,
 ): Promise<ExtractFactsOutcome> {
   if (input.isDreamGenerated) return { ok: true, facts: [] };
-  if (!input.turnText) return { ok: true, facts: [] };
+  const ownText = withoutLibraryText(input.turnText);
+  if (!ownText.trim()) return { ok: true, facts: [] };
 
   const scrubberCache: ScrubberCache = { value: null };
-  const preScrub = await scrubTurnBeforeCap(input.turnText, input.engine, scrubberCache);
+  const preScrub = await scrubTurnBeforeCap(ownText, input.engine, scrubberCache);
   if (!preScrub.ok) return { ok: false, reason: 'provider_error', error: preScrub.error };
   if (preScrub.skip) return { ok: true, facts: [] };
   const turnSource = preScrub.text;
@@ -740,11 +748,10 @@ export async function extractFactsFromTurnWithOutcome(
       // provider's prompt cache instead of paying full input for it each time.
       cacheSystem: true,
     });
-    // #2113: never checked pre-fix — a truncated response (stopReason
-    // 'length', e.g. reasoning tokens eating the cap on mandatory-reasoning
-    // models) produced unparseable JSON and silently extracted zero facts.
-    // Retry ONCE at double the cap, then surface the truncation loudly.
+    // #2113: a truncated response (stopReason 'length', e.g. reasoning tokens eating the cap on
+    // mandatory-reasoning models) is unparseable JSON. Retry ONCE at double the cap, then surface it loudly.
     if (result.stopReason === 'length') {
+      rethrowIfAborted(input.abortSignal, 'facts extract aborted');
       process.stderr.write(
         `[facts-extract] WARN: extractor output truncated at maxTokens=${maxTokens} ` +
         `(model=${model}); retrying once at ${maxTokens * 2}\n`,
@@ -769,9 +776,10 @@ export async function extractFactsFromTurnWithOutcome(
       }
     }
   } catch (err) {
-    // Re-throw aborts. Strict callers receive a failure outcome; the historical
-    // wrapper below converts that outcome to [] for best-effort call sites.
-    if (isAbort(err)) throw err;
+    // Re-throw aborts. Strict callers receive a failure outcome; the wrapper below turns it into [] for best-effort call sites.
+    rethrowIfAborted(input.abortSignal, 'facts extract aborted');
+    if (effectiveMaxTokens > maxTokens && isSpendHookStop(err)) return { ok: false, reason: 'truncated_output', model };
+    if (isAbort(err) || isAIInvocationPolicyError(err)) throw err;
     return { ok: false, reason: 'provider_error', model, error: err };
   }
 
@@ -786,6 +794,7 @@ export async function extractFactsFromTurnWithOutcome(
   let parsedShape = parseExtractorJsonDetailed(result.text);
   if (!parsedShape ||
       (parsedShape.invalidCandidates > 0 && parsedShape.facts.length === 0)) {
+    rethrowIfAborted(input.abortSignal, 'facts extract aborted');
     process.stderr.write(
       `[facts-extract] WARN: extractor returned malformed output (model=${model}); ` +
       'retrying once with an explicit JSON-only reminder\n',
@@ -803,7 +812,10 @@ export async function extractFactsFromTurnWithOutcome(
         responseSchema,
       });
     } catch (err) {
-      if (isAbort(err)) throw err;
+      rethrowIfAborted(input.abortSignal, 'facts extract aborted');
+      // Asking again was stopped after a paid answer: that answer was the bad one, so it counts, and isn't paid for every hour.
+      if (isSpendHookStop(err)) return { ok: false, reason: 'malformed_output', model };
+      if (isAbort(err) || isAIInvocationPolicyError(err)) throw err;
       return { ok: false, reason: 'provider_error', model, error: err };
     }
 
@@ -882,22 +894,6 @@ export async function extractFactsFromTurnWithOutcome(
       ? candidate.notability as FactNotability
       : 'medium';
 
-    let embedding: Float32Array | null = null;
-    let embeddingModel: string | null = null;
-    try {
-      if (embedFacts) {
-        embeddingModel = input.embedding?.model ?? getEmbeddingModel();
-        embedding = await embedOne(factText, { abortSignal: input.abortSignal, inputType: 'document', embeddingModel,
-          ...(input.embedding ? { embeddingModel: input.embedding.model, dimensions: input.embedding.dimensions } : {}) });
-      }
-    } catch (err) {
-      input.abortSignal?.throwIfAborted();
-      if (isAbort(err) || isAIInvocationPolicyError(err)) throw err;
-      // Gateway-down → NULL embedding; classifier still runs without
-      // fast-path. (eE8 distinction.)
-      embedding = null;
-    }
-
     // v0.35.4 (D-CDX-2) — typed-claim threading. Normalize the metric label
     // here so all storage paths see canonical lowercase snake_case names.
     // Value is already a finite number from parseExtractorJson; unit and
@@ -925,8 +921,8 @@ export async function extractFactsFromTurnWithOutcome(
       source_session: input.sessionId ?? null,
       confidence,
       notability,
-      embedding,
-      embedding_model: embedding ? embeddingModel : null,
+      embedding: null,
+      embedding_model: null,
       claim_metric: claimMetric,
       claim_value:  claimValue,
       claim_unit:   claimUnit,
@@ -941,6 +937,16 @@ export async function extractFactsFromTurnWithOutcome(
     });
   }
 
+  if (embedFacts && facts.length > 0 && !(input.engine && input.origin && await anyEmbedSkippedByOwner(input.engine, input.origin.sourceId, input.origin.slugs))) {
+    const vectors = await embedFactTexts(facts.map(f => f.fact), input);
+    const embeddingModel = vectors.some(Boolean) ? input.embedding?.model ?? getEmbeddingModel() : null;
+    facts.forEach((f, i) => {
+      if (!vectors[i]) return;
+      f.embedding = vectors[i]!;
+      f.embedding_model = embeddingModel;
+    });
+  }
+
   if (junkSkipped > 0) {
     process.stderr.write(
       `[facts-extract] junk filter dropped ${junkSkipped} candidate(s) (source=${input.source})\n`,
@@ -948,6 +954,33 @@ export async function extractFactsFromTurnWithOutcome(
   }
 
   return { ok: true, facts };
+}
+
+/** Statuses with which a provider refuses a request for what one of its texts holds. */
+const INPUT_REFUSAL_STATUSES = new Set([400, 413, 422]);
+
+/**
+ * One embedding request for all facts of a turn (#13227), aligned with `texts`. A null leaves that fact without a
+ * vector: it is stored anyway, and the classifier runs without its fast path. When the provider refuses the request
+ * because of its input, each text is sent alone, so one refused text costs only its own vector. An outage, a rate
+ * limit or a bad key is not retried here.
+ */
+async function embedFactTexts(texts: string[], input: ExtractInput): Promise<(Float32Array | null)[]> {
+  try {
+    return await embed(texts, { abortSignal: input.abortSignal, inputType: 'document',
+      embeddingModel: input.embedding?.model ?? getEmbeddingModel(), dimensions: input.embedding?.dimensions });
+  } catch (err) {
+    rethrowIfAborted(input.abortSignal, 'facts extract aborted');
+    // The facts themselves are paid for: a spending limit or hook that stops their embedding must not lose them.
+    if (isAbort(err) || (isAIInvocationPolicyError(err) && !(err instanceof BudgetExhausted))) throw err;
+    const paid = isEmbeddingZeroNormError(err) ? err.vectors : readPartialEmbedProgress(err)?.vectors;
+    if (paid) return paid;
+    const { status } = readProviderFailureSignals(err);
+    if (texts.length === 1 || status === undefined || !INPUT_REFUSAL_STATUSES.has(status)) return texts.map(() => null);
+    const vectors: (Float32Array | null)[] = [];
+    for (const text of texts) vectors.push(...await embedFactTexts([text], input));
+    return vectors;
+  }
 }
 
 // Once-per-(reason, process) memo for the best-effort wrapper below — its

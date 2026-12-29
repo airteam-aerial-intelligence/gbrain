@@ -30,6 +30,7 @@
  * + the DATABASE_URL-gated engine-parity suite).
  */
 
+import { readSwitch } from './config-switches.ts';
 import type { BrainEngine } from './engine.ts';
 import type { Link } from './types.ts';
 import { isMissingSchemaObject } from './utils.ts';
@@ -178,6 +179,7 @@ export async function listEntityIdentities(
   engine: BrainEngine,
   opts: { entityId?: string; slug?: string; slugSourceId?: string; sourceId?: string; allowedSources?: string[]; excludePrivate?: boolean } = {},
 ): Promise<EntityIdentityMember[]> {
+  if (opts.allowedSources !== undefined && opts.allowedSources.length === 0 && !opts.sourceId) return [];
   const where: string[] = [];
   const params: unknown[] = [];
   const allowedSources = opts.allowedSources?.length ? opts.allowedSources
@@ -263,18 +265,25 @@ export async function listEntityIdentities(
 export async function identityIdsForPages(
   engine: BrainEngine,
   pages: Array<{ sourceId: string; slug: string }>,
+  opts?: { excludeEstablishedBy?: readonly string[] },
 ): Promise<Map<string, string>> {
   if (pages.length === 0) return new Map();
   const wanted = new Set(pages.map(p => `${p.sourceId}:${p.slug}`));
+  const excluded = opts?.excludeEstablishedBy?.length ? new Set(opts.excludeEstablishedBy) : null;
   try {
-    const rows = await engine.executeRaw<{ entity_id: string; source_id: string; slug: string }>(
-      `SELECT ei.entity_id, ei.source_id, p.slug
+    const rows = await engine.executeRaw<{ entity_id: string; source_id: string; slug: string; established_by: string }>(
+      `SELECT ei.entity_id, ei.source_id, p.slug, ei.established_by
          FROM entity_identities ei
          JOIN pages p ON p.id = ei.page_id AND p.source_id = ei.source_id AND p.deleted_at IS NULL
         WHERE ei.source_id = ANY($1::text[]) AND p.slug = ANY($2::text[])`,
       [[...new Set(pages.map(p => p.sourceId))], [...new Set(pages.map(p => p.slug))]],
     );
-    return new Map(rows.map((r): [string, string] => [`${r.source_id}:${r.slug}`, r.entity_id]).filter(([k]) => wanted.has(k)));
+    return new Map(
+      rows
+        .filter(r => !excluded?.has(r.established_by))
+        .map((r): [string, string] => [`${r.source_id}:${r.slug}`, r.entity_id])
+        .filter(([k]) => wanted.has(k)),
+    );
   } catch (e) {
     if (isMissingSchemaObject(e, 'table', 'entity_identities')) return new Map();
     throw e;
@@ -294,10 +303,7 @@ export async function confirmedCoMembers(engine: BrainEngine, sourceId: string, 
 /** Is the flag-gated retrieval union on? Fail-closed on any read error. */
 export async function isIdentityUnionEnabled(engine: BrainEngine): Promise<boolean> {
   try {
-    const v = await engine.getConfig(ENTITY_IDENTITY_UNION_CONFIG_KEY);
-    if (v === null || v === undefined) return false;
-    const s = String(v).trim().toLowerCase();
-    return s === 'true' || s === '1';
+    return await readSwitch(engine, ENTITY_IDENTITY_UNION_CONFIG_KEY, false);
   } catch {
     return false;
   }
@@ -329,6 +335,7 @@ export async function unionLinksAcrossIdentity(
     page?: import('./link-validity.ts').LinkReadPage; onMemberRead?: (rows: Link[]) => void;
   } = {},
 ): Promise<Link[]> {
+  if (opts.allowedSources !== undefined && opts.allowedSources.length === 0 && !opts.sourceId) return links;
   if (!(await isIdentityUnionEnabled(engine))) return links;
   let members: EntityIdentityMember[];
   try {
@@ -357,7 +364,7 @@ export async function unionLinksAcrossIdentity(
 
   const merged: Link[] = [...links];
   const keyOf = (l: Link) =>
-    `${l.from_source_id}:${l.from_slug}|${l.to_source_id}:${l.to_slug}|${l.link_type}|${l.link_source ?? ''}`;
+    `${l.from_source_id}:${l.from_slug}|${l.to_source_id}:${l.to_slug}|${l.link_type}|${l.link_source ?? ''}|${l.origin_source_id ?? ''}|${l.origin_slug ?? ''}|${l.origin_field ?? ''}`;
   const seen = new Set(merged.map(keyOf));
   for (const m of coMembers) {
     try {

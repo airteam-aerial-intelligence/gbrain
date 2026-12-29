@@ -22,7 +22,32 @@
  * vs user-account-mgmt — neither implies the other).
  */
 
-export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm' | 'files' | 'declare_end_user' | 'known_names' | 'executor';
+export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm' | 'files' | 'declare_end_user' | 'known_names' | 'executor' | 'work_read' | 'work_claim' | 'work_report' | 'work_verify';
+
+export const WORK_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
+  'work_read',
+  'work_claim',
+  'work_report',
+  'work_verify',
+]);
+
+export const WORK_OPERATION_REQUIRED_SCOPE: Readonly<Record<string, Scope>> = Object.freeze({
+  work_get_status: 'work_read',
+  work_get_decision_context: 'work_read',
+  work_list_actionable: 'work_read',
+  work_shadow_diff: 'work_read',
+  work_claim: 'work_claim',
+  work_create_objective: 'work_claim',
+  work_recover_unclaimed: 'work_claim',
+  work_record_wake_event: 'work_claim',
+  work_report: 'work_report',
+  work_attach_evidence: 'work_report',
+  work_block: 'work_report',
+  work_request_judgment: 'work_report',
+  work_verify_close: 'work_verify',
+});
+
+export const WORK_OPERATIONS: readonly string[] = Object.freeze(Object.keys(WORK_OPERATION_REQUIRED_SCOPE));
 
 export const ALLOWED_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
   'read',
@@ -39,6 +64,10 @@ export const ALLOWED_SCOPES: ReadonlySet<Scope> = new Set<Scope>([
   'declare_end_user',
   'known_names',
   'executor',
+  'work_read',
+  'work_claim',
+  'work_report',
+  'work_verify',
 ]);
 
 /**
@@ -59,6 +88,10 @@ export const ALLOWED_SCOPES_LIST: ReadonlyArray<Scope> = Object.freeze([
   'skills_member_self',
   'sources_admin',
   'users_admin',
+  'work_claim',
+  'work_read',
+  'work_report',
+  'work_verify',
   'write',
 ]);
 
@@ -150,7 +183,7 @@ export function dcrScopeViolation(requested: readonly string[], grantTypes: read
 export function scopesSupportedForDiscovery(opts: { enableDcr: boolean }): Scope[] {
   return opts.enableDcr
     ? ALLOWED_SCOPES_LIST.filter((s) => DCR_REGISTRABLE_SCOPES.has(s))
-    : ALLOWED_SCOPES_LIST.filter((s) => s !== 'agent' && !LOCAL_CLI_ONLY_SCOPES.has(s));
+    : ALLOWED_SCOPES_LIST.filter((s) => s !== 'agent' && !LOCAL_CLI_ONLY_SCOPES.has(s) && !WORK_SCOPES.has(s));
 }
 
 /**
@@ -188,7 +221,41 @@ const IMPLIES: Record<Scope, ReadonlySet<Scope>> = {
   // External executor (jobs.executor = external): run_maintenance, plan/submit_maintenance_result, list_events. A sibling:
   // admin does not imply it, so only a credential granted it (grant profile `executor`) drives brain maintenance.
   executor: new Set(['executor']),
+  work_read: new Set(['work_read']),
+  work_claim: new Set(['work_claim']),
+  work_report: new Set(['work_report']),
+  work_verify: new Set(['work_verify']),
 };
+
+export function hasAnyWorkScope(scopes: readonly string[] | null | undefined): boolean {
+  return !!scopes && scopes.some((s) => WORK_SCOPES.has(s as Scope));
+}
+
+/** The scopes a stored grant really carries: any work_* scope drops every other scope. */
+export function workIsolatedScopes(scopes: readonly string[]): string[] {
+  return hasAnyWorkScope(scopes) ? scopes.filter((s) => WORK_SCOPES.has(s as Scope)) : [...scopes];
+}
+
+/** CLI only: the scopes that will be stored for `requested`, saying on stderr which ones a work_* scope drops. */
+export function storedScopesForCli(requested: readonly string[]): string[] {
+  const stored = workIsolatedScopes(requested);
+  const dropped = requested.filter((s) => !stored.includes(s));
+  if (dropped.length > 0) console.error(`Note: a work scope can't be combined with other scopes. Storing ${stored.join(' ')}; not granting ${dropped.join(' ')}.`);
+  return stored;
+}
+
+/** Whether a credential is limited to work: it holds a work_* scope, or its client or stored token does and left it with none. */
+export function isWorkOnly(auth: { scopes: readonly string[]; workOnly?: boolean } | null | undefined): boolean {
+  return !!auth && (auth.workOnly === true || hasAnyWorkScope(auth.scopes));
+}
+
+export function isWorkOperation(name: string): boolean {
+  return Object.prototype.hasOwnProperty.call(WORK_OPERATION_REQUIRED_SCOPE, name);
+}
+
+export function requiredWorkScopeForOperation(name: string): Scope | null {
+  return isWorkOperation(name) ? WORK_OPERATION_REQUIRED_SCOPE[name]! : null;
+}
 
 /**
  * Does the granted scope set include something that satisfies `required`?
@@ -200,8 +267,12 @@ const IMPLIES: Record<Scope, ReadonlySet<Scope>> = {
  *
  * Unknown scopes in `granted` are ignored (forward-compat — pre-allowlist
  * tokens with bogus scopes don't crash hasScope; they just don't satisfy).
+ *
+ * A set holding any work_* scope satisfies work_* scopes only, whatever else
+ * it holds.
  */
 export function hasScope(grantedScopes: readonly string[], requiredScope: string): boolean {
+  if (hasAnyWorkScope(grantedScopes) && !WORK_SCOPES.has(requiredScope as Scope)) return false;
   for (const granted of grantedScopes) {
     if (!isScope(granted)) continue;
     const implied = IMPLIES[granted];

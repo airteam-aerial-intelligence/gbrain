@@ -305,7 +305,7 @@ const file_upload_commit: Operation = {
     const storagePath = uploadLayoutPath(manifest.page_slug, filename, manifest.sha256);
     const stored = await storeAndRecordFile(ctx, storage, metadata, {
       storagePath, filename, pageSlug: manifest.page_slug, hash: manifest.sha256, size: bytes.length, mimeType: mime,
-      put: () => storage.upload(storagePath, bytes, mime ?? undefined),
+      put: ({ exclusive }) => exclusive && storage.uploadExclusive ? storage.uploadExclusive(storagePath, bytes, mime ?? undefined) : storage.upload(storagePath, bytes, mime ?? undefined),
     });
     const imported = !manifest.import ? undefined : imageExt
       ? await importUploadedImage(ctx, { bytes, storagePath, pageSlug: manifest.page_slug, filename, metadata })

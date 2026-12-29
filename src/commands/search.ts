@@ -36,17 +36,19 @@
 import type { BrainEngine } from '../core/engine.ts';
 import {
   SEARCH_MODES,
-  SEARCH_MODE_KEY,
   isSearchMode,
 } from '../core/search/mode.ts';
+import { searchModeOverrides } from '../core/search/mode-overrides.ts';
 import {
   readSearchStats,
   readGraphSignalsStats,
   telemetryCoverage,
   TELEMETRY_COVERAGE_CAVEAT,
+  SEARCH_STATS_METRIC_GLOSSARY,
   type GraphSignalsStatsSection,
   type RerankGateStats,
 } from '../core/search/telemetry.ts';
+import { SEARCH_OUTCOME_KINDS, type SearchOutcomeStats } from '../core/search/outcome-telemetry.ts';
 import {
   buildModesReport,
   formatKnobValue,
@@ -148,7 +150,8 @@ async function runModesSubcommand(engine: BrainEngine, args: string[]): Promise<
   if ('refused' in parsed) return;
   const dryRunSource = parsed.mode;
 
-  // --reset path: clear every search.* OVERRIDE key (not search.mode itself).
+  // --reset path: clear the overrides of the mode bundle, printing each value so it can be put back.
+  // search.mode and every search.* setting no mode defines stay.
   // --mode <mode> (alias --source) is a dry-run that prints what would change.
   if (reset || dryRunSource) {
     const dryRun = Boolean(dryRunSource);
@@ -156,25 +159,28 @@ async function runModesSubcommand(engine: BrainEngine, args: string[]): Promise<
       console.error(`Invalid --mode value: ${dryRunSource}. Expected one of: ${SEARCH_MODES.join(', ')}`);
       process.exit(1);
     }
-    const overrides = await engine.listConfigKeys('search.');
-    const toRemove = overrides.filter((k) => k !== SEARCH_MODE_KEY && k !== 'search.mode_upgrade_notice_shown' && k !== 'search.mode_source');
+    const toRemove = searchModeOverrides(await engine.listConfigKeys('search.'));
     if (toRemove.length === 0) {
       console.log('No search.* overrides set. Mode bundle is the only voice.');
       return;
     }
+    const old = await Promise.all(toRemove.map(async (k) => `  - ${k} = ${await engine.getConfig(k)}`));
     if (dryRun) {
       console.log(`--mode ${dryRunSource} (dry run). Would unset ${toRemove.length} key(s):`);
-      for (const k of toRemove) console.log(`  - ${k}`);
+      for (const line of old) console.log(line);
       console.log(`No changes written. Re-run with --reset to apply.`);
       return;
     }
+    // Printed first: if a write below fails, the values already cleared are still on screen.
+    console.log(`Clearing ${toRemove.length} override(s). Old values:`);
+    for (const line of old) console.log(line);
     let deleted = 0;
     for (const k of toRemove) {
       const n = await engine.unsetConfig(k);
       deleted += n;
     }
-    console.log(`Reset complete. Unset ${deleted} key(s):`);
-    for (const k of toRemove) console.log(`  - ${k}`);
+    console.log(`Reset complete. Unset ${deleted} key(s).`);
+    console.log('Put one back with: gbrain config set <key> <value>. Other search.* settings were not touched.');
     console.log(`Mode bundle is now the only voice. Verify with: gbrain search modes`);
     return;
   }
@@ -205,17 +211,7 @@ async function runStatsSubcommand(engine: BrainEngine, args: string[]): Promise<
       ...stats,
       coverage: telemetryCoverage(),
       graph_signals: gsSection,
-      _meta: {
-        metric_glossary: {
-          cache_hit_rate: 'cache_hits / (cache_hits + cache_misses) — fraction of searches that reused a recent answer instead of running fresh',
-          avg_results: 'mean number of result rows returned per search call',
-          avg_tokens: 'mean estimated tokens in the returned chunk text (char/4 heuristic)',
-          total_budget_dropped: 'sum of results dropped because the call exceeded its tokenBudget',
-          graph_signals_enabled: 'whether graph_signals is on for the active mode (or via search.graph_signals override)',
-          graph_signals_failures_count: 'count of fail-open events in the JSONL audit over the window',
-          rerank_gate_would_skip_rate: 'rerank_gate.would_skip / rerank_gate.graded — fraction of graded searches whose pre-rerank grade was strong for a skip reason (search.reranker.gate shadow)',
-        },
-      },
+      _meta: { metric_glossary: { ...SEARCH_STATS_METRIC_GLOSSARY } },
     }, null, 2));
     return;
   }
@@ -232,6 +228,10 @@ async function runStatsSubcommand(engine: BrainEngine, args: string[]): Promise<
     console.log('an MCP session records most reliably (telemetry stays best-effort either way).');
     // Still print the graph-signals section since failures are tracked
     // independently of the search_telemetry table.
+    if (stats.outcomes.total_requests > 0) {
+      console.log('');
+      printOutcomesSection(stats.outcomes);
+    }
     if (gsSection.enabled || gsSection.failures_count > 0) {
       console.log('');
       printGraphSignalsSection(gsSection);
@@ -266,12 +266,34 @@ async function runStatsSubcommand(engine: BrainEngine, args: string[]): Promise<
     console.log('');
     console.log(`  Window: ${stats.oldest_seen ?? '?'} → ${stats.newest_seen ?? '?'}`);
   }
+  if (stats.outcomes.total_requests > 0) {
+    console.log('');
+    printOutcomesSection(stats.outcomes);
+  }
   if (stats.rerank_gate.graded > 0 || Object.keys(stats.rerank_gate.ineligible).length > 0) {
     console.log('');
     printRerankGateSection(stats.rerank_gate);
   }
   console.log('');
   printGraphSignalsSection(gsSection);
+}
+
+function printOutcomesSection(o: SearchOutcomeStats): void {
+  console.log('  Search outcomes:');
+  console.log(`    requests:       ${o.total_requests}${o.avg_latency_ms !== null ? ` (avg ${o.avg_latency_ms} ms)` : ''}`);
+  for (const kind of SEARCH_OUTCOME_KINDS) {
+    const count = o.by_outcome[kind];
+    if (count === 0) continue;
+    const pct = ((count / o.total_requests) * 100).toFixed(1);
+    console.log(`      ${kind.padEnd(18)} ${count} (${pct}%)`);
+  }
+  if (o.speculative_index_walk_timeouts > 0 || o.speculative_scope_scan_timeouts > 0) {
+    console.log(`    speculative 2s timeouts: index_walk=${o.speculative_index_walk_timeouts}, scope_scan=${o.speculative_scope_scan_timeouts}`);
+  }
+  const hardErrs = Object.entries(o.hard_errors_by_code).sort((a, b) => b[1] - a[1]);
+  if (hardErrs.length > 0) {
+    console.log(`    hard errors:    ${hardErrs.map(([c, n]) => `${c}=${n}`).join(', ')}`);
+  }
 }
 
 function printRerankGateSection(g: RerankGateStats): void {
@@ -485,7 +507,7 @@ const USAGE = `Usage: gbrain search <modes|stats|tune|diagnose> [flags]
 
 Subcommands:
   modes [--json]              Show active mode, bundles, and per-knob source.
-  modes --reset               Clear all search.* overrides (mode bundle wins).
+  modes --reset               Clear the overrides of the mode bundle (prints the old values).
   modes --reset --mode <mode> Dry-run: list what --reset would change
                               (--source <mode> is a deprecated alias).
   stats [--days N] [--json]   Cache hit rate, intent mix, budget pressure.

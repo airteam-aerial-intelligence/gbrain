@@ -3,7 +3,7 @@
  * primitives every Google sweep (contacts, calendar, Gmail) shares. Peeled
  * from google-source.ts so the sweeps can live in their own modules.
  */
-import { closeSync, existsSync, fchmodSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, fchmodSync, lstatSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import type { BrainEngine } from '../engine.ts';
@@ -12,28 +12,100 @@ import type { CredentialEntry } from '../creds/vault.ts';
 import type { ManagedConnectorSync } from '../persistence/connector-sync.ts';
 import { connectorRender } from '../connectors/connector-text.ts';
 import { isWriteTargetContained } from '../path-confine.ts';
-import { mkdirPrivate } from '../atomic-write.ts';
-import { replaceableFile, type StoredBody } from '../facts/file-body-guard.ts';
-import { FACTS_FENCE_BEGIN, FACTS_FENCE_END, replaceOrInsertFactsFence } from '../facts-fence.ts';
-import { carryStoredFences, hasFence } from '../connectors/fence-carry.ts';
+import { atomicWriteFileSync, mkdirPrivate } from '../atomic-write.ts';
+import { replaceableFile } from '../facts/file-body-guard.ts';
+import { fileWithoutPage, planPageFileRemovals, replaceableFileWithoutPage } from '../connectors/page-file-removal.ts';
+import { canHandOver, carryItemAdditions, keptApart, withStoredFactsFence } from '../connectors/fence-carry.ts';
 import { assertInlineBody } from '../page-body/page-shape.ts';
 import { OperationError } from '../ops/contract.ts';
 import { slugifyPath } from '../sync.ts';
-import { isPrivatePage } from '../search/private-visibility.ts';
 import { withPrivateVisibility } from './google-render.ts';
 import { isWriteThroughDisabled } from '../write-through.ts';
 import { isSourceDbOnlySlug } from '../persistence/source-storage.ts';
+import { hideGonePages } from '../persistence/sync-delete-tombstones.ts';
+import { purgedItemSkipped, purgedPageOfItem } from '../connectors/purged-item.ts';
 import { intentCarriesPurgedContent } from '../persistence/purged-intent.ts';
-import type { ParseOpts } from '../markdown.ts';
+import { parseMarkdown, serializePageToMarkdown, type ParseOpts } from '../markdown.ts';
+import { markRendered, renderWithOwnText } from './own-text.ts';
+import type { Page } from '../types.ts';
 import type { GmailThreadData, GoogleSourceConfig, GoogleSourceState } from './types.ts';
 import type { IngestTier } from './ingest-tiers.ts';
 import type { LoopsExclusionPolicy } from './loops-exclusion.ts';
 
 /** The "my addresses" identity set: account + Gmail sendAs aliases. */
-import type { PrivateSenders } from './ingest-tiers.ts';
+import { parsePrivateSenders, type PrivateSenders } from './ingest-tiers.ts';
 import { CredentialError } from '../creds/errors.ts';
 import { jsonbSafeJson, truncateUtf8 } from '../text-safe.ts';
-import { CONNECTOR_AUTHOR_PREFIX } from '../persistence/content-author-schema.ts';
+import { withStoredLabels } from '../connectors/owner-labels.ts';
+
+export function googleStateFile(dir: string): string {
+  return join(dir, '.google-source.json');
+}
+
+export function emptyGoogleState(): GoogleSourceState {
+  return {
+    gmail_history_id: null,
+    gmail_backfill_floor_ms: null,
+    gmail_backfill_done: false,
+    gmail_newest_ms: null,
+    calendar_sync_token: null,
+    calendar_id: null,
+    calendar_horizon_ms: null,
+    contacts_sync_token: null,
+    last_full_at: null,
+  };
+}
+
+export function readGoogleState(dir: string): GoogleSourceState {
+  const file = googleStateFile(dir);
+  if (!existsSync(file)) return emptyGoogleState();
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf-8')) as Partial<GoogleSourceState>;
+    return { ...emptyGoogleState(), ...parsed };
+  } catch (e) {
+    const quarantine = `${file}.corrupt`;
+    let failure: { step: 'chmod' | 'rename'; path: string; error: unknown } | null = null;
+    try {
+      chmodSync(file, 0o600);
+    } catch (error) {
+      failure = { step: 'chmod', path: file, error };
+    }
+    try {
+      renameSync(file, quarantine);
+      if (failure) failure.path = quarantine;
+    } catch (error) {
+      failure ??= { step: 'rename', path: file, error };
+    }
+    process.stderr.write(
+      `[google] state file ${file} was corrupt (${e instanceof Error ? e.message : String(e)}); ` +
+        `quarantined to .corrupt — cursors reset, the next sync re-anchors and resumes.\n`,
+    );
+    if (failure) {
+      process.stderr.write(
+        `[google] could not secure the quarantined state file ${failure.path}: ${failure.step} failed ` +
+          `(${failure.error instanceof Error ? failure.error.message : String(failure.error)}). ` +
+          `It may be readable by other local users; run chmod 600 ${failure.path} or delete it.\n`,
+      );
+    }
+    return emptyGoogleState();
+  }
+}
+
+export function writeGoogleState(dir: string, state: GoogleSourceState): void {
+  mkdirPrivate(dir);
+  atomicWriteFileSync(googleStateFile(dir), JSON.stringify(state, null, 2), { mode: 0o600 });
+}
+
+/** Reads a source's private-senders file; a missing or unreadable file throws private_senders_unreadable rather than run without it. */
+export function loadPrivateSenders(path: string): PrivateSenders {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf-8');
+  } catch (e) {
+    throw new CredentialError('private_senders_unreadable', ' (' + String((e as { code?: unknown } | null)?.code ?? 'read failed') + ')');
+  }
+  return parsePrivateSenders(text);
+}
 
 export function myAddressSet(entry: CredentialEntry): Set<string> {
   const out = new Set<string>();
@@ -63,6 +135,8 @@ export interface GoogleSyncSummary {
   /** #5012: reply-owed loops the detector withheld this sweep, by reason (counts only). */
   loopsWithheld: Record<string, number>;
   failedFiles: number;
+  /** #13269: ids of messages this sweep cut to fit their thread page. */
+  truncatedMessages?: Set<string>;
   /** GST-3452: the sweep stopped at a provider usage or rate limit; the run still ends partial. */
   limitStopped?: boolean;
   /** GST-3452: items that failed on that limit (each also counted in failedFiles). */
@@ -117,6 +191,8 @@ export interface GoogleSyncDeps {
   /** Threads whose newest message falls in the recent window — LLM
    *  extraction candidates, enqueued (capped) after the sweep. */
   extractCandidates: Array<{ slug: string; threadId: string; newestMs: number }>;
+  /** #13281: what this sweep decided about each landed thread, recorded before the cursor is saved. */
+  loopVerdicts?: Map<string, { rev: number; outcome: string }>;
   /** #5868: the run's state (grace holds are recorded on it) and the threads detection ran on. */
   loopState?: GoogleSourceState;
   processedThreads: Set<string>;
@@ -168,15 +244,6 @@ function writePrivateTemp(tmpPath: string, markdown: string): void {
 }
 
 
-/** GBRA-133 (#7292, #8645): the checkout file with one stored state's `## Facts` fence put back, for `replaceableFile`; null when it has a fence of its own. */
-function withStoredFactsFence(fileBytes: string, state: StoredBody): string | null {
-  const body = state.compiled_truth ?? '';
-  const start = body.indexOf(FACTS_FENCE_BEGIN);
-  const stop = start === -1 ? -1 : body.indexOf(FACTS_FENCE_END, start + FACTS_FENCE_BEGIN.length);
-  const block = stop === -1 ? null : body.slice(start, stop + FACTS_FENCE_END.length);
-  return block === null || hasFence(fileBytes) ? null : replaceOrInsertFactsFence(fileBytes, block);
-}
-
 export async function importRendered(
   deps: GoogleSyncDeps,
   relPath: string,
@@ -190,12 +257,10 @@ export async function importRendered(
 ): Promise<string | null> {
   markdown = connectorRender(markdown, { path: relPath, account: deps.cfg.account, ...identity });
   const slug = slugifyPath(relPath);
-  const [labels] = await deps.engine.executeRaw<{ type: string; frontmatter: unknown }>(
-    'SELECT type, frontmatter FROM pages WHERE source_id = $1 AND slug = $2 AND deleted_at IS NULL', [deps.sourceId, slug]);
-  if (labels && isPrivatePage(labels)) markdown = withPrivateVisibility(markdown);
+  const labelled = (render: string) => withStoredLabels(deps.engine, deps.sourceId, render, slug);
+  if (!deps.managed) markdown = await labelled(markdown);
   if (legacyPurgeCheckMarkdown) {
-    let legacy = connectorRender(legacyPurgeCheckMarkdown, { path: relPath, account: deps.cfg.account, ...identity });
-    if (labels && isPrivatePage(labels)) legacy = withPrivateVisibility(legacy);
+    const legacy = await labelled(connectorRender(legacyPurgeCheckMarkdown, { path: relPath, account: deps.cfg.account, ...identity }));
     const privateLegacy = withPrivateVisibility(legacy);
     const legacyVariants = privateLegacy === legacy ? [legacy] : [legacy, privateLegacy];
     for (const candidate of legacyVariants) {
@@ -223,18 +288,27 @@ export async function importRendered(
   assertContained(deps.cfg.dir, filePath);
   const existing = await deps.engine.getPage(slug, { sourceId: deps.sourceId });
   if (existing) assertInlineBody(existing, 'Google connector materialization');
-  markdown = await carryStoredFences(deps.sourceId, slug, relPath, existing, markdown, 'Google connector fence carry');
+  const purged = existing ? null : await purgedPageOfItem(deps.engine, deps.sourceId, markdown, slug);
+  if (purged) {
+    deps.log(`[google] ${purgedItemSkipped(deps.sourceId, slug, purged, 'google', false)}`);
+    return null;
+  }
+  const carried = await carryItemAdditions(deps.engine, deps.sourceId, slug, relPath, existing, markdown, 'Google connector fence carry');
+  const own = await renderWithOwnText(deps.engine, 'google', deps.sourceId, slug, relPath, existing, carried.markdown, carried.leftFor);
+  markdown = own.markdown;
   // #8644: content the owner purged is skipped before any file is touched, as the managed connector skips it (#6831).
   if (await intentCarriesPurgedContent(deps.engine, { source_id: deps.sourceId, slug, intent: { content: markdown } }, { facts: false, pages: true, activePack })) {
     deps.log(`[google] skipped ${slug}: its content matches a page purge tombstone; the rest of the sync continues. To let it back in: gbrain pages unpurge ${slug} --source ${deps.sourceId}`);
     return null;
   }
   const databaseOnly = await isWriteThroughDisabled(deps.engine) || isSourceDbOnlySlug(deps.cfg.dir, slug, 'refuse');
-  const guard = databaseOnly ? null : await replaceableFile(deps.engine, deps.sourceId, slug, filePath, existing ? withStoredFactsFence : undefined);
+  // Without managed writes a tag added on the brain is not in the file, so a file without it holds no edit.
+  const guard = databaseOnly ? null : existing ? await replaceableFile(deps.engine, deps.sourceId, slug, filePath, withStoredFactsFence, { alsoCompare: [] })
+    : await replaceableFileWithoutPage(deps.engine, deps.sourceId, slug, filePath);
   const drift = () => new OperationError('file_database_drift',
     `${slug}: the checkout file has an edit not retained in the database, or changed during import. The file was not replaced. If the file is newer, run gbrain sync --source ${deps.sourceId}; if the database is newer, re-save its page with write-through on; if both changed, ask the user which version to keep before retrying.`,
     'Import the newer file with gbrain sync, or ask the user which version to keep; the item is held until then.');
-  if (guard && !guard.ok) throw drift();
+  if (guard && !guard.ok) throw existing ? drift() : fileWithoutPage(slug, filePath, deps.sourceId);
   const before = databaseOnly ? !!existing : existsSync(filePath);
   // Temp-write → import → rename: a failed import never destroys the
   // previously-good page (github-source pattern).
@@ -249,7 +323,7 @@ export async function importRendered(
       noEmbed: true, // embeds handled by the size gate below, like sync
       sourceId: deps.sourceId,
       ...(activePack ? { activePack } : {}),
-      content_author: `${CONNECTOR_AUTHOR_PREFIX}google`,
+      content_author: own.content_author,
     };
     const result = databaseOnly
       ? await importFromContent(deps.engine, slug, markdown, { ...opts, sourcePath: relPath, preserveGateMarkers: true, holdNoncanonicalPrivate: true })
@@ -257,6 +331,7 @@ export async function importRendered(
     if (result.status === 'error' || result.error) {
       throw new Error(result.error ?? `Import failed for ${relPath}`);
     }
+    if (result.status === 'imported') await markRendered(deps.engine, 'google', deps.sourceId, result.slug);
     if (guard?.ok) {
       const current = existsSync(filePath) ? readFileSync(filePath, 'utf8') : null;
       if (current !== guard.expectedFileBytes) throw drift();
@@ -281,21 +356,23 @@ export async function deletePageByRelPath(
   deps: GoogleSyncDeps,
   relPath: string,
   summary: GoogleSyncSummary,
+  movedTo?: string,
 ): Promise<void> {
-  const rows = await deps.engine.executeRaw<{ slug: string }>(
-    `SELECT slug FROM pages WHERE source_id = $1 AND source_path = $2 AND deleted_at IS NULL`,
-    [deps.sourceId, relPath],
+  const rows = await deps.engine.executeRaw<{ slug: string; source_path: string | null }>(
+    `SELECT slug, source_path FROM pages WHERE source_id = $1 AND (source_path = $2 OR $4::boolean AND source_path IS NULL AND slug = $3) AND deleted_at IS NULL`,
+    [deps.sourceId, relPath, slugifyPath(relPath), !!deps.managed],
   );
+  if (movedTo) for (const row of rows) if (!await canHandOver(deps.engine, deps.sourceId, row.slug, movedTo)) { deps.log(keptApart('google', row.slug, movedTo)); return; }
   if (deps.managed) {
-    for (const row of rows) if (await deps.managed.delete(row.slug, relPath)) summary.deleted++;
+    for (const row of rows) if (await deps.managed.delete(row.slug, row.source_path, movedTo)) summary.deleted++;
     return;
   }
+  const removeFile = await planPageFileRemovals({ engine: deps.engine, sourceId: deps.sourceId, dir: deps.cfg.dir, tag: 'google', log: deps.log },
+    [{ relPath, slugs: rows.length ? rows.map((r) => r.slug) : [slugifyPath(relPath)] }]);
   if (rows.length > 0) {
-    await deps.engine.deletePages(rows.map((r) => r.slug), { sourceId: deps.sourceId });
+    const slugs = rows.map((r) => r.slug);
+    await hideGonePages(deps.engine, deps.sourceId, slugs, movedTo);
     summary.deleted += rows.length;
   }
-  // Same containment guard as the write path: a hostile/corrupt DB path
-  // carrying `../` must never unlink outside the managed dir.
-  const target = join(deps.cfg.dir, relPath);
-  if (isWriteTargetContained(target, deps.cfg.dir)) rmSync(target, { force: true });
+  removeFile();
 }

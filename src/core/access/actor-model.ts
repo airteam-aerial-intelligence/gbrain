@@ -39,7 +39,7 @@ export const ACTOR_DEFERRED_OPS: ReadonlySet<string> = new Set([
   'rate_answer', 'log_ingest', 'loops_mute', 'loops_unmute',
   'household_add', 'household_mark',
   'log_action', 'policy_reserve',
-  'correct',
+  'correct', 'save_scoped_correction',
   // Airteam fork: take-proposal decisions write or settle takes; initiative and idea ops write initiative and idea
   // pages every reader sees. An attested call is refused until each has its own reviewed decision.
   'takes_proposal_accept', 'takes_proposal_reject',

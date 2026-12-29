@@ -26,6 +26,7 @@
  */
 import { existsSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { assertValidGbrainHomeForWrite } from '../gbrain-home-guard.ts';
 import { claudeUserSkillsDir, codexConfigPath } from '../bootstrap/host-specs.ts';
 import { buildSkillIndex, catalogStatus, listCatalogs, readReceipt, removeSkillIndex, routingFromArgv } from '../skills/resolver/build.ts';
 import { configuredSkillDirs, routerSettings } from '../skills/resolver/config.ts';
@@ -34,7 +35,7 @@ import { ResolverError } from '../skills/resolver/errors.ts';
 import { CLAUDE_PLUGINS_CATALOG, logsDir, sessionsDir, skillIndexRoot } from '../skills/resolver/paths.ts';
 import { resolveSkills } from '../skills/resolver/resolve.ts';
 import { claudePluginRoots, readDirSources } from '../skills/resolver/sources.ts';
-import { readResolverConfig, resolverHarnesses, resolverSection, setResolverHarness } from './skill-resolver-config.ts';
+import { assertSkillConfigWriteAllowed, readResolverConfig, resolverHarnesses, resolverSection, setResolverHarness } from './skill-resolver-config.ts';
 import { syncHermesPins } from './hermes-skill-pins.ts';
 import { hermesHomeDir, inspectSkillResolverHook, removeSkillResolverHook, syncSkillResolverHook, type ResolverHarness, type ResolverHookPaths } from './skill-resolver-hook.ts';
 
@@ -100,6 +101,10 @@ export async function syncSkillResolverSetup(opts: { harness: ResolverHarness; g
   const out: ResolverSetupResult = { harness, mode: 'on', steps: [] };
   const cfg = readResolverConfig(home);
   if (cfg.state === 'unreadable') return { ...out, error: { code: 'skill_resolver_config_unreadable', scanned: [], message: `${cfg.path} cannot be read (${cfg.why}), so setup did not touch it or anything else for the skill resolver.` } };
+  if (!dryRun) {
+    if (opts.gbrainHome !== undefined) assertValidGbrainHomeForWrite({ GBRAIN_HOME: opts.gbrainHome });
+    assertSkillConfigWriteAllowed(cfg.path, opts.gbrainHome ? { GBRAIN_HOME: opts.gbrainHome } : undefined);
+  }
   if (!opts.gbrainBin.startsWith('/')) return { ...out, error: incomplete(null, 'no absolute gbrain binary was found for the hook (harnesses inherit no PATH); pass --gbrain-bin', 'Nothing was written.') };
   const catalog = userCatalog(harness);
   let wanted: string[];
@@ -144,7 +149,10 @@ export async function syncSkillResolverSetup(opts: { harness: ResolverHarness; g
   }
   if (skills + pluginSkills < 1) return { ...out, error: incomplete(scanned, 'the scan found no model-invocable skill', dryRun ? 'Nothing would be written.' : dirs.length ? `The empty catalog at ${where} was removed; nothing else was written.` : 'Nothing was written.') };
 
-  const keys = setResolverHarness(cfg, harness, true, dryRun);
+  // Indexing takes a while: save over what the file holds now, not what it held before.
+  const current = readResolverConfig(home);
+  if (current.state === 'unreadable') return { ...out, error: { code: 'skill_resolver_config_unreadable', scanned: [], message: `${current.path} cannot be read (${current.why}), so setup did not touch it and the skill resolver was not turned on. The skills are indexed; fix the file, then run setup again.` } };
+  const keys = setResolverHarness(current, harness, true, dryRun);
   out.steps.push({ step: 'config', action: keys.changed ? 'write' : 'keep', detail: `skills.resolver.enabled = true, skills.resolver.harnesses includes ${harness} in ${cfg.path}` });
   const hook = syncSkillResolverHook({ harness, gbrainBin: opts.gbrainBin, gbrainHome: opts.gbrainHome, paths: opts.paths, dryRun });
   if (hook.action === 'refuse') return { ...out, error: incomplete(dirs, hook.detail, 'The catalog and the config keys were written; re-run after fixing that.') };
@@ -185,6 +193,7 @@ export async function removeSkillResolverSetup(opts: { harness: ResolverHarness;
   const out: ResolverSetupResult = { harness, mode: 'off', steps: [] };
   const cfg = readResolverConfig(home);
   if (cfg.state === 'unreadable') return { ...out, error: { code: 'skill_resolver_config_unreadable', scanned: [], message: `${cfg.path} cannot be read (${cfg.why}), so setup did not touch it or anything else for the skill resolver.` } };
+  if (!dryRun) assertSkillConfigWriteAllowed(cfg.path);
   const hook = removeSkillResolverHook({ harness, paths: opts.paths, dryRun });
   if (hook.action === 'remove') out.steps.push({ step: 'hook', action: 'remove', detail: hook.detail });
   if (harness === 'hermes') {

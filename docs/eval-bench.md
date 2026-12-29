@@ -19,9 +19,12 @@ MAIN's copy in CI so a PR can't self-approve a regression.
 
 ## Recorded experiments, including negative results
 
-Before repeating an approach, read its measured outcome and limitations. Every
-experiment, eval, pilot and trial since November 2026 has a page in
-[research/README.md](../internal/docs/research/README.md); the older ones are below.
+Before repeating an approach, read its measured outcome and limitations. Current
+public research beliefs, negative findings, and active hypotheses live in
+[docs/research/README.md](research/README.md); the earlier internal experiment
+archive (November 2026 and prior) lives in
+[internal/docs/research/README.md](../internal/docs/research/README.md), and the
+oldest recorded runs are below.
 
 - [Answer-evidence packets: did not help](../internal/docs/eval/ANSWER_PACKET_RESULTS.md).
   Query-selected conversational excerpts over fixed retrieved sessions produced
@@ -603,8 +606,8 @@ gbrain eval longmemeval ~/datasets/longmemeval/longmemeval_s_cleaned.json \
 # per query. A run that expects expansion fails (exit 1) when any question did
 # not expand (`expansion_not_applied`); --expansion, --keyword-only and
 # --capture-pool are refused with it. The operation applies the remote page cap
-# (search.remote_page_cap, default 3), so recall past 3 pages is not comparable with
-# receipts from before it; set the cap to 0 to measure the uncapped list.
+# (search.remote_page_cap) when the brain sets one. It used to be 3 by
+# default, so recall past 3 pages is not comparable with receipts from that time; check the key is unset or 0 to measure the uncapped list.
 gbrain eval longmemeval ~/datasets/longmemeval/longmemeval_s_cleaned.json \
   --retrieval-only --top-k 5 --by-type --no-trajectory \
   --mode balanced --reranker on --via-operation query --op-expand off \

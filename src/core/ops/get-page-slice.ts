@@ -26,6 +26,7 @@
  * the returned text plus one segment and at most context paragraphs.
  */
 import { stepCodeFence } from '../fence-scan.ts';
+import { TIMELINE_LINE_RE } from '../timeline-citations.ts';
 import type { OperationContext, ParamDef } from './contract.ts';
 import { opError } from './contract.ts';
 import { invalidParam, opTransport, paramUse, readFix } from './op-fix.ts';
@@ -223,7 +224,7 @@ export async function readSection(page: SliceTarget, stream: AsyncIterable<Buffe
   return (await readSectionWithSpan(page, stream, heading, budget, wrap)).fields;
 }
 
-interface Paragraph { line_start: number; line_end: number; text: string; match: boolean }
+interface Paragraph { line_start: number; line_end: number; text: string; match: boolean; clipped?: boolean }
 interface Block { line_start: number; line_end: number; match_starts: number[]; parts: string[] }
 
 /**
@@ -261,6 +262,8 @@ export async function readGrep(stream: AsyncIterable<Buffer>, term: string, cont
       const room = budget - chars - sep.length;
       if (room <= 0) return false;
       piece = sep + head(p.text, room);
+    } else if (p.clipped) {
+      full = clipped = true;
     }
     b.parts.push(piece);
     chars += piece.length;
@@ -316,7 +319,9 @@ export async function readGrep(stream: AsyncIterable<Buffer>, term: string, cont
     }
     // A table has no blank lines, so each row is its own record instead of one paragraph (#9104).
     const row = !l.continued && openFence === null && l.text.trimStart().startsWith('|');
-    if (para && !l.continued && (row || paraIsRow)) {
+    // Neither does a timeline: each dated entry is its own record, with the indented detail lines under it (#14736).
+    const entry = !l.continued && openFence === null && TIMELINE_LINE_RE.test(l.text);
+    if (para && !l.continued && (row || entry || paraIsRow)) {
       close(para);
       para = null;
     }
@@ -325,7 +330,13 @@ export async function readGrep(stream: AsyncIterable<Buffer>, term: string, cont
       paraIsRow = row;
     }
     const sep = para.text && !l.continued ? '\n' : '';
-    if (para.text.length <= budget) para.text += sep + head(l.text, budget + 1 - para.text.length);
+    if (para.text.length <= budget) {
+      const slice = head(l.text, budget + 1 - para.text.length);
+      if (slice.length < l.text.length) para.clipped = true;
+      para.text += sep + slice;
+    } else {
+      para.clipped = true;
+    }
     para.line_end = l.line;
     if (!para.match) {
       const low = previousTail + l.text.toLowerCase();

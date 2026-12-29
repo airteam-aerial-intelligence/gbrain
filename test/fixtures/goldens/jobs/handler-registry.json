@@ -43,6 +43,7 @@
     "extract-timeline-from-meetings",
     "embed-catch-up",
     "unify-types",
+    "unify-types-checked",
     "skillopt"
   ],
   "normalizer": "jobs-handler-registry-v1"

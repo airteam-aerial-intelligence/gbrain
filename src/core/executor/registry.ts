@@ -27,7 +27,7 @@ const MINIONS_ADAPTER: ExecutorAdapter = {
   recurringScheduler: () => new MinionsRecurringScheduler(),
 };
 
-// Airteam fork: `external` (src/core/executor/external/) is built in next to minions.
+// `external` (src/core/executor/external/) is built in next to minions.
 const BUILT_IN = new Set(['minions', 'external']);
 const adapters = new Map<string, ExecutorAdapter>([['minions', MINIONS_ADAPTER], ['external', EXTERNAL_ADAPTER]]);
 

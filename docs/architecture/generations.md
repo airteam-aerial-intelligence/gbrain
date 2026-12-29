@@ -51,8 +51,14 @@ A partial result (an input cut at its cap, #6503) publishes additively: it write
 live generation forward, retires nothing and completes nothing.
 
 Adapters (`contract.ts`) own one kind each: `adapters/atoms.ts` (atoms, one key per origin page or transcript) in this
-release. An atom's identity leaves out the provenance a managed writer stamps (`source_kind`, `ingested_via`,
-`ingested_at`, `trust_tier` and the other content-hash ephemeral keys), so a managed write never reads as an edit.
+release. Optional `adapter.prepareItems` normalizes proposed items before planning and hashing (both `publishGeneration`
+and `planManagedGeneration`) so monotonic ACL/metadata preservation and owner privacy label guards align the ledger
+`item_set_hash` and per-item `identity_hash` with the live row across replays, holds, and revivals. `adapters/atoms.ts`
+runs unmanaged writes under `withWriteTrust` and `completeItems` `source_hash` stamps under `withTrustKeep`, persisting
+any guard-tier lowering or held widening via `persistAtomGuardLowering` so later passes never lose guard state, and
+honors relocated transcript locators and owned/retired item keys across live and superseded generations via `readTranscriptGenerationOwnership` while vetoing slugs actively owned by another live generation and locators claimed by newer foreign generations. An atom's
+identity leaves out the provenance a managed writer stamps (`source_kind`, `ingested_via`, `ingested_at`, `trust_tier`
+and the other content-hash ephemeral keys), so a managed write never reads as an edit.
 
 ### Facts and takes (PR 2)
 
@@ -67,7 +73,9 @@ rows, or write the exact empty fence it prints to retire them; never a default).
 standard inline file re-imports and syncs carry omitted stored fences (`## Takes`, `## Facts`, `## Links`) from the
 database page before fence projection (`src/core/page-state/db-only-fences.ts`), so unchanged files and edits outside
 those fences keep active rows without triggering `fence_absent` (an explicit empty fence in the incoming file still
-retires rows, and an unbalanced omitted stored fence refuses `invalid_fence`). The rows of a deleted page expire only
+retires rows, and an unbalanced omitted stored fence refuses `invalid_fence`). A hold for an absent section is not listed
+while its page has the section (`answeredFenceHolds`: it came back, or a page that has one was renamed onto a purged
+page's slug); the next write or extraction of the page clears it. The rows of a deleted page expire only
 on `originGone`: the page is gone under its key and the rows came from a fence (a live generation, or a fence in the
 deleted page's stored body); otherwise they are held `no_proof`. Each retired or replaced row's before-state is on the
 ledger. A fence restore (`fence-restore.ts`) writes the earlier generation's fence block into the page as it is now
@@ -84,10 +92,9 @@ reconcile still treats rows its fence lacks as drift. Rows an earlier release re
 restored by `gbrain repair unwithdrawn-facts`; on an unmanaged brain it lists them as `excluded:unmanaged_reconcile`,
 since the next reconcile would retire a restored row again.
 
-The dream consolidate phase records each cluster (`consolidation`, key `entity:<slug>:cluster:<ids>`,
-`adapters/fact-rows.ts`): a strict chain records each member's `valid_until`, `consolidated_at` and
-`consolidated_into` before it closes them (unmanaged and managed), a same-instant tie (#6023) is held `tie` with nothing
-written, and `--mode restore` reopens a chain, which the phase then leaves open.
+The dream consolidate phase, now gone, recorded each cluster (`consolidation`, key `entity:<slug>:cluster:<ids>`,
+`adapters/fact-rows.ts`): a strict chain has each member's `valid_until`, `consolidated_at` and
+`consolidated_into` from before the close, and `--mode restore` reopens it. Rows held as `tie` (#6023) wrote nothing and are not reported.
 
 Model-extracted facts publish through `publishExtractedFacts` (`adapters/extracted-facts.ts`, kind `extracted_facts`,
 key `page:<slug>:<writer>`), the path the conversation lane and the facts backstop move onto: a `whole_body` result
@@ -106,7 +113,8 @@ ineligible: `not_chronicle_shaped`, `dream_generated` or `too_short`, rechecked 
 adapter's `proofHolds`) or `originGone` (the chronicle phase retires the events of a deleted depth page). Ownership
 stays content-addressed: an event is the extractor's while its content hash is on the chronicle ledger, its identity is
 the one the live generation recorded, or it is exactly what this publication proposed; an operator-edited or
-operator-deleted event is never an item, so nothing overwrites, retires or revives it.
+operator-deleted event is never an item, so nothing overwrites, retires or revives it. A rename moves the page's
+`depth:` generations to the new slug and drops a held result; the event pages keep the slug they were written with (#13022).
 `gbrain repair generations --kind chronicle-event --mode restore` brings retired events and their rows back.
 
 ### Synthesis
@@ -134,6 +142,17 @@ the plan approved on Oct 21: replace only on a complete, non-empty result, alway
   an upgraded brain already holds is untouched. The shrink floor applies, measured against the live generation's items
   (an in-place kind's new outputs carry new keys), and so does the valve: a mass re-synthesis retires at most its share
   per run window and holds the rest (`valve`).
+- `--mode release-held` (unmanaged brains, `transcript:` keys) activates a held result whose pages are still live as
+  the result has them, in the database and in their files (`changed_since_preview` otherwise, nothing retired), and
+  takes the retired pages' files out of a Git checkout where a file says exactly what its page did and HEAD and the
+  index hold its bytes. No file is deleted: it moves into `gbrain-released` in the Git directory (`files_moved_to`),
+  which gbrain never empties. A file outside Git stays (`file_holds`).
+- A release of an atom or synthesis result (`releaseKeepsEdited`) retires or overwrites only items that still have the
+  identity the live generation recorded. Every other live item stays and is named (`kept_edited`), one without a record
+  included: on a brain from before the ledger, the earlier atoms stay, also where the
+  result names them. An edited item stays in the ledger as recorded
+  (`carried`), so the next release leaves it alone too. A release that would retire pages while none of the result goes
+  live as its own is refused and the hold stays, and so is one whose origin page changed since the hold.
 - `--mode restore` brings a retired earlier output back from its ledger preimage, retires the outputs that replaced it
   and puts the files back the same way (unmanaged brains). A managed brain admits the activation and one versioned
   delete per retirement (`managed_generation_retire`, `generations/managed-retire.ts`) in one transaction; the next run
@@ -207,17 +226,16 @@ managed atoms).
 ## Repair
 
 `gbrain repair generations --kind <kind>` is explicit-only and preview-bound (docs/guides/repair.md#generations):
-`--mode restore` (the default) republishes the item set the selected live generation replaced, `--mode release-held`
-publishes a held result once (a managed source releases an atom page key through its writer), and `--mode cleanup` lists
+`--mode restore` (the default) republishes the item set the selected live generation replaced, naming what comes back and what ends (`--since`, the command doctor prints, lists only keys that lost an item and no key a restore answered; for the fence kinds it adds the lost rows to the current fence and ends none, `fence-lost.ts`), `--mode release-held`
+publishes a held result once and leaves edited atoms and synthesis pages as they are (a managed source releases both `atom` `source_slug:` and `chronicle_event` `depth:` keys), and `--mode cleanup` lists
 pending members and orphan candidates, read-only (for `synthesis` it also lists unmatched predecessors, which its
-`--apply` retires; see [Synthesis](#synthesis)). A managed source restores retired atoms with `gbrain repair
+`--apply` retires; see [Synthesis](#synthesis); with `--held` it previews and drops verified orphaned holds for physically purged pages across fence and page-origin kinds). A managed source restores retired atoms with `gbrain repair
 atoms-restore`; `--mode restore` refuses there for every kind but the fence kinds, whose restore is a guarded page write. Doctor reports `generation_retirements` (ok, with the restorable
 count), `generation_held` (warn) and `generation_pending` (warn).
 
 ## Purge
 
-A page purge nulls the purged item's preimages and every held proposal naming it, and drops the page's fence holds (it
-deletes every row they would retire); a fact purge nulls every preimage and proposal carrying the claim (`ledger-scrub.ts`). Restore then refuses that item (`no_preimage`).
+A page purge nulls the purged item's preimages and every held proposal naming it, and drops all page-origin holds owned by that page (fence, `atom`, `chronicle_event`, `extracted_facts`, and single-page holds) and their attempt counters; a fact purge nulls every preimage and proposal carrying the claim (`ledger-scrub.ts`). Restore then refuses that item (`no_preimage`).
 
 ## Census
 

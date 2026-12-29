@@ -1,8 +1,7 @@
 /**
  * Queued jobs for an external executor. Under `jobs.executor = external` no
  * worker runs, but some writes still leave a job row: a facts-absorb hand-off,
- * `initiative_finish`, the sync a Slack channel binding asks for, and the link
- * sweep a large sync defers. `run_maintenance` runs them here, claim by claim
+ * `initiative_finish`, a queued sync, and the link sweep a large sync defers. `run_maintenance` runs them here, claim by claim
  * (phases `jobs_drain`, and `facts_drain` on Postgres).
  *
  * - Only the names below run. Agent, shell and cycle jobs never do.

@@ -77,6 +77,8 @@ export interface ParsedTake {
    */
   holder: string;
   weight: number;       // 0..1 (raw — may be out of range; engine clamps). Prefer 0.05 increments.
+  /** #13567: the weight cell as it was written, where two decimals would change it. */
+  writtenWeight?: string;
   sinceDate?: string;   // ISO 'YYYY-MM-DD' or 'YYYY-MM' (caller's choice)
   untilDate?: string;
   source?: string;
@@ -105,6 +107,14 @@ export interface ParseResult {
    * in the fence so the number is never handed out again, never a take.
    */
   reservedRowNums: number[];
+  /**
+   * Location-only warnings for content the parser tolerated on read/import but
+   * `renderTakesFence` cannot round-trip without loss (non-table lines,
+   * non-canonical or extra columns, trailing cells, unrecognized quality, or
+   * non-canonical value cells). Omitted when empty; every whole-fence rewriter
+   * refuses when non-empty.
+   */
+  rewriteWarnings?: string[];
 }
 
 /**
@@ -118,6 +128,11 @@ export const TAKE_RESERVATION_SOURCE = 'removed';
 
 function reservationRow(rowNum: number): ParsedTake {
   return { rowNum, claim: TAKE_RESERVATION_CLAIM, kind: 'take', holder: 'world', weight: 0, source: TAKE_RESERVATION_SOURCE, active: false };
+}
+
+/** The reservation row for `rowNum` as `renderTakesFence` writes it in a table of `columns` columns. */
+export function renderReservationRow(rowNum: number, columns: number): string {
+  return `| ${rowNum} | ~~${TAKE_RESERVATION_CLAIM}~~ | take | world | 0.0 |  | ${TAKE_RESERVATION_SOURCE} |${'  |'.repeat(Math.max(0, columns - 7))}`;
 }
 
 // HTML-comment fence markers — verbatim per spec.
@@ -170,11 +185,51 @@ export function isValidHolder(holder: string): boolean {
 export const TAKE_KIND_VALUES: ReadonlySet<string> = new Set(['fact', 'take', 'bet', 'hunch']);
 const QUALITY_VALUES: ReadonlySet<string> = new Set(['correct', 'incorrect', 'partial', 'unresolvable']);
 
+/** Canonical 7-column base takes header in required positional order. */
+export const TAKES_BASE_COLUMNS = ['#', 'claim', 'kind', 'who', 'weight', 'since', 'source'] as const;
+
 // v0.30.0: header tokens that mark a v0.30-shape fence. Presence of `quality`
 // (or any other resolution column) widens the parser to read 7+ extra cells
 // per row. Missing tokens → v0.28 7-column shape, parsed exactly as before.
 const RESOLUTION_HEADER_TOKENS = ['resolved', 'quality', 'evidence', 'value', 'unit', 'by'] as const;
+const RESOLUTION_HEADER_SET: ReadonlySet<string> = new Set(RESOLUTION_HEADER_TOKENS);
 type ResolutionColumn = typeof RESOLUTION_HEADER_TOKENS[number];
+
+const TAKES_REQUIRED_BASE_COUNT = 6; // #, claim, kind, who (or holder), weight, since; trailing source is optional (MIN_CELLS=6)
+
+/** Location-only rewrite warnings when a takes header deviates from the canonical base-7 + optional resolution layout. */
+function takesHeaderRewriteWarnings(headerCells: readonly string[]): string[] {
+  const out: string[] = [];
+  const lower = headerCells.map(c => c.trim().toLowerCase());
+  if (lower.length < TAKES_REQUIRED_BASE_COUNT) {
+    out.push(
+      `TAKES_HEADER_NON_CANONICAL: takes header has ${lower.length} columns ` +
+      `(expected at least ${TAKES_REQUIRED_BASE_COUNT}: ${TAKES_BASE_COLUMNS.slice(0, TAKES_REQUIRED_BASE_COUNT).join(' | ')})`,
+    );
+  }
+  const baseCount = Math.min(lower.length, TAKES_BASE_COLUMNS.length);
+  for (let pos = 0; pos < baseCount; pos++) {
+    const canonical = TAKES_BASE_COLUMNS[pos]!;
+    const ok = lower[pos] === canonical || (pos === 3 && lower[pos] === 'holder');
+    if (!ok) {
+      out.push(
+        `TAKES_HEADER_NON_CANONICAL: takes header column ${pos + 1} does not match canonical "${canonical}"`,
+      );
+    }
+  }
+  const seenExtra = new Set<string>();
+  for (let pos = TAKES_BASE_COLUMNS.length; pos < lower.length; pos++) {
+    const col = lower[pos]!;
+    if (!RESOLUTION_HEADER_SET.has(col)) {
+      out.push(`TAKES_HEADER_NON_CANONICAL: takes header has unsupported column at position ${pos + 1}`);
+    } else if (seenExtra.has(col)) {
+      out.push(`TAKES_HEADER_NON_CANONICAL: takes header repeats resolution column "${col}" at position ${pos + 1}`);
+    } else {
+      seenExtra.add(col);
+    }
+  }
+  return out;
+}
 
 function parseQualityCell(raw: string): TakeQuality | undefined {
   const trimmed = raw.trim().toLowerCase();
@@ -184,10 +239,7 @@ function parseQualityCell(raw: string): TakeQuality | undefined {
 }
 
 function parseFloatCell(raw: string): number | undefined {
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  const n = parseFloat(trimmed);
-  return Number.isFinite(n) ? n : undefined;
+  return parsePlainNumberCell(raw);
 }
 
 /**
@@ -240,6 +292,7 @@ import {
   escapeFenceCell as safeFenceCell,
   assertFenceRewritable,
   parsePlainNumberCell,
+  plainDecimal,
 } from './fence-shared.ts';
 
 /** A weight cell: a plain number, or `N%` read as N/100; anything else is malformed. */
@@ -298,7 +351,9 @@ export function parseTakesFence(body: string): ParseResult {
   const lines = inner.split('\n');
   const takes: ParsedTake[] = [];
   const reservedRowNums: number[] = [];
+  const rewriteWarnings: string[] = [];
   let sawHeader = false;
+  let headerWidth = 0;
   // Map from resolution column name → cell index in the row. Empty when the
   // fence is a v0.28 7-column shape; populated when resolution columns appear.
   const resolutionColIdx: Partial<Record<ResolutionColumn, number>> = {};
@@ -308,7 +363,10 @@ export function parseTakesFence(body: string): ParseResult {
     const line = lines[i];
     if (!line.trim()) continue;
     const cells = parseRowCells(line);
-    if (!cells) continue;
+    if (!cells) {
+      rewriteWarnings.push(`TAKES_FENCE_NON_TABLE_LINE: non-table line inside takes fence (line ${i + 1})`);
+      continue;
+    }
 
     // Header row: `| # | claim | kind | who | weight | since | source |`
     // (v0.28 7-column shape) OR with extra `| resolved | quality | evidence
@@ -317,10 +375,11 @@ export function parseTakesFence(body: string): ParseResult {
       const lower = cells.map(c => c.toLowerCase());
       if (lower.includes('claim') && lower.includes('kind')) {
         sawHeader = true;
-        // Detect v0.30 resolution columns. Columns are positional, but tolerate
-        // any subset (forward-compat: future schemas might add more).
+        headerWidth = cells.length;
+        rewriteWarnings.push(...takesHeaderRewriteWarnings(cells));
+        // Detect v0.30 resolution columns past the 7 base columns.
         for (const tok of RESOLUTION_HEADER_TOKENS) {
-          const idx = lower.indexOf(tok);
+          const idx = lower.indexOf(tok, TAKES_BASE_COLUMNS.length);
           if (idx !== -1) resolutionColIdx[tok] = idx;
         }
         continue;
@@ -375,11 +434,23 @@ export function parseTakesFence(body: string): ParseResult {
       warnings.push(`TAKES_TABLE_MALFORMED: non-numeric weight "${weightRaw}"`);
       continue;
     }
+    const usualWeight = formatWeight(weight), percentWeight = /^(.*)%$/.exec(weightRaw.trim())?.[1];
+    const usual = percentWeight === undefined ? plainDecimal(usualWeight) === plainDecimal(weightRaw) : plainDecimal((Number(usualWeight) * 100).toFixed(0)) === plainDecimal(percentWeight);
+    const writtenWeight = usual ? undefined : weightRaw.trim();
 
     const { text: claimText, struck } = stripStrikethrough(claimRaw);
     if (struck && claimText === TAKE_RESERVATION_CLAIM && sourceRaw.trim() === TAKE_RESERVATION_SOURCE) {
       reservedRowNums.push(rowNum);
+      const reset = kindRaw.trim() === 'take' && holderRaw.trim() === 'world' && weight === 0;
+      if (!reset || [sinceRaw, ...cells.slice(TAKES_BASE_COLUMNS.length)].some(c => c.trim())) {
+        rewriteWarnings.push(`TAKES_RESERVATION_TEXT: row ${rowNum} keeps a removed take's number and also holds other values`);
+      }
       continue;
+    }
+    if (cells.length > headerWidth && cells.slice(headerWidth).some(c => c.trim())) {
+      rewriteWarnings.push(
+        `TAKES_TABLE_EXTRA_CELLS: row ${rowNum} has ${cells.length} cells, more than its ${headerWidth} columns`,
+      );
     }
     const { since, until } = parseSinceCell(sinceRaw);
 
@@ -397,6 +468,17 @@ export function parseTakesFence(body: string): ParseResult {
     const unitRaw           = cellAt('unit');
     const byRaw             = cellAt('by');
     const resolvedQuality   = qualityRaw !== undefined ? parseQualityCell(qualityRaw) : undefined;
+    if (qualityRaw !== undefined && qualityRaw.trim() !== '' && resolvedQuality === undefined) {
+      rewriteWarnings.push(
+        `TAKES_QUALITY_UNRECOGNIZED: row ${rowNum} has an unrecognized quality value (expected correct|incorrect|partial|unresolvable)`,
+      );
+    }
+    const resolvedValue     = valueRaw !== undefined ? parseFloatCell(valueRaw) : undefined;
+    if (valueRaw !== undefined && valueRaw.trim() !== '' && resolvedValue === undefined) {
+      rewriteWarnings.push(
+        `TAKES_VALUE_NON_CANONICAL: row ${rowNum} has a non-numeric value cell (expected a plain number)`,
+      );
+    }
     // Derive resolvedOutcome from quality so the parsed shape is self-consistent
     // for callers that read either field.
     const resolvedOutcome   = resolvedQuality === 'correct'   ? true
@@ -417,9 +499,10 @@ export function parseTakesFence(body: string): ParseResult {
       resolvedQuality,
       resolvedOutcome,
       resolvedEvidence:  evidenceRaw       ? parseStringCell(evidenceRaw) : undefined,
-      resolvedValue:     valueRaw          ? parseFloatCell(valueRaw)     : undefined,
+      resolvedValue,
       resolvedUnit:      unitRaw           ? parseStringCell(unitRaw)     : undefined,
       resolvedBy:        byRaw             ? parseStringCell(byRaw)       : undefined,
+      ...(writtenWeight ? { writtenWeight } : {}),
     });
   }
 
@@ -427,7 +510,7 @@ export function parseTakesFence(body: string): ParseResult {
     warnings.push('TAKES_TABLE_MALFORMED: pipe-rows present but no recognizable header');
   }
 
-  return { takes, warnings, reservedRowNums };
+  return { takes, warnings, reservedRowNums, ...(rewriteWarnings.length ? { rewriteWarnings } : {}) };
 }
 
 /**
@@ -451,7 +534,15 @@ export function parseTakesFence(body: string): ParseResult {
  * regression gate.
  */
 export function renderTakesFence(takes: ParsedTake[], reservedRowNums: readonly number[] = []): string {
-  const hasAnyResolution = takes.some(t => t.resolvedQuality !== undefined);
+  const hasAnyResolution = takes.some(
+    t =>
+      t.resolvedQuality !== undefined ||
+      t.resolvedAt !== undefined ||
+      t.resolvedEvidence !== undefined ||
+      t.resolvedValue !== undefined ||
+      t.resolvedUnit !== undefined ||
+      t.resolvedBy !== undefined,
+  );
   const header = hasAnyResolution
     ? `| # | claim | kind | who | weight | since | source | resolved | quality | evidence | value | unit | by |`
     : `| # | claim | kind | who | weight | since | source |`;
@@ -470,7 +561,7 @@ export function renderTakesFence(takes: ParsedTake[], reservedRowNums: readonly 
   const rows = ordered.map(t => {
     const claimCell = t.active ? t.claim : `~~${t.claim}~~`;
     const sinceCell = t.untilDate ? `${t.sinceDate ?? ''} → ${t.untilDate}` : (t.sinceDate ?? '');
-    const w = formatWeight(t.weight);
+    const w = t.writtenWeight && parseWeightCell(t.writtenWeight) === t.weight ? safeFenceCell(t.writtenWeight) : formatWeight(t.weight);
     const source = t.source ?? '';
     // Escape any pipes inside cells so the table doesn't break. The
     // escapeFenceCell primitive lives in fence-shared.ts and is re-aliased

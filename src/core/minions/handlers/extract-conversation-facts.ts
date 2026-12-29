@@ -1,8 +1,11 @@
 /**
  * `extract-conversation-facts` Minion job handler (built-in; registered by registerBuiltinHandlers in src/commands/jobs.ts).
  */
+import { rethrowIfAborted } from '../../abort-check.ts';
 import type { BrainEngine } from '../../engine.ts';
+import { UnrecoverableError } from '../errors.ts';
 import type { MinionHandler } from '../types.ts';
+import { dateRefusal, readDateFilter } from '../../date-filter.ts';
 // Leaf module (no flag surface of its own) — see that file for why this
 // isn't imported from extract-conversation-facts.ts directly (#4135).
 import { ALLOWED_TYPES, type AllowedType } from '../../facts/conversation-types.ts';
@@ -17,6 +20,7 @@ import { ALLOWED_TYPES, type AllowedType } from '../../facts/conversation-types.
  */
 export function makeExtractConversationFactsHandler(engine: BrainEngine): MinionHandler {
   return async (job) => {
+    rethrowIfAborted(job.signal, 'extract-conversation-facts aborted');
     const { runExtractConversationFactsCore } = await import('../../../commands/extract-conversation-facts.ts');
     const sourceId = typeof job.data.sourceId === 'string' ? job.data.sourceId : undefined;
     if (!sourceId) {
@@ -32,6 +36,9 @@ export function makeExtractConversationFactsHandler(engine: BrainEngine): Minion
           (t): t is AllowedType => (ALLOWED_TYPES as readonly string[]).includes(t),
         )
       : undefined;
+    // A row queued by an older release, or written past MinionQueue.add, can still hold a date nobody can read.
+    const sinceIso = job.data.sinceIso == null ? undefined : readDateFilter(job.data.sinceIso);
+    if (sinceIso === null) throw new UnrecoverableError(dateRefusal('sinceIso', job.data.sinceIso).message);
     const result = await runExtractConversationFactsCore(engine, {
       sourceId,
       types,
@@ -39,8 +46,9 @@ export function makeExtractConversationFactsHandler(engine: BrainEngine): Minion
       slugs: Array.isArray(job.data.slugs) ? (job.data.slugs as unknown[]).filter((v): v is string => typeof v === 'string') : undefined,
       dryRun: !!job.data.dryRun,
       limit: typeof job.data.limit === 'number' ? job.data.limit : undefined,
-      sinceIso: typeof job.data.sinceIso === 'string' ? job.data.sinceIso : undefined,
+      sinceIso,
       force: !!job.data.force,
+      retryPaused: !!job.data.retryPaused,
       sleepMs: typeof job.data.sleepMs === 'number' ? job.data.sleepMs : undefined,
       segmentLimit: typeof job.data.segmentLimit === 'number' ? job.data.segmentLimit : undefined,
       maxCostUsd: typeof job.data.maxCostUsd === 'number' ? job.data.maxCostUsd : undefined,
@@ -50,7 +58,8 @@ export function makeExtractConversationFactsHandler(engine: BrainEngine): Minion
       // `gbrain extract-conversation-facts --background --workers 20`
       // works end-to-end.
       workers: typeof job.data.workers === 'number' ? job.data.workers : undefined,
-    });
+    }, job.signal);
+    rethrowIfAborted(job.signal, 'extract-conversation-facts aborted');
     return result;
   };
 }

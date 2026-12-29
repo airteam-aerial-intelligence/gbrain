@@ -6,7 +6,7 @@
 import { execFileSync } from './spawn.ts';
 import { parseDurationSeconds } from './sync-concurrency.ts';
 import { resolveStallAbortSecondsFromEnv } from './stall-env.ts';
-import { gitChildEnv } from './git-env.ts';
+import { GIT_READ_ENV, gitChildEnv } from './git-env.ts';
 
 /**
  * #2828 full-sync reconcile safety-valve thresholds. A reconcile that would
@@ -33,8 +33,8 @@ export const SYNC_MAX_DELETES_KEY = 'sync.max_deletes';
 export const SYNC_MAX_DELETE_RATIO_KEY = 'sync.max_delete_ratio';
 
 export interface SyncDeleteCaps { maxDeletes: number; maxDeleteRatio: number }
-/** Which limit a pass's deletes went over: the #2828 valve (`mass_ratio`), or a #7130 cap. */
-export type SyncDeleteTrip = 'mass_ratio' | 'max_deletes' | 'max_delete_ratio';
+/** Which limit a pass's deletes went over: the #2828 valve (`mass_ratio`), or a #7130 cap; #14041 `moved_files`: no limit, the old pages of moved files a limit withheld before. */
+export type SyncDeleteTrip = 'mass_ratio' | 'max_deletes' | 'max_delete_ratio' | 'moved_files';
 
 /** A stored cap value, or null when it is unset or not a valid value (the default then applies). */
 export function parseSyncDeleteCap(key: typeof SYNC_MAX_DELETES_KEY | typeof SYNC_MAX_DELETE_RATIO_KEY, raw: string | null | undefined): number | null {
@@ -48,7 +48,8 @@ export function parseSyncDeleteCap(key: typeof SYNC_MAX_DELETES_KEY | typeof SYN
 
 /** `gbrain config set`'s refusal of an invalid #7130 delete-safety value (null: valid). */
 export function deleteSafetyConfigRefusal(key: string, value: string): string | null {
-  if (key === 'purge.retention_hours') return parsePurgeRetentionHours(value) === null ? `purge.retention_hours must be a whole number of hours, at least ${MIN_PURGE_RETENTION_HOURS}; nothing was written.` : null;
+  if (key === 'purge.retention_hours') return (parsePurgeRetentionHours(value) ?? Infinity) > MAX_PURGE_RETENTION_HOURS
+    ? `purge.retention_hours must be a whole number of hours, at least ${MIN_PURGE_RETENTION_HOURS} and at most ${MAX_PURGE_RETENTION_HOURS}; nothing was written.` : null;
   if (key.startsWith('sync.apply_held_deletions')) return ['true', 'false'].includes(value.trim().toLowerCase()) ? null : `${key} must be true or false; nothing was written.`;
   const base = key.startsWith(SYNC_MAX_DELETES_KEY + '.') || key === SYNC_MAX_DELETES_KEY ? SYNC_MAX_DELETES_KEY : SYNC_MAX_DELETE_RATIO_KEY;
   if (parseSyncDeleteCap(base, value) !== null) return null;
@@ -59,10 +60,12 @@ export function deleteSafetyConfigRefusal(key: string, value: string): string | 
  * #7130: how long a soft-deleted page waits before the autopilot purge phase may purge it (`purge.retention_hours`,
  * default 72). The setting only lengthens the window: every soft delete promises a 72-hour restore (the 'restore_72h'
  * undo of an automatic repair, the recovery window sync deletes document), so no value below 72 is accepted. The manual
- * `gbrain pages purge-deleted` takes its own `--older-than`, under consent.
+ * `gbrain pages purge-deleted` takes its own `--older-than`, under consent, and this window without one.
  */
 export const DEFAULT_PURGE_RETENTION_HOURS = 72;
 export const MIN_PURGE_RETENTION_HOURS = 72;
+/** About 6,600 years: subtracting much more from today passes the oldest date Postgres can hold, and every purge then fails. */
+export const MAX_PURGE_RETENTION_HOURS = 58_000_000;
 export function parsePurgeRetentionHours(raw: string | null | undefined): number | null {
   const text = raw?.trim();
   if (!text) return null;
@@ -82,6 +85,14 @@ export async function readSyncDeleteCaps(engine: { getConfig(key: string): Promi
   return { maxDeletes, maxDeleteRatio };
 }
 
+/**
+ * #13107: how many pages the delete limits are judged against: the pages there were `before` new files came in, so new files
+ * never make missing ones look few. A source of at most `MASS_RECONCILE_MIN_PAGES` pages has no 50% valve to keep.
+ */
+export function pagesBeforeArrivals(reconcilable: number, before: number): number {
+  return before > MASS_RECONCILE_MIN_PAGES ? Math.min(before, reconcilable) : reconcilable;
+}
+
 /** The limit `deletes` deletions out of `reconcilable` file-backed pages go over, or null. */
 export function syncDeleteTrip(deletes: number, reconcilable: number, caps: SyncDeleteCaps): SyncDeleteTrip | null {
   if (deletes <= 0) return null;
@@ -91,9 +102,19 @@ export function syncDeleteTrip(deletes: number, reconcilable: number, caps: Sync
   return null;
 }
 
+/**
+ * #13107: the limit a sync's deletes go over: all of them out of all pages, or those of pages there were before new files came
+ * in (`old`) out of the pages of that time. So new files never make missing ones look few, and a new page that goes again is
+ * never measured against the smaller count.
+ */
+export function syncDeleteTripOf(all: { deletes: number; pages: number }, old: { deletes: number; pages: number }, caps: SyncDeleteCaps): SyncDeleteTrip | null {
+  return syncDeleteTrip(all.deletes, all.pages, caps) ?? syncDeleteTrip(old.deletes, pagesBeforeArrivals(all.pages, old.pages), caps);
+}
+
 /** What a trip means, in the words status and the dry run use. */
 export function syncDeleteTripText(trip: SyncDeleteTrip, caps: SyncDeleteCaps): string {
   if (trip === 'mass_ratio') return `more than ${Math.round(MASS_RECONCILE_RATIO * 100)}% of its file-backed pages`;
+  if (trip === 'moved_files') return 'their files moved, and the pages were not joined';
   if (trip === 'max_deletes') return `more than sync.max_deletes (${caps.maxDeletes}) pages`;
   return `more than sync.max_delete_ratio (${caps.maxDeleteRatio}) of its file-backed pages`;
 }
@@ -162,22 +183,66 @@ export function planReconcileDeletes(
  * (DB-only write-through → preserve). Returns null when `repoPath` isn't a git
  * work tree or git is unavailable — callers keep the plain-directory behavior.
  * Forward-slash-normalized to match `normalizeReconcilePath` membership tests.
+ * `revision` reads one commit's history instead of every ref's; `-c` also lists a file a merge commit itself added.
  */
-export function listEverCommittedPaths(repoPath: string): Set<string> | null {
+export function listEverCommittedPaths(repoPath: string, revision = '--all'): Set<string> | null {
+  const versions = committedFileVersions(repoPath, [revision]);
+  return versions && new Set(versions.keys());
+}
+
+/** Every path changed by a commit that one of `revisions` leads to, with the blobs it held there. */
+export function committedFileVersions(repoPath: string, revisions: readonly string[] = ['--all']): Map<string, Set<string>> | null {
   let stdout: string;
   try {
     stdout = execFileSync(
       'git',
-      ['-C', repoPath, '-c', 'core.quotepath=off', 'log', '--all', '--no-renames',
-        '--diff-filter=A', '--format=', '--name-only'],
+      ['-C', repoPath, 'log', ...revisions, '--no-renames', '-c', '--raw', '--no-abbrev', '-z', '--format=', '--'],
       { env: gitChildEnv(), encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] },
     );
   } catch {
     return null;
   }
+  const versions = new Map<string, Set<string>>();
+  const fields = stdout.split('\0');
+  for (let i = 0; i + 1 < fields.length; i++) {
+    const change = fields[i]!.trimStart();
+    if (!change.startsWith(':')) continue;
+    const path = fields[++i]!.replace(/\\/g, '/');
+    const blobs = versions.get(path) ?? new Set<string>();
+    for (const blob of change.match(/\b(?:[0-9a-f]{64}|[0-9a-f]{40})\b/g) ?? []) if (!/^0+$/.test(blob)) blobs.add(blob);
+    versions.set(path, blobs);
+  }
+  return versions;
+}
+
+/** Of `paths` that no ref ever added, those the last synced commit's own history did add; all of them when this checkout does not hold that commit. */
+export function pathsMaybeCommitted(repoPath: string, lastSynced: string, paths: string[]): string[] {
+  const added = listEverCommittedPaths(repoPath, `${lastSynced}^{commit}`);
+  return added ? paths.filter(path => added.has(path)) : paths;
+}
+
+/**
+ * #13029: paths under `repoPath` carrying the Git index `skip-worktree` bit
+ * (`git ls-files -z -v`, tag `S`), such as committed files kept off disk by a
+ * sparse checkout. Returns null when `repoPath` is not a Git work tree or Git
+ * fails to list index flags (callers inside Git checkouts fail closed).
+ */
+export function listSkipWorktreePaths(repoPath: string): Set<string> | null {
+  let stdout: string;
+  try {
+    stdout = execFileSync(
+      'git',
+      ['-C', repoPath, '-c', 'core.quotepath=off', '-c', 'core.fsmonitor=false', 'ls-files', '-z', '-v'],
+      { env: gitChildEnv(GIT_READ_ENV), encoding: 'utf8', maxBuffer: 512 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] },
+    );
+  } catch {
+    return null;
+  }
   const set = new Set<string>();
-  for (const line of stdout.split('\n')) {
-    if (line) set.add(line.replace(/\\/g, '/'));
+  for (const entry of stdout.split('\0')) {
+    if (entry.length > 2 && (entry[0] === 'S' || entry[0] === 's') && entry[1] === ' ') {
+      set.add(entry.slice(2));
+    }
   }
   return set;
 }

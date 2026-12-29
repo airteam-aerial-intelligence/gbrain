@@ -12,7 +12,9 @@ What it does on day one:
 - **Exact links to your people pages.** When a contact's email or phone equals the email or phone on exactly one
   person page in your brain, the contact page is linked to that person (an identity link, the same kind
   `gbrain dedupe confirm` makes). Names never match: two people called Alice stay two people. `gbrain dedupe reject`
-  on a contact and person pair removes the link, and that pair is never linked again.
+  on a contact and person pair removes the link, and that pair is never linked again. On a brain whose default
+  source has a Git repository, `reject` refuses such a pair (`dedupe_group_not_confirmable`) and the link stays: the
+  decision would be a file in that repository, where everyone who reads it would see the private contact page's name.
 - **Facts on that person page.** The matched `people/` page gets rows in its `## Facts` section, one each for the
   company, the job title and every group name (`Company: …`, `Job title: …`, `Contacts group: …`), with the
   source `apple-contacts:<id>`. Phones, emails, the nickname and the contact id stay on the owner-only contact page and
@@ -65,6 +67,8 @@ written without a country code are read as `identity.phone_country_code` (defaul
 ## How changes and deletions are applied
 
 - A changed contact rewrites its page; an unchanged one writes nothing.
+- Text you or an agent wrote on a contact's page stays: the sync moves it to "Notes added to this page" at the end. When the contact
+  gets another name, that text goes along, with your facts, tags and timeline entries.
 - A contact deleted in Contacts soft-deletes its page, which `gbrain restore <slug> --source-id <id>` can bring back during the purge
   window. Its identity link is removed and its rows on the person page are retired (struck in the Facts section; a
   retirement is not a `forget`, so the rows come back when the contact does). A lost match or a group left retires

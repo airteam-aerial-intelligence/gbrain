@@ -36,7 +36,7 @@ import { opError } from '../../ops/contract.ts';
 import { executeRawJsonb } from '../../sql-query.ts';
 import { fetchSource } from '../../sources-load.ts';
 import type { PhaseResult } from '../../cycle.ts';
-import { isKnownPhase, phaseInfo, runPhase } from '../phases.ts';
+import { isKnownPhase, RETIRED_PHASES, phaseInfo, runPhase } from '../phases.ts';
 import { MAINTENANCE_LOCK_BUSY } from '../../cycle/lock-set.ts';
 import { CYCLE_DEADLINE_RESERVE_MS } from '../../cycle/base-phase.ts';
 import { AGENTIC_PHASES } from './agentic-phases.ts';
@@ -192,10 +192,13 @@ async function storeRun(engine: BrainEngine, key: string, cursor: string, phase:
 export async function runMaintenance(engine: BrainEngine, input: RunMaintenanceInput, opts: { remote: boolean; nowMs?: number }): Promise<RunMaintenanceOutput> {
   const phase = String(input.phase ?? '');
   if (AGENTIC_PHASES.has(phase)) throw invalid(`${phase} is an agentic phase: use plan_maintenance and submit_maintenance_result`);
-  if (phase !== INGEST_PHASE && phase !== JOBS_DRAIN_PHASE && !isKnownPhase(phase)) throw invalid(`unknown maintenance phase "${phase}"`);
+  if (phase !== INGEST_PHASE && phase !== JOBS_DRAIN_PHASE && !RETIRED_PHASES.has(phase) && !isKnownPhase(phase)) throw invalid(`unknown maintenance phase "${phase}"`);
+  // Airteam fork: upstream removed these phases; an executor workflow that still names one gets a finished, empty slice.
+  if (RETIRED_PHASES.has(phase)) return { phase, done: true, next_cursor: null, stats: { processed: 0, written: 0, skipped: 0, errors: 0 }, spent_usd: 0, status: 'skipped', summary: `${phase} was removed from gbrain; nothing to run` };
   const slice = sliceNumber(input.cursor);
   const cursorKey = input.cursor ?? '';
-  const key = input.idempotency_key ? String(input.idempotency_key).slice(0, 512) : null;
+  // A preview is never stored: the real run under the same key must still run.
+  const key = input.idempotency_key && !input.dry_run ? String(input.idempotency_key).slice(0, 512) : null;
   if (key) {
     const prior = await storedRun(engine, key, cursorKey);
     if (prior) return prior;

@@ -1,5 +1,5 @@
 /**
- * External-executor operations (airteam fork; docs/guides/external-executor.md).
+ * External-executor operations (docs/guides/external-executor.md).
  *
  * An external executor (carrier) runs this brain's background work when
  * `jobs.executor = external`. It reads work signals from the outbox
@@ -76,7 +76,7 @@ const run_maintenance: Operation = {
 
 const plan_maintenance: Operation = {
   name: 'plan_maintenance',
-  description: 'Plan work items for an agentic maintenance phase (synthesize, patterns, drift, enrich_thin). Each item carries instructions, context, the slug prefixes its result may write, the read operations its agent may use, and a spend cap.',
+  description: 'Plan work items for an agentic maintenance phase (synthesize, patterns, drift). Each item carries instructions, context, the slug prefixes its result may write, the read operations its agent may use, and a spend cap.',
   params: {
     phase: { type: 'string', required: true, description: 'An agentic phase from list_maintenance_phases.' },
     source_id: { type: 'string', description: 'Source to plan for; defaults to the grant\'s source.' },

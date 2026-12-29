@@ -1,5 +1,5 @@
 /**
- * The work-signal outbox (`gbrain_events`, migration v353) an external
+ * The work-signal outbox (`gbrain_events`, migration v365) an external
  * executor polls with `list_events`.
  *
  * One row per idempotency key: a repeated signal returns the stored row

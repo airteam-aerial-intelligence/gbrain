@@ -10,6 +10,7 @@
  * `--dry-run` prints the plan (target, job, every file it would write) and
  * changes nothing.
  */
+import { savedProviderKeys } from '../../core/ai/saved-provider-keys.ts';
 import { join } from 'node:path';
 import type { BrainEngine } from '../../core/engine.ts';
 import { gbrainPath, loadConfigFileOnly } from '../../core/config.ts';
@@ -45,7 +46,7 @@ export function installWrites(plan: AutopilotInstallPlan): string[] {
 function providerKeysPresent(): boolean {
   const file = loadConfigFileOnly() as Record<string, unknown> | null;
   return !!(process.env.ANTHROPIC_API_KEY || process.env.OPENAI_API_KEY || process.env.VOYAGE_API_KEY
-    || file?.anthropic_api_key || file?.openai_api_key || file?.voyage_api_key);
+    || file?.anthropic_api_key || file?.openai_api_key || file?.voyage_api_key || Object.keys(savedProviderKeys()).length > 0);
 }
 
 /** `--dry-run`: the plan, nothing written. */
@@ -74,7 +75,7 @@ export async function autopilotInstallConsent(engine: BrainEngine, args: string[
       effects: ['persistent_install'],
       actor: 'agent',
       what: 'Install the gbrain autopilot background service',
-      why: `Installs a ${TARGET_LABEL[plan.target]} that keeps the brain at ${plan.repoPath} synced, extracted and consolidated in the background. Writes: ${installWrites(plan).join(', ')}.`
+      why: `Installs a ${TARGET_LABEL[plan.target]} that keeps the brain at ${plan.repoPath} synced and extracted in the background. Writes: ${installWrites(plan).join(', ')}.`
         + (paid ? ' Provider keys are configured, so its LLM and embedding phases spend provider credits within the configured budgets.' : ''),
       risk: 'A background job keeps running after this session and starts again at login/boot until `gbrain autopilot --uninstall` removes it.',
       user_message: `I'd like to install gbrain's background maintenance (autopilot) so your brain stays synced and indexed without you running anything.`
