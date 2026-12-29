@@ -245,6 +245,29 @@ class Look(unittest.TestCase):
         self.assertEqual(self.look(True, job.LABEL)[-1], "state=closed")
         self.assertEqual(self.look(True, mergeable=False)[-1], "state=closed")
 
+    def test_what_a_person_added_is_not_closed(self) -> None:
+        def commit(login: str | None) -> dict[str, Any]:
+            message = "- dependency-name: foo"
+            made = {"message": message, "verification": {"verified": True}}
+            return {"sha": "a", "author": login and {"login": login}, "commit": made, "parents": [{"sha": "0"}]}
+
+        for login, leftover in [
+            (job.UPDATER, True),
+            ("carrier[bot]", True),
+            ("ada", False),
+            (None, False),
+        ]:
+            commits = [commit(job.DEPENDABOT), commit(login)]
+            files = {"files": [{"filename": "requirements.txt", "status": "modified"}]}
+            texts = {"0": "foo==1", "a": "foo==2", "staging": "foo==2"}
+            with (
+                patch.dict("os.environ", {"CARRIER_BOT": "carrier[bot]"}),
+                patch.object(job, "pages", lambda *_, found=commits: found),
+                patch.object(job, "api", lambda *_, found=files: found),
+                patch.object(job, "content", lambda _repo, _path, ref, found=texts: found[ref]),
+            ):
+                self.assertEqual(job.is_leftover("o/r", 7, "staging"), leftover, login)
+
     def test_everything_else_stays_open(self) -> None:
         self.assertEqual(self.look(True), [])
         self.assertEqual(self.look(True, job.BUSY, mergeable=False), [])

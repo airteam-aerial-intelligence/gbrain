@@ -309,7 +309,11 @@ def covered(name: str, before: str, after: str, base: str, updated: set[str]) ->
 
 def is_leftover(repo: str, number: int, base: str) -> bool:
     """Whether BASE has every version that Dependabot's commit brings."""
-    first = pages(f"repos/{repo}/pulls/{number}/commits")[0]
+    first, *later = pages(f"repos/{repo}/pulls/{number}/commits")
+    # Closing drops what others added. Carrier's fixes were for this update, which BASE has without them.
+    machines = {DEPENDABOT, UPDATER, os.environ.get("CARRIER_BOT", "")}
+    if any((commit["author"] or {}).get("login") not in machines for commit in later):
+        return False
     if (first["author"] or {}).get("login") != DEPENDABOT or not first["commit"]["verification"]["verified"]:
         return False
     names = re.findall(r"^- dependency-name: ['\"]?(.+?)['\"]?$", first["commit"]["message"], re.M)
