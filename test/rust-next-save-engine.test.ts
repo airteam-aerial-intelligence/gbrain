@@ -24,7 +24,7 @@ const ALICE = '---\ntitle:   "Alice Example"   # odd\ntags: [a,   b]\n---\n# Ali
 
 const env = (more: Record<string, string> = {}) => {
   const { DATABASE_URL: _a, GBRAIN_DATABASE_URL: _b, GBRAIN_RUST_NEXT_BIN: _c, GBRAIN_SOURCE: _d, ...rest } = process.env as Record<string, string>;
-  return { ...rest, GBRAIN_HOME: home, ...more };
+  return { ...rest, GBRAIN_USAGE_LOG: 'off', GBRAIN_HOME: home, ...more };
 };
 async function gbrain(args: string[], stdin = '', more: Record<string, string> = {}) {
   const p = Bun.spawn(['bun', '--no-env-file', 'src/cli.ts', ...args], { env: env(more), stdin: new Blob([stdin]), stdout: 'pipe', stderr: 'pipe' });

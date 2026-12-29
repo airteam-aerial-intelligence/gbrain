@@ -30,7 +30,7 @@ async function gbrain(args: string[], stdin = '') {
 }
 function started(args: string[], stdin?: string) {
   const { DATABASE_URL: _a, GBRAIN_DATABASE_URL: _b, GBRAIN_RUST_NEXT_BIN: _c, GBRAIN_SOURCE: _d, GBRAIN_EMBEDDING_MODEL: _e, ...rest } = process.env as Record<string, string>;
-  const p = Bun.spawn(['bun', '--no-env-file', 'src/cli.ts', ...args], { env: { ...rest, GBRAIN_HOME: home, LLAMA_SERVER_BASE_URL: `http://127.0.0.1:${server.port}/v1` }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
+  const p = Bun.spawn(['bun', '--no-env-file', 'src/cli.ts', ...args], { env: { ...rest, GBRAIN_USAGE_LOG: 'off', GBRAIN_HOME: home, LLAMA_SERVER_BASE_URL: `http://127.0.0.1:${server.port}/v1` }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' });
   if (stdin !== undefined) { p.stdin.write(stdin); p.stdin.end(); }
   return { p, ended: Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]).then(([out, err, code]) => ({ out, err, code })) };
 }

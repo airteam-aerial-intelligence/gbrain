@@ -68,7 +68,7 @@ let embedded = 0;
 
 async function tried(args: string[], env: Record<string, string> = {}) {
   const { DATABASE_URL: _a, GBRAIN_DATABASE_URL: _b, GBRAIN_RUST_NEXT_BIN: _c, GBRAIN_EMBEDDING_MODEL: _d, ...rest } = process.env as Record<string, string>;
-  const p = Bun.spawn(args, { env: { ...rest, ...env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+  const p = Bun.spawn(args, { env: { ...rest, GBRAIN_USAGE_LOG: 'off', ...env }, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { out, err, code };
 }
