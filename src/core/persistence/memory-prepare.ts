@@ -1,3 +1,4 @@
+import { provenanceDate } from '../ai/date-grounding.ts';
 import type { BrainEngine, NewFact } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import { opError } from '../ops/contract.ts';
@@ -68,6 +69,12 @@ async function activeUnlinkedCopy(engine: BrainEngine, sourceId: string, input: 
   return row ? Number(row.id) : null;
 }
 
+/** The day the caller's provenance states, for a fact saved with no `valid_from`. Skipped when the fact would end before it starts. */
+function provenanceFactDate(p: Record<string, unknown>): Date | null {
+  const date = provenanceDate(p.provenance);
+  return date && p.valid_until && new Date(String(p.valid_until)) <= date ? null : date;
+}
+
 /** Every retry renders the semantic append from the latest coherent snapshot. */
 export async function prepareMemoryMutation(engine: BrainEngine, row: WriteRequest, config: GBrainConfig, signal?: AbortSignal, clock?: ClaimPhaseClock): Promise<PreparedMutation> {
   signal?.throwIfAborted();
@@ -90,7 +97,8 @@ export async function prepareMemoryMutation(engine: BrainEngine, row: WriteReque
     ...(claim ? { slot: { ...claim, valid_from: p.valid_from == null ? null : String(p.valid_from) } } : {}) };
   const snapshot = await engine.readPageSnapshot(row.slug, { sourceId: row.source_id, includeDeleted: true });
   // #10288: a fact with no event date takes the page's fact date, as the projection of its empty fence cell does.
-  const pageDate = p.valid_from == null && snapshot ? pageFactDate({ slug: row.slug, frontmatter: snapshot.page.frontmatter, timeZone: await engine.getConfig('brain.timezone') }) : null;
+  const told = p.valid_from == null ? provenanceFactDate(p) : null;
+  const pageDate = told ?? (p.valid_from == null && snapshot ? pageFactDate({ slug: row.slug, frontmatter: snapshot.page.frontmatter, timeZone: await engine.getConfig('brain.timezone') }) : null);
   const statedFrom = p.valid_from == null ? pageDate?.toISOString() ?? null : String(p.valid_from);
   if (input.slot) input.slot = { ...input.slot, valid_from: statedFrom };
   if ((snapshot?.page.id ?? null) !== row.page_id && !rememberAcceptsPageCreatedSince(row, snapshot)) throw pageIdentityError(snapshot != null || row.page_id === null, 'The accepted entity was deleted or recreated.');
@@ -180,8 +188,8 @@ export async function prepareMemoryMutation(engine: BrainEngine, row: WriteReque
   if (gate.action === 'hold') return { observedRevision, noop: true, validate, apply: async tx => heldOutcome(gate.assessment, (await recordWriteGateHold(tx, gate.hold!)).holdId) };
   const retiredUntil = status === 'superseded' ? supersededValidUntil(decision.candidate!, validFrom) : null;
   // The fact is published as a row of its entity page's facts fence, file before facts row (facts/fence-fact-append.ts).
-  // #10288: the fence cell holds only a stated date; an empty one is indexed at the page's fact date there.
-  const cellFact = p.valid_from == null ? { ...fact, valid_from: null } : fact;
+  // #10288: the fence cell holds only a date the caller or its provenance states; an empty one is indexed at the page's fact date there.
+  const cellFact = p.valid_from == null && !provenanceFactDate(p) ? { ...fact, valid_from: null } : fact;
   // GST-5715 (Loop 3 #5): derive multiPageTargets BEFORE the first prepareFileTarget so remember-with-companion never triggers single-page fast-import.
   const supersededCandidate = status === 'superseded' ? decision.candidate! : null;
   const willRetireCompanion = Boolean(supersededCandidate && isHoldingSlug(supersededCandidate.source_markdown_slug) && row.slug !== supersededCandidate.source_markdown_slug && supersededCandidate.row_num != null);
