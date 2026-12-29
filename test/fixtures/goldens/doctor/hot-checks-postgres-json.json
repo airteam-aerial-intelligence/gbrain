@@ -1534,7 +1534,7 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "message": "RLS enabled on 217/217 public tables",
+            "message": "RLS enabled on 220/220 public tables",
             "name": "rls",
             "priority": "p0",
             "status": "ok"
@@ -1601,7 +1601,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1617 column(s) verified against live schema",
+            "message": "1628 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -1609,7 +1609,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "All 217 table(s) the applied migrations create exist.",
+            "message": "All 220 table(s) the applied migrations create exist.",
             "name": "schema_missing_tables",
             "priority": "p0",
             "status": "ok"
@@ -3177,6 +3177,7 @@
                 "synthesize_people",
                 "drift",
                 "standing_questions",
+                "ideas",
                 "chronicle",
                 "facts_drain",
                 "conversation_facts_backfill",
@@ -3285,6 +3286,17 @@
             "message": "No automatic embed-backfill is repeating the same failure.",
             "name": "embed_backfill_stalled",
             "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "ops",
+            "details": {
+              "executor": "minions"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "Background work runs on the minions executor.",
+            "name": "external_executor",
+            "priority": "hygiene",
             "status": "ok"
           },
           {
@@ -5702,7 +5714,7 @@
             "category": "meta",
             "details": {
               "counts": {
-                "global": 20,
+                "global": 21,
                 "mixed": 2,
                 "source": 10
               },
@@ -5723,6 +5735,7 @@
                 "facts_drain": "global",
                 "fence_repair": "global",
                 "grade_takes": "global",
+                "ideas": "global",
                 "learning_derive": "global",
                 "lint": "source",
                 "orphans": "global",
@@ -5742,7 +5755,7 @@
               }
             },
             "elapsed_ms": "<volatile>",
-            "message": "Phase taxonomy: 10 source-scoped, 20 brain-global, 2 mixed. Source-safe: [lint, backlinks, sync, extract, extract_facts, extract_atoms, recompute_emotional_weight, propose_takes, conversation_facts_backfill, schema-suggest]. Brain-global: [fence_repair, content_repair, unindexed_files, resolve_symbol_edges, synthesize_concepts, grade_takes, calibration_profile, edge_contradictions, claim_conflicts, synthesize_people, drift, standing_questions, chronicle, facts_drain, skillopt, embed, orphans, learning_derive, purge, bookkeeping_gc]. Mixed: [synthesize, patterns].",
+            "message": "Phase taxonomy: 10 source-scoped, 21 brain-global, 2 mixed. Source-safe: [lint, backlinks, sync, extract, extract_facts, extract_atoms, recompute_emotional_weight, propose_takes, conversation_facts_backfill, schema-suggest]. Brain-global: [fence_repair, content_repair, unindexed_files, resolve_symbol_edges, synthesize_concepts, grade_takes, calibration_profile, edge_contradictions, claim_conflicts, synthesize_people, drift, standing_questions, ideas, chronicle, facts_drain, skillopt, embed, orphans, learning_derive, purge, bookkeeping_gc]. Mixed: [synthesize, patterns].",
             "name": "cycle_phase_scope",
             "priority": "hygiene",
             "status": "ok"
@@ -7743,7 +7756,7 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "message": "RLS enabled on 217/217 public tables",
+            "message": "RLS enabled on 220/220 public tables",
             "name": "rls",
             "priority": "p0",
             "status": "ok"
@@ -7810,7 +7823,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1617 column(s) verified against live schema",
+            "message": "1628 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -7818,7 +7831,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "All 217 table(s) the applied migrations create exist.",
+            "message": "All 220 table(s) the applied migrations create exist.",
             "name": "schema_missing_tables",
             "priority": "p0",
             "status": "ok"
@@ -9386,6 +9399,7 @@
                 "synthesize_people",
                 "drift",
                 "standing_questions",
+                "ideas",
                 "chronicle",
                 "facts_drain",
                 "conversation_facts_backfill",
@@ -9494,6 +9508,17 @@
             "message": "No automatic embed-backfill is repeating the same failure.",
             "name": "embed_backfill_stalled",
             "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "ops",
+            "details": {
+              "executor": "minions"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "Background work runs on the minions executor.",
+            "name": "external_executor",
+            "priority": "hygiene",
             "status": "ok"
           },
           {
@@ -11923,7 +11948,7 @@
             "category": "meta",
             "details": {
               "counts": {
-                "global": 20,
+                "global": 21,
                 "mixed": 2,
                 "source": 10
               },
@@ -11944,6 +11969,7 @@
                 "facts_drain": "global",
                 "fence_repair": "global",
                 "grade_takes": "global",
+                "ideas": "global",
                 "learning_derive": "global",
                 "lint": "source",
                 "orphans": "global",
@@ -11963,7 +11989,7 @@
               }
             },
             "elapsed_ms": "<volatile>",
-            "message": "Phase taxonomy: 10 source-scoped, 20 brain-global, 2 mixed. Source-safe: [lint, backlinks, sync, extract, extract_facts, extract_atoms, recompute_emotional_weight, propose_takes, conversation_facts_backfill, schema-suggest]. Brain-global: [fence_repair, content_repair, unindexed_files, resolve_symbol_edges, synthesize_concepts, grade_takes, calibration_profile, edge_contradictions, claim_conflicts, synthesize_people, drift, standing_questions, chronicle, facts_drain, skillopt, embed, orphans, learning_derive, purge, bookkeeping_gc]. Mixed: [synthesize, patterns].",
+            "message": "Phase taxonomy: 10 source-scoped, 21 brain-global, 2 mixed. Source-safe: [lint, backlinks, sync, extract, extract_facts, extract_atoms, recompute_emotional_weight, propose_takes, conversation_facts_backfill, schema-suggest]. Brain-global: [fence_repair, content_repair, unindexed_files, resolve_symbol_edges, synthesize_concepts, grade_takes, calibration_profile, edge_contradictions, claim_conflicts, synthesize_people, drift, standing_questions, ideas, chronicle, facts_drain, skillopt, embed, orphans, learning_derive, purge, bookkeeping_gc]. Mixed: [synthesize, patterns].",
             "name": "cycle_phase_scope",
             "priority": "hygiene",
             "status": "ok"
