@@ -3,7 +3,7 @@ import type { ParsedPage } from '../import-file.ts';
 import { factsAbsorbWriteKey } from '../facts/dead-absorb-retry.ts';
 import { isFactsBackstopEligible } from '../facts/eligibility.ts';
 import { isFactsExtractionEnabled } from '../facts/extract.ts';
-import { resolvePageWriteNotabilityFilter } from '../facts/notability-filter.ts';
+import { connectorNotabilityFilter, resolvePageWriteNotabilityFilter } from '../facts/notability-filter.ts';
 import type { MinionJobStatus } from '../minions/types.ts';
 import type { PageSnapshot } from '../page-state/types.ts';
 import { OperationError, opError } from '../ops/contract.ts';
@@ -151,7 +151,7 @@ export async function dispatchFactsBackstopEffect(engine: BrainEngine, effect: P
     if (skipped) { await completeEffect(tx, effect, { facts: 'skipped', reason: skipped }); return; }
     // #6231: the page-write filter in force when the effect dispatches; the job keeps it across retries.
     const notabilityFilter = await resolvePageWriteNotabilityFilter(tx);
-    // #9552: a connector page keeps the connector path's session (its facts are retired with the item) and its high-only filter.
+    // #9552: a connector page keeps the connector path's session (its facts are retired with the item) and its own filter.
     const connector = isConnectorIntentKind(row!.intent?.kind);
     // Executor port: the facts-absorb row is a durable work item under every executor (drained by a worker or by the
     // facts_drain phase); an executor without an in-process worker also records a facts_pending signal, in this transaction.
@@ -163,7 +163,7 @@ export async function dispatchFactsBackstopEffect(engine: BrainEngine, effect: P
       // #6333: a stable per-page session (mirrors sync's `sync:<slug>`) so a re-extraction feeds the same-page shadow counter.
       slug: effect.data.slug, sourceId: effect.source_id, source: connector ? 'sync:import' : 'mcp:put_page',
       sessionId: connector ? connectorFactsSession(effect.source_id, effect.data.slug!) : `put_page:${effect.data.slug}`,
-      notabilityFilter: connector ? 'high-only' : notabilityFilter,
+      notabilityFilter: connector ? await connectorNotabilityFilter(tx, effect.source_id) : notabilityFilter,
       visibility: effect.data.visibility === 'world' ? 'world' : 'private',
       persistence_request_id: effect.request_id, page_id: effect.data.page_id, revision: effect.revision,
       // A remote write's job runs as a remote caller (facts-absorb handler): the owner socket sends none of its writes. Set

@@ -36,3 +36,14 @@ export async function resolvePageWriteNotabilityFilter(engine: Pick<BrainEngine,
   const raw = await engine.getConfig(PAGE_WRITE_NOTABILITY_FILTER_KEY).catch(() => null);
   return (raw == null ? null : parseNotabilityFilter(raw)) ?? PAGE_WRITE_NOTABILITY_FILTER_DEFAULT;
 }
+
+/**
+ * The tiers a connector page keeps. `high` covers life events and major commitments, so on a Slack source that reads
+ * initiative channels it would drop nearly every project fact before routing (initiatives/route-facts.ts) sees it:
+ * that source keeps medium facts too. Every other connector stays `high-only`. A failed read throws, so the caller retries.
+ */
+export async function connectorNotabilityFilter(engine: Pick<BrainEngine, 'getSource'>, sourceId: string): Promise<FactNotabilityFilter> {
+  const source = await engine.getSource(sourceId);
+  const config = source?.config as Record<string, unknown> | null | undefined;
+  return config?.kind === 'slack' && config.s_channels_from === 'initiatives' ? 'medium-and-up' : 'high-only';
+}

@@ -620,6 +620,7 @@ export async function afterConnectorPublish(ctx: Pick<ConnectorPublishCtx, 'engi
   // #9552: on a managed brain each import's publication queued its own fact extraction (connector-sync.ts).
   if (!opts.noExtract && !overLimit && !managed) {
     const { runFactsBackstop } = await import('../facts/backstop.ts');
+    const notabilityFilter = await (await import('../facts/notability-filter.ts')).connectorNotabilityFilter(engine, sourceId);
     let failed = 0;
     let firstError = '';
     for (const slug of summary.pagesAffected) {
@@ -627,7 +628,7 @@ export async function afterConnectorPublish(ctx: Pick<ConnectorPublishCtx, 'engi
         const page = await engine.getPage(slug, { sourceId });
         if (!page || isSegmentedPage(page)) continue;
         await runFactsBackstop({ slug, type: page.type, compiled_truth: page.compiled_truth ?? '', frontmatter: page.frontmatter ?? {} },
-          { engine, sourceId, sessionId: connectorFactsSession(sourceId, slug), source: 'sync:import', mode: 'queue', notabilityFilter: 'high-only', sourceSlug: slug });
+          { engine, sourceId, sessionId: connectorFactsSession(sourceId, slug), source: 'sync:import', mode: 'queue', notabilityFilter, sourceSlug: slug });
       } catch (error) {
         failed++;
         firstError ||= error instanceof Error ? error.message : String(error);
