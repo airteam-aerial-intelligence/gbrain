@@ -37,6 +37,7 @@ import { executeRawJsonb } from '../../sql-query.ts';
 import { fetchSource } from '../../sources-load.ts';
 import type { PhaseResult } from '../../cycle.ts';
 import { isKnownPhase, phaseInfo, runPhase } from '../phases.ts';
+import { MAINTENANCE_LOCK_BUSY } from '../../cycle/lock-set.ts';
 import { CYCLE_DEADLINE_RESERVE_MS } from '../../cycle/base-phase.ts';
 import { AGENTIC_PHASES } from './agentic-phases.ts';
 
@@ -248,7 +249,9 @@ async function sourceCheckout(engine: BrainEngine, sourceId = 'default'): Promis
 async function runCyclePhaseSlice(engine: BrainEngine, phase: string,
   ctx: { sourceId?: string; deadlineAtMs: number; signal: AbortSignal; dryRun: boolean; remote: boolean }): Promise<Omit<RunMaintenanceOutput, 'phase' | 'next_cursor'>> {
   const outcome = await runPhase(engine, phase, { ...ctx, remote: ctx.remote, repoPath: await sourceCheckout(engine, ctx.sourceId), proposeTakesSlice: PROPOSE_TAKES_SLICE });
-  if (outcome.status === 'skipped' && outcome.report.reason === 'cycle_already_running') {
+  // A brain-wide phase that finds the lease held reports itself skipped; stored as done, it would wait for the next schedule.
+  const phaseReason = (outcome.result?.details as Record<string, unknown> | undefined)?.reason;
+  if ((outcome.status === 'skipped' && outcome.report.reason === 'cycle_already_running') || phaseReason === MAINTENANCE_LOCK_BUSY) {
     const { ms, holder } = await lockRetryAfter(engine);
     throw maintenanceBusy(ms, holder);
   }
