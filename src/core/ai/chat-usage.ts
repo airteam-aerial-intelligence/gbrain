@@ -351,6 +351,7 @@ export function makeEngineChatUsageSink(engine: {
           r.error_class ?? null,
         ],
       );
+      // capability-refusal-ok: only a missing column falls back; every other error is rethrown
     } catch (err) {
       // A brain whose schema bootstrap has not added the attribution columns
       // yet (older binary initialized it, no initSchema since): fall back once

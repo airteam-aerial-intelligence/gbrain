@@ -46,6 +46,10 @@ src/core/google/own-text.ts	renderBelow	sql	META	only hashes of the page and its
 src/core/google/own-text.ts	ownTextOf	field	SEGW	the stored page a render replaces; a segmented one is read with materializeSegmentedBody
 src/core/google/own-text.ts	renderWithOwnText	call:serializePageToMarkdown	INLINE	the body of the parsed render with its notes, never the stored body; ownTextOf reads a stored segmented page with materializeSegmentedBody
 src/core/google/own-text.ts	renderWithOwnText	field	INLINE	the body of the parsed render with its notes, never the stored body; ownTextOf reads a stored segmented page with materializeSegmentedBody
+src/core/initiatives/store.ts	readPage	field	INLINE	initiative and idea pages are rewritten whole; readPage refuses a segmented page with assertInlineBody
+src/core/initiatives/store.ts	updatePage	field	INLINE	initiative and idea pages are rewritten whole; readPage refuses a segmented page with assertInlineBody
+src/core/initiatives/store.ts	writePage	call:serializeMarkdown	INLINE	initiative and idea pages are rewritten whole; readPage refuses a segmented page with assertInlineBody
+src/core/initiatives/store.ts	writePage	field	INLINE	initiative and idea pages are rewritten whole; readPage refuses a segmented page with assertInlineBody
 src/core/links-fence-projection.ts	lastReadableLinksFence	field	SEGW	saved versions with a links fence; stops at a segmented version before reading its body
 src/core/persistence/kept-frontmatter.ts	keepFrontmatter	call:serializePageToMarkdown	INLINE	#13043: prints only the head, with an empty body, of the page parsed from the file text it was given, to see whether gbrain printed that head; no stored page is read
 src/core/persistence/kept-frontmatter.ts	keepFrontmatter	field	INLINE	inline page only: parses the file text and the rendering it was handed; a segmented page is published as a stream and never reaches it

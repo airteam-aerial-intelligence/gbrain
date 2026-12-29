@@ -43,7 +43,7 @@ export async function routeInitiativeFacts(engine: BrainEngine, cfg: Initiatives
   const bound = await initiativeChannels(engine, cfg);
   const byChannel = new Map(bound.filter(b => !opts.onlyChannels || opts.onlyChannels.includes(b.channel)).map(b => [b.channel, b.initiative]));
   const key = routeWatermarkKey(slackSourceId);
-  const start = Number(await engine.getConfig(key).catch(() => null)) || 0;
+  const start = Number(await engine.getConfig(key)) || 0;
   result.watermark = start;
   if (byChannel.size === 0) return result;
   const rows = await engine.executeRaw<FactRow>(

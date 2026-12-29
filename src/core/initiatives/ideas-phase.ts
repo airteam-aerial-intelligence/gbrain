@@ -87,7 +87,7 @@ function noticeText(title: string, t: StatusTarget, resolution: IdeaResolution |
 }
 
 export async function runIdeasPhase(engine: BrainEngine, opts: IdeasPhaseOpts = {}): Promise<PhaseResult> {
-  const enabled = await engine.getConfig('cycle.ideas.enabled').catch(() => null);
+  const enabled = await engine.getConfig('cycle.ideas.enabled');
   if (enabled === 'false') {
     return { phase: 'ideas', status: 'skipped', duration_ms: 0, summary: 'cycle.ideas.enabled is false', details: { reason: 'disabled' } };
   }
