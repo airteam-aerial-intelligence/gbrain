@@ -1,0 +1,54 @@
+# Dependency updates. Minor and patch updates come grouped in one PR per
+# ecosystem; every major update gets its own PR. GitHub Actions workflows are
+# deliberately not updated here (workflow changes stay with people).
+# Weekly: every merge into master is deployed, and every update of a file upstream also changes
+# can conflict in the next merge of upstream. Merged by .github/workflows/dependabot-merge.yml.
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directories:
+      - "/"
+      - "/admin"
+      - "/native/locks"
+      - "/plugins/gbrain-context-engine"
+      - "/recipes/agent-voice"
+    target-branch: "master"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "cargo"
+    directories:
+      - "/rust"
+      - "/rust/bench"
+      - "/rust/concurrency-bench"
+      - "/rust/crates/gbrain-napi"
+      - "/rust/crates/gbrain-sim"
+      - "/rust/crates/gbrain-store"
+    target-branch: "master"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "docker"
+    directories:
+      - "/deploy"
+      - "/tests/docker"
+    target-branch: "master"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    labels: ["dependencies"]
+    groups:
+      minor-and-patch:
+        # A new Python or Node comes alone: it may have to wait for packages.
+        exclude-patterns: ["python", "node"]
+        update-types: ["minor", "patch"]
