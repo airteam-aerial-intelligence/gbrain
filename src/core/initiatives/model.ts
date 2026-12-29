@@ -16,6 +16,7 @@
  *
  * Generic on purpose: no deployment names, every prefix is config.
  */
+import { readSwitch } from '../config-switches.ts';
 import type { BrainEngine } from '../engine.ts';
 
 export const IDEA_TYPE = 'idea';
@@ -63,11 +64,6 @@ export function normalizePrefix(value: string | null | undefined, fallback: stri
   return v ? `${v}/` : fallback;
 }
 
-function truthy(v: string | null | undefined, fallback: boolean): boolean {
-  if (v == null || v === '') return fallback;
-  return /^(1|true|yes|on)$/i.test(v.trim());
-}
-
 function num(v: string | null | undefined, fallback: number, min: number, max: number): number {
   const n = Number(v);
   return v != null && v !== '' && Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
@@ -75,13 +71,11 @@ function num(v: string | null | undefined, fallback: number, min: number, max: n
 
 export async function readInitiativesConfig(engine: Pick<BrainEngine, 'getConfig'>): Promise<InitiativesConfig> {
   const safe = (p: Promise<string | null>) => p.catch(() => null);
-  const [source, ideas, inits, projects, leave, auto, similar, dup, max] = await Promise.all([
+  const [source, ideas, inits, projects, similar, dup, max] = await Promise.all([
     safe(engine.getConfig('initiatives.source')),
     safe(engine.getConfig('initiatives.ideas_prefix')),
     safe(engine.getConfig('initiatives.initiatives_prefix')),
     safe(engine.getConfig('initiatives.new_project_prefix')),
-    safe(engine.getConfig('initiatives.slack.leave_on_finish')),
-    safe(engine.getConfig('initiatives.merge.auto_apply')),
     safe(engine.getConfig('initiatives.ideas.similar_threshold')),
     safe(engine.getConfig('initiatives.ideas.duplicate_threshold')),
     safe(engine.getConfig('initiatives.ideas.max_per_cycle')),
@@ -91,8 +85,8 @@ export async function readInitiativesConfig(engine: Pick<BrainEngine, 'getConfig
     ideasPrefix: normalizePrefix(ideas, 'ideas/'),
     initiativesPrefix: normalizePrefix(inits, 'initiatives/'),
     newProjectPrefix: normalizePrefix(projects, 'projects/'),
-    slackLeaveOnFinish: truthy(leave, true),
-    mergeAutoApply: truthy(auto, false),
+    slackLeaveOnFinish: await readSwitch(engine, 'initiatives.slack.leave_on_finish', true),
+    mergeAutoApply: await readSwitch(engine, 'initiatives.merge.auto_apply', false),
     similarThreshold: num(similar, 0.85, 0.5, 0.99),
     duplicateThreshold: num(dup, 0.92, 0.5, 0.999),
     maxPerCycle: Math.floor(num(max, 200, 1, 5000)),

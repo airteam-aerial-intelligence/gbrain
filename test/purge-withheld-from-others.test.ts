@@ -76,9 +76,10 @@ function argument(name: string, type: unknown, id: number): unknown {
   return name === 'include_expired' || name === 'include_deleted' ? true : undefined;
 }
 /** Every read tool a remote caller has, called with the page, with the day page and with nothing optional; each answer as text. */
+/** list_maintenance_phases is skipped: a fixed list of phase names (one is `purge`) that reads no source. */
 async function readAll(engine: BrainEngine, id: number): Promise<Map<string, string>> {
   const answers = new Map<string, string>();
-  for (const op of operations.filter(o => o.mutating !== true && o.localOnly !== true && !/^(sync_|run_|submit_|wait_|watch_)/.test(o.name))) {
+  for (const op of operations.filter(o => o.mutating !== true && o.localOnly !== true && !/^(sync_|run_|submit_|wait_|watch_|list_maintenance_phases$)/.test(o.name))) {
     const all: Record<string, unknown> = {}, needed: Record<string, unknown> = {};
     for (const [name, spec] of Object.entries(op.params)) {
       const value = argument(name, spec.type, id);

@@ -105,6 +105,8 @@ export const CONFIG_SWITCHES: Readonly<Record<string, ConfigSwitch>> = {
   'recall.confidence_weighting': ON_OFF, 'recall.group_by_entity': ON_OFF, 'rules.session_start': ON_OFF, 'search.use_chunk_fts': ON_OFF,
   // Kept in ~/.gbrain/config.json.
   ...plain('backup.check_enabled', 'migrate.graduation', 'push.allow_unverified_remote'),
+  // Airteam fork.
+  ...plain('cycle.ideas.enabled', 'initiatives.merge.auto_apply', 'initiatives.slack.leave_on_finish'),
   // The rest.
   ...plain(
     'access.requester_scope_enforce', 'agent.use_gateway_loop', 'auto_chronicle', 'auto_link', 'auto_timeline', 'autopilot.fanout_clamp_to_concurrency', 'autopilot.git_pull',

@@ -15,6 +15,13 @@
  * src/core/operation-manifest.generated.ts (enforced by CI test).
  */
 export const MEMORY_WRITE_OPS: ReadonlySet<string> = new Set([
+  // Airteam fork: ideas and initiatives are pages, an accepted proposal is a take.
+  'idea_submit',
+  'idea_resolve',
+  'initiative_start',
+  'finish_initiative',
+  'initiative_merge_apply',
+  'takes_proposal_accept',
   'remember',
   'forget',
   'forget_fact',
@@ -89,6 +96,19 @@ export const WITHDRAWAL_OR_SUPERSEDE_OPS: ReadonlySet<string> = new Set([
  * classified as unrelated_write: housekeeping_write_only.
  */
 export const NON_MEMORY_MUTATING_OPS: ReadonlySet<string> = new Set([
+  // Airteam fork: files, notices, channel bindings and an executor's maintenance runs.
+  'file_upload_begin',
+  'file_upload_part',
+  'file_upload_commit',
+  'file_upload_abort',
+  'takes_proposal_reject',
+  'initiative_bind_slack',
+  'notify_backfill',
+  'notify_drain',
+  'notify_retry',
+  'run_maintenance',
+  'plan_maintenance',
+  'submit_maintenance_result',
   'log_ingest',
   'mute_notice',
   'watch_job',

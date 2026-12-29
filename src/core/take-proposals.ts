@@ -172,14 +172,15 @@ function proposalFrom(opts: Pick<ListProposalsOpts, 'pageFilterSql'>): string {
     : 'take_proposals tp';
 }
 
-const PROPOSAL_SELECT = PROPOSAL_COLUMNS.split(',').map(column => `tp.${column.trim()}`).join(', ');
+/** The fork's review columns are read through the row, so listing or previewing works before they exist and changes no schema. */
+const PROPOSAL_SELECT = PROPOSAL_COLUMNS.split(',').map(column => column.trim())
+  .map(column => ['acted_via', 'decision_reason'].includes(column) ? `to_jsonb(tp)->>'${column}' AS ${column}` : `tp.${column}`).join(', ');
 
 /**
  * Proposals with the review filters, newest first, and how many matched.
  * Pending is the default; `status: 'all'` lists decided rows too.
  */
 export async function listProposals(engine: BrainEngine, opts: ListProposalsOpts = {}): Promise<{ proposals: TakeProposalRow[]; total: number }> {
-  await ensureProposalReviewColumns(engine);
   const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 20)));
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const params: unknown[] = [];
@@ -201,7 +202,6 @@ export async function getProposal(
   id: number,
   opts: Omit<ListProposalsOpts, 'status' | 'limit' | 'offset'> = {},
 ): Promise<TakeProposalRow | null> {
-  await ensureProposalReviewColumns(engine);
   const params: unknown[] = [id];
   const where = ['tp.id = $1', ...proposalWhere(opts, params)];
   const rows = await engine.executeRaw<TakeProposalRow>(

@@ -23,7 +23,9 @@ beforeEach(() => { hook.reset(); hook.set(undefined); });
 afterAll(() => hook.dispose());
 
 /** Names with a dollar amount that aren't limits GBrain keeps: questions asked first, a value of time, a purchase record. */
-const NOT_A_LIMIT = ['consent.preapprove.paid.max_usd_per_run', 'sync.cost_gate_min_usd', 'value.hourly_usd', 'log_action.cost_usd', 'gbrain onboard --hourly-usd', 'gbrain onboard --no-usd'];
+/** Airteam fork: limits of the fork's own remote jobs and maintenance runs; upstream's end date is not theirs. */
+const FORK_LIMITS = ['jobs.remote_max_usd', 'run_maintenance.max_usd', 'submit_job.max_usd'];
+const NOT_A_LIMIT = [...FORK_LIMITS, 'consent.preapprove.paid.max_usd_per_run', 'sync.cost_gate_min_usd', 'value.hourly_usd', 'log_action.cost_usd', 'gbrain onboard --hourly-usd', 'gbrain onboard --no-usd'];
 
 test('every documented dollar limit is announced for the same day', () => {
   const records = readdirSync(join(root, 'deprecations.d')).filter(f => f.startsWith('spend_limit_')).map(f => {

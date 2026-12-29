@@ -155,6 +155,9 @@ const OTHER_MUTATIONS = {
     'sources_remove', 'request_tools', 'ontology_propose', 'extract_entities', 'set_memory_writeback', 'memory_conversation_mode', 'schema_apply_mutations', 'run_onboard', 'run_skillopt',
     'loops_close', 'loops_mute', 'loops_unmute', 'questions_pin', 'questions_refresh', 'questions_unpin', 'mute_notice', 'learned_keep', 'learned_undo', 'onboarding_off',
     'propose_decide', 'action_propose', 'save_scoped_correction', 'request_purchase'],
+  // Airteam fork: ideas and initiatives write their own pages through put_page; an executor's result is a new page the phase owns.
+  'fork: writes only pages of its own kind': ['idea_submit', 'idea_resolve', 'initiative_start', 'finish_initiative', 'initiative_merge_apply', 'initiative_bind_slack', 'takes_proposal_accept', 'submit_maintenance_result'],
+  'fork: changes no stored page text': ['file_upload_begin', 'file_upload_part', 'file_upload_commit', 'file_upload_abort', 'takes_proposal_reject', 'plan_maintenance', 'run_maintenance'],
 };
 
 for (const backend of testBackends()) {

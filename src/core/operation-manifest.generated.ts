@@ -7633,7 +7633,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "mutating": false,
     "idempotent": true,
     "outputRedaction": "no_stored_text",
-    "description": "Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user.",
+    "description": "Identity: transport, scopes; over OAuth client, source_id, federated_read, end_user.",
     "params": {},
     "scope": "read",
     "cliHints": {

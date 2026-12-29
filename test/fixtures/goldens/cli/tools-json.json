@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 406431,
-    "stdoutSha256": "98598f72c8c4d70b479d4b6a6b0d2c92cf5bd0a75a2b7961cd5585c8cb8deb30",
+    "stdoutBytes": 406418,
+    "stdoutSha256": "4878dfbb1a6b882115ff3779b11c6eb0ed048257307510917f8aa0b4aab05f32",
     "toolNames": [
       "remember",
       "entity",
@@ -8470,7 +8470,7 @@
         "scope": "write"
       },
       {
-        "description": "Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user.",
+        "description": "Identity: transport, scopes; over OAuth client, source_id, federated_read, end_user.",
         "idempotent": true,
         "local_only": false,
         "mutating": false,

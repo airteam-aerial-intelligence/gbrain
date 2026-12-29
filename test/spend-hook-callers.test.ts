@@ -24,7 +24,7 @@ const HANDLED: Record<string, string> = {
   'src/commands/doctor/checks/embedding-health.ts': PROBE, 'src/commands/migrate-embeddings.ts': PROBE, 'src/commands/models.ts': PROBE,
   'src/commands/notability-eval.ts': PROBE, 'src/commands/providers.ts': PROBE, 'src/core/bootstrap/verify.ts': PROBE,
   'src/core/embedding-migration.ts': PROBE, 'src/core/init-embed-check.ts': PROBE, 'src/core/takes-quality-eval/runner.ts': PROBE,
-  'src/core/ai/decide/index.ts': NO_DECISION, 'src/core/ai/decide/review-lane.ts': NO_DECISION, 'src/core/ai/decide/sweep.ts': NO_DECISION,
+  'src/core/initiatives/ideas.ts': NO_DECISION, 'src/core/ai/decide/index.ts': NO_DECISION, 'src/core/ai/decide/review-lane.ts': NO_DECISION, 'src/core/ai/decide/sweep.ts': NO_DECISION,
   'src/core/ai/decide/unpacked.ts': NO_DECISION, 'src/core/brainstorm/orchestrator.ts': NO_DECISION, 'src/core/cycle/decide-datasets.ts': NO_DECISION,
   'src/core/cycle/grounding-decide.ts': NO_DECISION, 'src/core/cycle/triage-decide.ts': NO_DECISION, 'src/core/search/decide-retrieval.ts': NO_DECISION,
   'src/core/search/decide-stage.ts': NO_DECISION, 'src/core/search/hybrid/arms.ts': NO_DECISION, 'src/core/search/llm-intent.ts': NO_DECISION,

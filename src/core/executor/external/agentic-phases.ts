@@ -90,7 +90,8 @@ async function planSynthesize(engine: BrainEngine, sourceId: string): Promise<Ca
 async function planPatterns(engine: BrainEngine, sourceId: string, cycleDate: string): Promise<Candidate[]> {
   const { loadOutputRoot } = await import('../../cycle/synthesize.ts');
   const { loadPatternsOutputSlugPrefix } = await import('../../cycle/patterns.ts');
-  if ((await engine.getConfig('dream.patterns.enabled')) === 'false') return [];
+  const { readSwitch } = await import('../../config-switches.ts');
+  if (!await readSwitch(engine, 'dream.patterns.enabled', true)) return [];
   const outputRoot = await loadOutputRoot(engine);
   const reflections = ((await engine.getConfig('dream.patterns.source_slug_prefix')) ?? `${outputRoot}/personal/reflections`).replace(/^\/+|\/+$/g, '');
   const lookback = Math.max(1, parseInt((await engine.getConfig('dream.patterns.lookback_days')) ?? '30', 10) || 30);

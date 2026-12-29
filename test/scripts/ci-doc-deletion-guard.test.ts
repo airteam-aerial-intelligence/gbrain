@@ -626,7 +626,8 @@ describe('workflow contract (.github/workflows/fix-wave-gate.yml)', () => {
   test('runs for every push', () => {
     expect(wf.on.pull_request_target!.paths).toBeUndefined();
     expect(wf.on.pull_request_target!.types).toEqual(expect.arrayContaining(['opened', 'reopened', 'synchronize']));
-    expect(job.if).toBeUndefined();
+    // Airteam fork: the gate is upstream's contributor policy and runs only there.
+    expect(job.if).toBe("github.repository == 'garrytan/gbrain'");
     // A failed earlier check must not hide this one; without the download it can't run, and the job already failed.
     expect(guard.if).toBe("${{ !cancelled() && steps.history.outcome == 'success' }}");
     expect(guard.env).toEqual({

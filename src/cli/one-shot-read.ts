@@ -30,6 +30,7 @@ export const AUDITED_ONESHOT_READ_NON_READ_SCOPE_OPS: ReadonlySet<string> = new 
   'get_write_attribution',
   'get_skill_policy',
   'get_usage',
+  'file_get',
   'file_list',
   'file_url',
   'get_job',
@@ -38,6 +39,8 @@ export const AUDITED_ONESHOT_READ_NON_READ_SCOPE_OPS: ReadonlySet<string> = new 
   'get_agent_job',
   'get_job_stats',
   'list_page_purges',
+  'list_events',
+  'notify_status',
 ]);
 
 export function isOneShotReadOperation(

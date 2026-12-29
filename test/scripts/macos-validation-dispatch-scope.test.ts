@@ -14,7 +14,7 @@ const root = join(import.meta.dir, '../..');
 const workflow = loadYaml(readFileSync(join(root, '.github/workflows/macos-validation.yml'), 'utf8')) as { on: Record<string, unknown>; jobs: Record<string, Job> };
 const starts = (job: Job, event_name: string, labels: string[] = []) => runInNewContext(job.if!.replace(/labels\.\*\.name/g, "labels['*'].name"), {
   contains: (list: string[], item: string) => list.includes(item),
-  github: { event_name, event: { pull_request: { labels: { '*': { name: labels } } } } },
+  github: { repository: 'garrytan/gbrain', event_name, event: { pull_request: { labels: { '*': { name: labels } } } } },
 }, { timeout: 100 }) as boolean;
 
 describe('macos-validation.yml: which events start the macOS jobs', () => {
