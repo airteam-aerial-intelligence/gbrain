@@ -1,0 +1,74 @@
+# Dependabot merge: merges updates into master, nothing else.
+#
+#   minor / patch, green             merged, no agent
+#   major, breaking 0.x, language
+#   version (Python, Node), or red   left to carrier; merged once carrier approved exactly this commit
+#   carrier's repair of master      the same, and also while the master build is red
+#
+# One at a time: the next pull request is merged only after the deploy of the one before is green.
+# The full suite on master is not waited for. GitHub starts no workflow for
+# what a workflow pushes or merges, so the script starts them (CI_ON_PULL, CI_ON_BASE) and waits.
+#
+# .github/scripts/dependabot_merge.py decides and explains every decision in the run's summary.
+#
+# First .github/scripts/dependabot_follow_up.py closes updates master already has. On updates to a new
+# Python or Node it says which packages do not support it yet, and hands them back to carrier once all do.
+#
+# The job has a token that can write, so it never checks out or runs anything of a pull
+# request: these events run this file from master, and the scripts are read from there, too.
+# The merge pushes to master, and starts what follows a push there.
+#
+# Switch it off: Actions -> Dependabot merge -> Disable workflow.
+name: Dependabot merge
+
+on:
+  workflow_run: # CI finished, or carrier added the label `carrier-approved`
+    workflows: ["Test", "airteam-deploy", "Carrier approved"]
+    types: [completed]
+  schedule: # what could not be merged then
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dependabot-merge
+
+jobs:
+  merge:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (startsWith(github.event.workflow_run.head_branch, 'dependabot/') ||
+        startsWith(github.event.workflow_run.head_branch, 'carrier/fix-base-') ||
+        github.event.workflow_run.head_branch == 'master'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300 # it waits for the builds between two merges
+    permissions:
+      actions: write # start CI
+      contents: write
+      pull-requests: write
+      issues: read
+      checks: read
+      statuses: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BASE: master
+      REQUIRED_CHECK: "cheap-tier (full suite not run)|Build, push, bump deploy tag"
+      UP_TO_DATE: "no"
+      CI_ON_BASE: "test.yml airteam-deploy.yml"
+      CARRIER_BOT: airteam-carrier[bot]
+    steps:
+      - name: Close leftovers and come back to updates that waited for packages
+        run: |
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GH_REPO/contents/.github/scripts/dependabot_follow_up.py?ref=$BASE" > "$RUNNER_TEMP/follow_up.py"
+          python3 -I "$RUNNER_TEMP/follow_up.py"
+
+      - name: Merge what is ready
+        if: ${{ !cancelled() }} # also when the step before failed
+        run: |
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GH_REPO/contents/.github/scripts/dependabot_merge.py?ref=$BASE" > "$RUNNER_TEMP/dependabot_merge.py"
+          python3 -I "$RUNNER_TEMP/dependabot_merge.py"
