@@ -240,7 +240,7 @@ async function bindSlack(ctx: OperationContext, cfg: InitiativesConfig, slug: st
     const { MinionQueue } = await import('../minions/queue.ts');
     const queue = new MinionQueue(ctx.engine);
     for (const s of sources) {
-      const job = await queue.add('sync', { sourceId: s.id, embed_reason: 'initiative_bind_slack' },
+      const job = await queue.add('sync', { sourceId: s.id, noExtract: false, embed_reason: 'initiative_bind_slack' },
         { priority: -10, idempotency_key: `initiative-bind:${s.id}:${channel.id}`, maxWaiting: 1 } as never).catch(() => null);
       if (job && typeof (job as { id?: number }).id === 'number') jobs.push((job as { id: number }).id);
     }
