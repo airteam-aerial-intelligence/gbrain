@@ -28,13 +28,13 @@ interface FactRow { id: number | string; fact: string; kind: string; valid_from:
 
 export interface RouteResult { scanned: number; routed: number; skipped: number; watermark: number; errors: string[] }
 
-/** `connector:<source>:slack/<CHANNEL>/<YYYY-MM-DD>.md` → channel + day. */
+/** `connector:<source>:slack/<channel>/<YYYY-MM-DD>` → channel + day. A page slug is lowercase; Slack channel ids are uppercase. */
 export function slackOriginOf(session: string | null, slackSourceId: string): { channel: string; day: string } | null {
   if (!session) return null;
   const prefix = `connector:${slackSourceId}:`;
   if (!session.startsWith(prefix)) return null;
-  const m = /^slack\/([A-Z0-9]+)\/(\d{4}-\d{2}-\d{2})(?:\.md)?$/.exec(session.slice(prefix.length));
-  return m ? { channel: m[1], day: m[2] } : null;
+  const m = /^slack\/([A-Z0-9]+)\/(\d{4}-\d{2}-\d{2})(?:\.md)?$/i.exec(session.slice(prefix.length));
+  return m ? { channel: m[1].toUpperCase(), day: m[2] } : null;
 }
 
 export async function routeInitiativeFacts(engine: BrainEngine, cfg: InitiativesConfig, slackSourceId: string,
