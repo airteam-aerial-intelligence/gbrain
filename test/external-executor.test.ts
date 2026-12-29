@@ -165,6 +165,14 @@ describe('maintenance operations', () => {
     expect(maintenanceBusy(1000).toJSON()).toMatchObject({ code: 'maintenance_busy', retry_after_ms: 5000 });
   });
 
+  test('a brain-wide phase that finds the lease held is busy, not skipped and done', async () => {
+    await engine.executeRaw(`INSERT INTO gbrain_cycle_locks (id, holder_pid, holder_host, ttl_expires_at, last_refreshed_at, acquisition_token)
+      VALUES ('gbrain-cycle', 1, 'other-host', now() + interval '20 minutes', now(), gen_random_uuid())`, []);
+    await expect(call('run_maintenance', { phase: 'synthesize_concepts', source_id: 'default', idempotency_key: 'busy-1' })).rejects.toMatchObject({ code: 'maintenance_busy' });
+    const [{ n }] = await engine.executeRaw<{ n: number }>('SELECT count(*)::int AS n FROM gbrain_maintenance_runs', []);
+    expect(Number(n)).toBe(0); // nothing stored: the retry runs the phase
+  });
+
   test('stats are read from a phase result best-effort', () => {
     expect(statsFromPhase({ phase: 'embed', status: 'ok', duration_ms: 1, summary: '', details: { embedded: 4, skipped: 1, cost_usd: 0.25 } } as any))
       .toEqual({ processed: 0, written: 4, skipped: 1, errors: 0, spent_usd: 0.25 });
