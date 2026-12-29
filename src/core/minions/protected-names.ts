@@ -28,7 +28,7 @@ export const PROTECTED_JOB_NAMES: ReadonlySet<string> = new Set([
   'subagent',
   'subagent_aggregator',
   // v0.36+ brain-health-100 wave (D11 from outside-voice review):
-  // synthesize, patterns, consolidate are cycle phases that internally
+  // synthesize and patterns are cycle phases that internally
   // submit `subagent` children with allowProtectedSubmit=true. Treating
   // them as "data-quality maintenance" was a misread — they CAN run
   // Sonnet loops costing user money. Protected ensures only trusted
@@ -37,6 +37,7 @@ export const PROTECTED_JOB_NAMES: ReadonlySet<string> = new Set([
   // submitting a synthesize job over HTTP.
   'synthesize',
   'patterns',
+  // Gone; the name stays reserved while old jobs can still wait in the queue.
   'consolidate',
   // Temporal typed edges: the contradiction phase calls the chat model.
   'edge_contradictions',
@@ -63,6 +64,8 @@ export const PROTECTED_JOB_NAMES: ReadonlySet<string> = new Set([
   // (the local CLI submit path sets allowProtectedSubmit for protected names
   // itself).
   'unify-types',
+  // What a submitted 'unify-types' is queued as (handlers/unify-types.ts).
+  'unify-types-checked',
   // v0.42.0.0 — SkillOpt: optimizer Sonnet/Opus loops over a benchmark.
   // Preemptive register entry (v1 is CLI-only foreground; future Minion
   // handler must reject MCP submission). Costs user money (optimizer +

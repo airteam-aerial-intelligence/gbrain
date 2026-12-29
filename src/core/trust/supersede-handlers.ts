@@ -13,6 +13,8 @@
  */
 import { randomUUID } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
+import { withEngineScope } from '../engine-scope.ts';
+import { recordSchemaVersionIfKnown, schemaVersionSeen } from '../migrate-pending.ts';
 import { beliefStreamSlugs, beliefTransaction } from '../belief/writers.ts';
 import {
   applyProposalAction, type PairProposal, type PairProposalStore, type ProposalActionResult,
@@ -27,8 +29,11 @@ import {
 } from './proposals.ts';
 import { tierRaiseFix } from './confirm.ts';
 import { queueTierProjection } from './page-write.ts';
+import { settleClaimOrigins } from './page-handlers.ts';
 import { propagateTierLowering } from './propagation.ts';
 import { compareTrust, effectiveWriteTrust, storedTrustTier, type TrustTier, type WriteTrust } from './tier.ts';
+import { remoteEntityFloorSql } from '../access/member-facts.ts';
+import { projectionEligibleSql } from '../eligibility/sql.ts';
 import { remoteProvenanceFloorSql } from '../search/private-visibility.ts';
 
 /** I3: a write at `writer` may supersede, expire or forget a row at `target` only when it is at least as trusted. */
@@ -76,18 +81,20 @@ export async function lexicalContestCandidate(engine: BrainEngine, sourceId: str
  */
 export async function restatedPrivateCopy(engine: BrainEngine, sourceId: string, claim: string, entity: string | null, writer: TrustTier):
   Promise<{ id: number; visibility: string; trust_tier: TrustTier } | null> {
-  const [row] = await engine.listRestatedPrivateCopies({ sourceId, claim, entity, writer });
+  if (schemaVersionSeen(engine) === undefined) await recordSchemaVersionIfKnown(engine);
+  const [row] = await withEngineScope(engine, () => engine.listRestatedPrivateCopies({ sourceId, claim, entity, writer }));
   return row ? { id: Number(row.id), visibility: row.visibility, trust_tier: storedTrustTier(row.trust_tier) } : null;
 }
 
 /** The pending supersede_fact proposal for a contested write, inside its publication transaction. */
 export async function recordContestedFact(tx: BrainEngine, input: { sourceId: string; oldId: number; oldTier: TrustTier; newId: number; newTier: TrustTier; guard: string;
   /** GST-2511: the widening the writer asked for; the new row is stored at `from` and the owner's accept sets `to`. */ visibility?: { from: string; to: string };
-  /** GST-2875: the new row was written database-only (no page), so no fence can withdraw the widening. */ pageless?: boolean }): Promise<{ proposal_ref: string }> {
+  /** GST-2875: the new row was written database-only (no page), so no fence can withdraw the widening. */ pageless?: boolean;
+  /** A sync read the new words in the note's file, so the old ones are not written back into it (trust/deleted-lines.ts). */ rewordedInFile?: boolean }): Promise<{ proposal_ref: string }> {
   const { id } = await insertTrustProposal(tx, {
     action: 'supersede_fact', sourceId: input.sourceId, target: { table: 'facts', id: input.oldId }, related: { table: 'facts', id: input.newId },
     proposer: input.guard, before: { guard: input.guard, old: { id: input.oldId, tier: input.oldTier }, new: { id: input.newId, tier: input.newTier },
-      ...(input.visibility ? { visibility: input.visibility } : {}), ...(input.visibility && input.pageless ? { pageless: true } : {}) },
+      ...(input.visibility ? { visibility: input.visibility } : {}), ...(input.visibility && input.pageless ? { pageless: true } : {}), ...(input.rewordedInFile ? { reworded_in_file: true } : {}) },
   });
   return { proposal_ref: trustProposalRef(id) };
 }
@@ -116,7 +123,7 @@ export async function recordContestedTake(tx: BrainEngine, input: { sourceId: st
  * `forget_requires_owner` carrying its ref. The frozen `forget.expired`
  * meaning is untouched: nothing was expired. A retry reuses the same proposal.
  */
-export async function forgetRequiresOwner(engine: BrainEngine, input: { sourceId: string; factId: number; factTier: TrustTier; writerTier: TrustTier; principal: Principal; reason: string | null }): Promise<OperationError> {
+export async function forgetRequiresOwner(engine: BrainEngine, input: { sourceId: string; factId: number; factTier: TrustTier; writerTier: TrustTier; principal: Principal; reason: string | null; copy?: boolean }): Promise<OperationError> {
   // W1 #6783 §6.2: the refusal's own transaction records trust.contested on the fact, so a refused request still leaves a record.
   const trust = effectiveWriteTrust({ channel: input.writerTier, origin: { channel: 'mcp:forget' } });
   const { id } = await beliefTransaction(engine, { sourceId: input.sourceId, slugs: await beliefStreamSlugs(engine, 'facts', [input.factId]),
@@ -127,7 +134,7 @@ export async function forgetRequiresOwner(engine: BrainEngine, input: { sourceId
   const ref = trustProposalRef(id);
   // Frozen MEMORY_VERBS v1 pair: `error` stays scope_denied, `code` is the canonical forget_requires_owner.
   const error = verbError('scope_denied',
-    `forget_requires_owner: fact #${input.factId} is ${input.factTier}; an agent cannot forget it. Proposal ${ref} asks the owner.`,
+    `forget_requires_owner: ${input.copy ? `the same claim as fact #${input.factId} is also saved as ${input.factTier}` : `fact #${input.factId} is ${input.factTier}`}; an agent cannot forget it. Proposal ${ref} asks the owner.`,
     `Do not retry. Tell the user fact #${input.factId} needs their decision: they can forget it with gbrain trust confirm ${ref} on the brain host.`,
     JSON.stringify({ proposal_ref: ref, fact_id: String(input.factId) }));
   error.canonical = 'forget_requires_owner';
@@ -139,7 +146,9 @@ export async function forgetRequiresOwner(engine: BrainEngine, input: { sourceId
 
 /** Pre-admission check for a remote forget: a guarded target becomes a `forget` proposal and the verb error. */
 export async function guardRemoteForget(engine: BrainEngine, input: { sourceId: string; factId: number; principal: Principal; reason: string | null; excludePrivate?: boolean }): Promise<void> {
-  const [fact] = await engine.executeRaw<{ trust_tier: string }>(`SELECT trust_tier FROM facts WHERE id = $1 AND source_id = $2 AND visibility = 'world'${input.excludePrivate ? ` AND ${remoteProvenanceFloorSql('facts')}` : ''}`, [input.factId, input.sourceId]);
+  if (input.excludePrivate && schemaVersionSeen(engine) === undefined) await recordSchemaVersionIfKnown(engine);
+  const run = () => engine.executeRaw<{ trust_tier: string }>(`SELECT trust_tier FROM facts WHERE id = $1 AND source_id = $2 AND visibility = 'world' AND ${projectionEligibleSql('facts', 'facts', undefined, { allowSoftDeleted: true })}${input.excludePrivate ? ` AND ${remoteProvenanceFloorSql('facts')} AND ${remoteEntityFloorSql('facts', true)}` : ''}`, [input.factId, input.sourceId]);
+  const [fact] = input.excludePrivate ? await withEngineScope(engine, run) : await run();
   if (!fact || !supersessionGuarded('agent_written', fact.trust_tier)) return;
   throw await forgetRequiresOwner(engine, { ...input, factTier: storedTrustTier(fact.trust_tier), writerTier: 'agent_written' });
 }
@@ -186,7 +195,9 @@ const fromPair = (status: string) => (status === 'stale' ? 'superseded' : status
 function pairOf(row: TrustProposalRow): PairProposal | null {
   if ((row.action !== 'supersede_fact') || row.related_id === null) return null;
   const supersede = row.after_state.supersede as { before?: unknown; after?: unknown } | undefined;
+  const filed = (row.before_state.visibility as { from?: unknown } | undefined)?.from;
   return {
+    ...(typeof filed === 'string' ? { filed_visibility: filed } : {}),
     id: row.id, source_id: row.source_id, old_fact_id: row.target_id, new_fact_id: row.related_id, status: toPair(row.status) as PairProposal['status'],
     before_state: supersede?.before ? JSON.stringify(supersede.before) : null, after_state: supersede?.after ? JSON.stringify(supersede.after) : null,
   };
@@ -281,6 +292,7 @@ export async function resolveContestedFactOnConfirm(engine: BrainEngine, factId:
   if (!pending) return null;
   const store = pending.related_id === factId ? TRUST_PAIR_STORE : TRUST_REVERSE_PAIR_STORE;
   const result = await applyProposalAction(engine, pending.id, 'accept', ctx.config, store);
+  if (result.status === 'accepted') await settleClaimOrigins(engine, [factId], { confirmation: ctx.confirmation, by: ctx.decidedBy, config: ctx.config });
   return { ref: trustProposalRef(pending.id), status: result.status, ...(result.reason ? { reason: result.reason } : {}) };
 }
 
@@ -289,15 +301,24 @@ function fromPairResult(proposal: TrustProposalRow, decision: TrustDecision, res
   return decisionResult(proposal, decision, status as never, result.reason ? { reason: result.reason } : {});
 }
 
+/** The accept or its undo, then the new fact's row names who made its claim as it is trusted now (facts/claim-origin.ts). */
+async function decidePair(engine: BrainEngine, proposal: TrustProposalRow, action: 'accept' | 'undo', ctx: TrustDecisionContext): Promise<ProposalActionResult> {
+  const result = await applyProposalAction(engine, proposal.id, action, ctx.config, TRUST_PAIR_STORE);
+  if (proposal.related_id !== null && (result.status === 'accepted' || result.status === 'undone')) {
+    await settleClaimOrigins(engine, [proposal.related_id], { confirmation: ctx.confirmation, by: ctx.decidedBy, config: ctx.config });
+  }
+  return result;
+}
+
 /** The actions this module registers handlers for. */
 export const SUPERSEDE_HANDLER_ACTIONS: readonly TrustProposalAction[] = ['supersede_fact', 'supersede_take', 'forget', 'confirm'];
 
 registerTrustProposalHandler('supersede_fact', {
   async accept(engine, proposal, ctx: TrustDecisionContext) {
-    return fromPairResult(proposal, 'accept', await applyProposalAction(engine, proposal.id, 'accept', ctx.config, TRUST_PAIR_STORE));
+    return fromPairResult(proposal, 'accept', await decidePair(engine, proposal, 'accept', ctx));
   },
   async undo(engine, proposal, ctx: TrustDecisionContext) {
-    return fromPairResult(proposal, 'undo', await applyProposalAction(engine, proposal.id, 'undo', ctx.config, TRUST_PAIR_STORE));
+    return fromPairResult(proposal, 'undo', await decidePair(engine, proposal, 'undo', ctx));
   },
 });
 

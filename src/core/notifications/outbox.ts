@@ -57,20 +57,25 @@ const outboxReady = new WeakSet<BrainEngine>();
  * every delivery would fail later on a missing column; this fails once, up front, naming the columns.
  */
 export async function ensureNotificationOutbox(engine: BrainEngine): Promise<void> {
-  if (outboxReady.has(engine)) return;
+  if (await openNotificationOutbox(engine)) return;
+  for (const statement of NOTIFICATION_OUTBOX_DDL) await engine.executeRaw(statement);
+  outboxReady.add(engine);
+}
+
+/** Whether the table is there, in this module's shape. Reads use it, so a brain that never queued a notification keeps no table. */
+async function openNotificationOutbox(engine: BrainEngine): Promise<boolean> {
+  if (outboxReady.has(engine)) return true;
   const columns = await engine.executeRaw<{ column_name: string }>(
     `SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'notification_outbox'`);
-  if (columns.length === 0) {
-    for (const statement of NOTIFICATION_OUTBOX_DDL) await engine.executeRaw(statement);
-  } else {
-    const have = new Set(columns.map(c => c.column_name));
-    const missing = NOTIFICATION_OUTBOX_COLUMNS.filter(c => !have.has(c));
-    if (missing.length > 0) {
-      throw new Error(`notification_outbox exists but lacks column(s) ${missing.join(', ')}: it was created by another schema, not this module's DDL. `
-        + 'Reconcile src/core/notifications/outbox.ts with that schema before delivering notifications.');
-    }
+  if (columns.length === 0) return false;
+  const have = new Set(columns.map(c => c.column_name));
+  const missing = NOTIFICATION_OUTBOX_COLUMNS.filter(c => !have.has(c));
+  if (missing.length > 0) {
+    throw new Error(`notification_outbox exists but lacks column(s) ${missing.join(', ')}: it was created by another schema, not this module's DDL. `
+      + 'Reconcile src/core/notifications/outbox.ts with that schema before delivering notifications.');
   }
   outboxReady.add(engine);
+  return true;
 }
 
 export interface OutboxRow {
@@ -114,8 +119,7 @@ export async function enqueue(engine: BrainEngine, row: { sink: string; event: s
  * that cannot deliver a sink (no credential there) never burns its attempts.
  */
 export async function claimDue(engine: BrainEngine, sinks: string[], limit = 20): Promise<OutboxRow[]> {
-  await ensureNotificationOutbox(engine);
-  if (sinks.length === 0) return [];
+  if (sinks.length === 0 || !await openNotificationOutbox(engine)) return [];
   const rows = await engine.executeRaw<OutboxRow>(
     `UPDATE notification_outbox SET lease_until = now() + make_interval(secs => $3), attempts = attempts + 1
       WHERE id IN (
@@ -162,7 +166,7 @@ export async function markFailed(engine: BrainEngine, row: Pick<OutboxRow, 'id' 
 
 /** What a sink recorded for an earlier event on the same subject (e.g. the Slack message a decision edits). */
 export async function deliveryOf(engine: BrainEngine, sink: string, event: string, subject: string): Promise<{ status: OutboxStatus; delivery: Record<string, unknown> | null } | null> {
-  await ensureNotificationOutbox(engine);
+  if (!await openNotificationOutbox(engine)) return null;
   const rows = await engine.executeRaw<{ status: OutboxStatus; delivery: unknown }>(
     'SELECT status, delivery FROM notification_outbox WHERE sink = $1 AND event = $2 AND subject = $3', [sink, event, subject]);
   return rows[0] ? { status: rows[0].status, delivery: jsonObject(rows[0].delivery) } : null;
@@ -178,7 +182,7 @@ export async function setDelivery(engine: BrainEngine, sink: string, event: stri
 export interface OutboxCounts { sink: string; event: string; status: OutboxStatus; n: number }
 
 export async function outboxCounts(engine: BrainEngine): Promise<OutboxCounts[]> {
-  await ensureNotificationOutbox(engine);
+  if (!await openNotificationOutbox(engine)) return [];
   const rows = await engine.executeRaw<OutboxCounts>(
     'SELECT sink, event, status, count(*)::int AS n FROM notification_outbox GROUP BY sink, event, status ORDER BY sink, event, status');
   return rows.map(r => ({ ...r, n: Number(r.n) }));
@@ -186,7 +190,7 @@ export async function outboxCounts(engine: BrainEngine): Promise<OutboxCounts[]>
 
 /** Most recent failures, for `notify status`. */
 export async function recentFailures(engine: BrainEngine, limit = 10): Promise<Array<Pick<OutboxRow, 'id' | 'sink' | 'event' | 'subject' | 'attempts' | 'last_error' | 'status'>>> {
-  await ensureNotificationOutbox(engine);
+  if (!await openNotificationOutbox(engine)) return [];
   const rows = await engine.executeRaw<OutboxRow>(
     `SELECT id, sink, event, subject, attempts, last_error, status FROM notification_outbox
       WHERE last_error IS NOT NULL AND status IN ('pending', 'failed') ORDER BY id DESC LIMIT $1`, [limit]);
@@ -195,7 +199,7 @@ export async function recentFailures(engine: BrainEngine, limit = 10): Promise<A
 
 /** Put failed rows back in the queue (`notify retry`). */
 export async function requeueFailed(engine: BrainEngine, sink?: string): Promise<number> {
-  await ensureNotificationOutbox(engine);
+  if (!await openNotificationOutbox(engine)) return 0;
   const rows = await engine.executeRaw<{ id: number }>(
     `UPDATE notification_outbox SET status = 'pending', attempts = 0, next_attempt_at = now(), lease_until = NULL
       WHERE status = 'failed' AND ($1::text IS NULL OR sink = $1) RETURNING id`, [sink ?? null]);

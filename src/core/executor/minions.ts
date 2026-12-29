@@ -4,7 +4,7 @@
  * choosing `minions` changes nothing.
  */
 import type { BrainEngine } from '../engine.ts';
-import { MinionQueue, type TrustedSubmitOpts } from '../minions/queue.ts';
+import { MinionQueue, retryMinionJobWithGuard, type TrustedSubmitOpts } from '../minions/queue.ts';
 import { waitForCompletion } from '../minions/wait-for-completion.ts';
 import { listFinishedSince } from '../minions/terminal-events.ts';
 import type {
@@ -26,7 +26,7 @@ export class MinionsJobExecutor implements JobExecutor {
   }
   get(id: number): Promise<ExecutorJob | null> { return this.queue.getJob(id); }
   cancel(id: number, opts?: Parameters<MinionQueue['cancelJob']>[1]): Promise<ExecutorJob | null> { return this.queue.cancelJob(id, opts); }
-  retry(id: number): Promise<ExecutorJob | null> { return this.queue.retryJob(id); }
+  retry(id: number): Promise<ExecutorJob | null> { return retryMinionJobWithGuard(this.engine, id, undefined, { resetHeldCoverage: true }); }
   list(opts?: ListJobsOptions): Promise<ExecutorJob[]> { return this.queue.getJobs(opts); }
   wait(id: number, opts?: WaitJobOptions): Promise<ExecutorJob> { return waitForCompletion(this.queue, id, opts); }
   finishedSince(cursor: string, opts?: { queue?: string; name?: string; limit?: number }): Promise<FinishedSincePage> {

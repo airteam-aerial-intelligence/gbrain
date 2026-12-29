@@ -36,7 +36,9 @@ import { isDatetimeInputError, warnOncePerProcess } from '../utils.ts';
 import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
 import { isKeywordSkippedAfterTimeout } from '../postgres-engine/keyword-timeout-cache.ts';
 import { isTimeoutError, pushDegraded } from './hybrid/degraded.ts';
+import { trackSearchArm } from './outcome-telemetry.ts';
 import { markKeywordHits } from './evidence.ts';
+import { anyWordWeight, splitTitleFusionEntries } from './fusion-lists.ts';
 import type { DegradedStageEntry } from '../types.ts';
 
 export const SUBQUERY_FUSION_KEY = 'search.subquery_fusion';
@@ -241,16 +243,20 @@ function buildSubqueryBuckets(input: SubqueryFusionInput): {
       const bucket = getOrCreateBucket(lexArm.subqueryId, lexArm.role);
       if (!bucket) continue;
       const label = lexArm.role === 'original' ? 'keyword' : `subquery:${lexArm.subqueryId}:keyword`;
-      bucket.lists.push({ list: lexArm.list, k: ks.keywordK, ...lexicalWeight, arm: label });
+      bucket.lists.push({ list: lexArm.list, k: ks.keywordK, ...lexicalWeight, ...anyWordWeight(lexArm.list, textArmsPresent(arms)), arm: label });
     }
   } else if (keywordFusionList.length > 0) {
     const q0 = getOrCreateBucket(subqueryIdForIndex(0), 'original');
-    q0?.lists.push({ list: keywordFusionList, k: ks.keywordK, ...lexicalWeight, arm: 'keyword' });
+    q0?.lists.push({ list: keywordFusionList, k: ks.keywordK, ...lexicalWeight, ...anyWordWeight(keywordFusionList, textArmsPresent(arms)), arm: 'keyword' });
   }
 
   if (titleFusionList.length > 0) {
     const q0 = getOrCreateBucket(subqueryIdForIndex(0), 'original');
-    q0?.lists.push({ list: titleFusionList, k: ks.keywordK, ...lexicalWeight, arm: 'title' });
+    const q0KeywordRows = subqueryKeywordArms?.find((a) => a.role === 'original')?.list ?? keywordFusionList;
+    const splitRelaxed = !textArmsPresent(arms) && knobs.supersessionPromote === true;
+    for (const entry of splitTitleFusionEntries(titleFusionList, q0KeywordRows, ks.keywordK, splitRelaxed, lexical.weight)) {
+      q0?.lists.push(entry);
+    }
   }
 
   if (includeRelational && relationalList.length > 0) {
@@ -321,11 +327,14 @@ export function subqueryMaxRrfFusion(input: SubqueryFusionInput): SubqueryFusion
       });
       return ck;
     }
-    if (e.keywordHit) existing.keywordHit = true;
+    // As in accumulateRrf: some of the words is no word match of the whole question.
+    const relaxed = e.result.keyword_relaxed === true, wasRelaxed = existing.result.keyword_relaxed === true;
+    if (e.keywordHit && (!relaxed || wasRelaxed)) existing.keywordHit = true;
     // Prefer strict over OR-relaxed
-    if (existing.result.keyword_relaxed === true && e.result.keyword_relaxed !== true) {
-      const { keyword_relaxed: _r, ...strict } = existing.result;
+    if (wasRelaxed && !relaxed) {
+      const { keyword_relaxed: _r, keyword_hit: _hit, ...strict } = existing.result;
       existing.result = strict;
+      existing.keywordHit = e.keywordHit;
     }
     if (isGlobal) {
       existing.ownGlobal += scaledOwn;
@@ -632,7 +641,7 @@ export async function runSubqueryLexicalArms(
       const spec = bounded[idx]!;
       let list: SearchResult[];
       try {
-        list = await engine.searchKeyword(spec.query, kwOpts);
+        list = await trackSearchArm('keyword', () => engine.searchKeyword(spec.query, kwOpts));
       } catch (err: unknown) {
         if (isDatetimeInputError(err)) throw err;
         rethrowCapabilityRefusal(err);

@@ -14,6 +14,7 @@
  *
  * Kill switch: `cycle.ideas.enabled=false`. Writes use a trusted local context.
  */
+import { readSwitch } from '../config-switches.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { PhaseResult } from '../cycle.ts';
 import {
@@ -87,8 +88,7 @@ function noticeText(title: string, t: StatusTarget, resolution: IdeaResolution |
 }
 
 export async function runIdeasPhase(engine: BrainEngine, opts: IdeasPhaseOpts = {}): Promise<PhaseResult> {
-  const enabled = await engine.getConfig('cycle.ideas.enabled').catch(() => null);
-  if (enabled === 'false') {
+  if (!await readSwitch(engine, 'cycle.ideas.enabled', true)) {
     return { phase: 'ideas', status: 'skipped', duration_ms: 0, summary: 'cycle.ideas.enabled is false', details: { reason: 'disabled' } };
   }
   const cfg = opts.config ?? await readInitiativesConfig(engine);

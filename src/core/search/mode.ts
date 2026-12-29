@@ -23,6 +23,7 @@
  * embedding similarity. See `[CDX-4]` in the plan.
  */
 
+import { onOffWord, switchWord } from '../config-switches.ts';
 import { normalizeChainSlots } from './relational-chain.ts';
 import { createHash } from 'crypto';
 import { CR_MODES, type CRMode } from '../types.ts';
@@ -479,6 +480,8 @@ export interface ModeBundle {
    * HybridSearchOpts.metadataBoostGate → `search.metadata_boost_gate` config → bundle. knobsHash part `mbg=`.
    */
   metadata_boost_gate: MetadataBoostGate;
+  /** GST-6937/XMEMORY-283180: opt-in Arm 3 supersession promotion, veto-guarded echo collapse & keyless relaxed-title split (default false). Override: `search.supersession_promote` or `GBRAIN_SEARCH_SUPERSESSION_PROMOTE`. */
+  supersession_promote: boolean;
 }
 
 /**
@@ -556,6 +559,7 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     keyword_arm_confidence_floor: null,
     // Phase E3 — metadata boost gate `lexical` (flipped on the Cat 13 held-out receipt); `always` restores the pre-wave pipeline.
     metadata_boost_gate: 'lexical',
+    supersession_promote: false,
   }),
   balanced: Object.freeze({
     cache_enabled: true,
@@ -631,6 +635,7 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     keyword_arm_confidence_floor: null,
     // Phase E3 — metadata boost gate `lexical` (flipped on the Cat 13 held-out receipt); `always` restores the pre-wave pipeline.
     metadata_boost_gate: 'lexical',
+    supersession_promote: false,
   }),
   tokenmax: Object.freeze({
     cache_enabled: true,
@@ -706,6 +711,7 @@ export const MODE_BUNDLES: Readonly<Record<SearchMode, Readonly<ModeBundle>>> = 
     keyword_arm_confidence_floor: null,
     // Phase E3 — metadata boost gate `lexical` (flipped on the Cat 13 held-out receipt); `always` restores the pre-wave pipeline.
     metadata_boost_gate: 'lexical',
+    supersession_promote: false,
   }),
 });
 
@@ -784,6 +790,7 @@ export interface SearchKeyOverrides {
   autocut_jump?: number;
   autocut_min_top?: number;
   autocut_min_keep?: number;
+  supersession_promote?: boolean;
 }
 
 /**
@@ -858,6 +865,8 @@ export interface SearchPerCallOpts {
   keyword_arm_confidence_floor?: number | null;
   // Ranker wave (Phase E3) — metadata boost gate per-call override (`always` | `lexical`).
   metadata_boost_gate?: MetadataBoostGate;
+  /** GST-6937 rollback kill switch per-call override. */
+  supersession_promote?: boolean;
 }
 
 /**
@@ -973,6 +982,7 @@ export function resolveSearchMode(input: ResolveSearchModeInput): ResolvedSearch
     title_qualified: pick('title_qualified'),
     keyword_arm_confidence_floor: pick('keyword_arm_confidence_floor'),
     metadata_boost_gate: pick('metadata_boost_gate'),
+    supersession_promote: pc.supersession_promote ?? readSupersessionPromoteEnv() ?? ov.supersession_promote ?? bundle.supersession_promote,
     resolved_mode,
     mode_valid: valid,
   };
@@ -1003,6 +1013,7 @@ export function attributeKnob<K extends keyof ModeBundle>(
   if (pc[knob] !== undefined) {
     return { knob, value: resolved[knob], source: 'per-call', source_detail: 'SearchOpts' };
   }
+  if (knob === 'supersession_promote' && readSupersessionPromoteEnv() !== undefined) return { knob, value: resolved[knob], source: 'override', source_detail: 'env: GBRAIN_SEARCH_SUPERSESSION_PROMOTE' };
   if (ov[knob] !== undefined) {
     return { knob, value: resolved[knob], source: 'override', source_detail: `config: ${KNOB_CONFIG_KEY[knob]}` };
   }
@@ -1021,7 +1032,7 @@ export function attributeKnob<K extends keyof ModeBundle>(
  * reorder or add a knob without bumping a constant — a hash collision would
  * mean stale cache rows silently reading the wrong shape.
  */
-export const KNOBS_HASH_VERSION = 34;
+export const KNOBS_HASH_VERSION = 35;
 
 /**
  * v0.36 (D8 / CDX-2) — second-arg context for the cache key. The
@@ -1335,6 +1346,7 @@ export function knobsHash(
     ...(knobs.qualified_aliases === true ? ['qa=1'] : []),
     ...(knobs.title_qualified === true ? ['tq=1'] : []),
     ...(knobs.subquery_fusion === 'max_rrf' ? ['sqf=max_rrf', `sqvw=${knobs.expansion_variant_budget == null ? '1.000' : knobs.expansion_variant_budget.toFixed(3)}`] : []),
+    `sp=${knobs.supersession_promote === true ? 1 : 0}`,
   ];
   // #5691 (append-only, no version bump): only a non-empty query prefix adds
   // a part, so every row written without one keeps its key.
@@ -1373,10 +1385,8 @@ export function loadOverridesFromConfig(
   const out: SearchKeyOverrides = {};
   const get = (k: string): string | undefined => configMap[k];
 
-  const ce = get('search.cache.enabled');
-  if (ce !== undefined) {
-    out.cache_enabled = ce === '1' || ce.toLowerCase() === 'true';
-  }
+  const ce = switchWord('search.cache.enabled', get('search.cache.enabled'));
+  if (ce !== undefined) out.cache_enabled = ce;
   const st = get('search.cache.similarity_threshold');
   if (st !== undefined) {
     const n = parseFloat(st);
@@ -1387,23 +1397,17 @@ export function loadOverridesFromConfig(
     const n = parseInt(tt, 10);
     if (Number.isFinite(n) && n > 0) out.cache_ttl_seconds = n;
   }
-  const iw = get('search.intentWeighting');
-  if (iw !== undefined) {
-    out.intentWeighting = iw === '1' || iw.toLowerCase() === 'true';
-  }
-  const kof = get('search.keywordOrFallback');
-  if (kof !== undefined) {
-    out.keywordOrFallback = kof === '1' || kof.toLowerCase() === 'true';
-  }
+  const iw = switchWord('search.intentWeighting', get('search.intentWeighting'));
+  if (iw !== undefined) out.intentWeighting = iw;
+  const kof = switchWord('search.keywordOrFallback', get('search.keywordOrFallback'));
+  if (kof !== undefined) out.keywordOrFallback = kof;
   const tb = get('search.tokenBudget');
   if (tb !== undefined) {
     const n = parseInt(tb, 10);
     if (Number.isFinite(n) && n > 0) out.tokenBudget = n;
   }
-  const ex = get('search.expansion');
-  if (ex !== undefined) {
-    out.expansion = ex === '1' || ex.toLowerCase() === 'true';
-  }
+  const ex = switchWord('search.expansion', get('search.expansion'));
+  if (ex !== undefined) out.expansion = ex;
   // `search.expansion_variant_budget`: the literal `legacy`/`null` pins the
   // pre-knob weighting (null); a number in (0, 4] is the shared variant
   // budget. Out-of-range/non-numeric falls through to the bundle (mirrors
@@ -1423,10 +1427,8 @@ export function loadOverridesFromConfig(
   }
 
   // v0.35.0.0+ reranker overrides
-  const re = get('search.reranker.enabled');
-  if (re !== undefined) {
-    out.reranker_enabled = re === '1' || re.toLowerCase() === 'true';
-  }
+  const re = switchWord('search.reranker.enabled', get('search.reranker.enabled'));
+  if (re !== undefined) out.reranker_enabled = re;
   const rm = get('search.reranker.model');
   if (rm !== undefined && rm.trim().length > 0) {
     out.reranker_model = rm.trim();
@@ -1510,41 +1512,29 @@ export function loadOverridesFromConfig(
     const n = parseFloat(iqi);
     if (Number.isFinite(n) && n >= 0) out.image_query_image_refinement_weight = n;
   }
-  const um = get('search.unified_multimodal');
-  if (um !== undefined) {
-    out.unified_multimodal = um === '1' || um.toLowerCase() === 'true';
-  }
-  const umo = get('search.unified_multimodal_only');
-  if (umo !== undefined) {
-    out.unified_multimodal_only = umo === '1' || umo.toLowerCase() === 'true';
-  }
-  const lli = get('search.cross_modal.llm_intent');
-  if (lli !== undefined) {
-    out.cross_modal_llm_intent = lli === '1' || lli.toLowerCase() === 'true';
-  }
+  const um = switchWord('search.unified_multimodal', get('search.unified_multimodal'));
+  if (um !== undefined) out.unified_multimodal = um;
+  const umo = switchWord('search.unified_multimodal_only', get('search.unified_multimodal_only'));
+  if (umo !== undefined) out.unified_multimodal_only = umo;
+  const lli = switchWord('search.cross_modal.llm_intent', get('search.cross_modal.llm_intent'));
+  if (lli !== undefined) out.cross_modal_llm_intent = lli;
   // v0.40.3.0 contextual retrieval. tier override + soft kill switch.
   const cr = get('search.contextual_retrieval');
   if (cr !== undefined && (CR_MODES as readonly string[]).includes(cr.trim().toLowerCase())) {
     out.contextual_retrieval = cr.trim().toLowerCase() as CRMode;
   }
-  const crd = get('search.contextual_retrieval_disabled');
-  if (crd !== undefined) {
-    out.contextual_retrieval_disabled = crd === '1' || crd.toLowerCase() === 'true';
-  }
+  const crd = switchWord('search.contextual_retrieval_disabled', get('search.contextual_retrieval_disabled'));
+  if (crd !== undefined) out.contextual_retrieval_disabled = crd;
 
   // v0.40.4 — graph_signals
-  const gs = get('search.graph_signals');
-  if (gs !== undefined) {
-    out.graph_signals = gs === '1' || gs.toLowerCase() === 'true';
-  }
+  const gs = switchWord('search.graph_signals', get('search.graph_signals'));
+  if (gs !== undefined) out.graph_signals = gs;
 
   // v0.42.3.0 — autocut. `search.autocut` is the master toggle (the ceiling
   // override agents use to force the full top-K); `search.autocut_jump` tunes
   // sensitivity (clamped to (0, 1] — out-of-range falls through to the bundle).
-  const ac = get('search.autocut');
-  if (ac !== undefined) {
-    out.autocut = ac === '1' || ac.toLowerCase() === 'true';
-  }
+  const ac = switchWord('search.autocut', get('search.autocut'));
+  if (ac !== undefined) out.autocut = ac;
   const acj = get('search.autocut_jump');
   if (acj !== undefined) {
     const n = parseFloat(acj);
@@ -1567,10 +1557,8 @@ export function loadOverridesFromConfig(
   }
 
   // v0.43 — relational recall arm.
-  const rel = get('search.relational_retrieval');
-  if (rel !== undefined) {
-    out.relationalRetrieval = rel === '1' || rel.toLowerCase() === 'true';
-  }
+  const rel = switchWord('search.relational_retrieval', get('search.relational_retrieval'));
+  if (rel !== undefined) out.relationalRetrieval = rel;
   const reld = get('search.relational_retrieval_depth');
   if (reld !== undefined) {
     const n = parseInt(reld, 10);
@@ -1623,6 +1611,8 @@ export function loadOverridesFromConfig(
     const g = normalizeMetadataBoostGate(mbg);
     if (g !== undefined) out.metadata_boost_gate = g;
   }
+  const sp = parseBoolKnob(get('search.supersession_promote'));
+  if (sp !== undefined) out.supersession_promote = sp;
 
   return out;
 }
@@ -1686,6 +1676,7 @@ export const KNOB_CONFIG_KEY: Readonly<Record<keyof ModeBundle, string>> = Objec
   title_qualified: 'search.title_qualified',
   keyword_arm_confidence_floor: 'search.keyword_arm_confidence_floor',
   metadata_boost_gate: 'search.metadata_boost_gate',
+  supersession_promote: 'search.supersession_promote',
 });
 
 /** The full list of config keys this module reads. Used by `gbrain search modes --reset`. */
@@ -1760,11 +1751,7 @@ export async function loadSearchModeConfig(
   };
 }
 
-/** `true`/`1`/`on` → true, `false`/`0`/`off` → false, anything else (or unset) → undefined. */
+const readSupersessionPromoteEnv = (): boolean | undefined => parseBoolKnob(process.env.GBRAIN_SEARCH_SUPERSESSION_PROMOTE);
 export function parseBoolKnob(v: string | undefined): boolean | undefined {
-  if (v === undefined) return undefined;
-  const l = v.trim().toLowerCase();
-  if (l === 'true' || l === '1' || l === 'on') return true;
-  if (l === 'false' || l === '0' || l === 'off') return false;
-  return undefined;
+  return onOffWord(v);
 }

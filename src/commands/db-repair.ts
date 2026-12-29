@@ -42,7 +42,7 @@ import {
   getDbUrlSource,
   isThinClient,
   loadConfig,
-  loadConfigFileOnly,
+  loadConfigFileForSave,
   saveConfig,
   toEngineConfig,
   type GBrainConfig,
@@ -55,7 +55,7 @@ import { createEngine } from '../core/engine-factory.ts';
 import { deriveSessionPoolerUrl } from '../core/connection-manager.ts';
 import { isPublicCaCloudPgHost, isSupabasePgHost, pgConnectHosts, resolvePgTlsForHost } from '../core/pg-tls.ts';
 import { isProcessAlive } from '../core/pglite-lock.ts';
-import { redactPgUrl } from '../core/url-redact.ts';
+import { redactDisplayDatabasePath, redactPgUrl } from '../core/url-redact.ts';
 import {
   classifyPgAccessError,
   diagnoseDbConfig,
@@ -118,7 +118,7 @@ Usage:
                                         (printed first; undo with --undo-last-rewrite)
   gbrain db-repair --yes --undo-last-rewrite
                                         restore the URL from before the last rewrite
-  Flags: --json --force (bypass the rewrite cooldown) --dry-run (alias of default)
+  Flags: --json --force (bypass the rewrite cooldown) --dry-run (alias of default; refused with --yes)
 
 PGLite brains: use gbrain pglite-repair. Data-quality healing: gbrain doctor --remediate.`);
 }
@@ -460,7 +460,7 @@ export async function runDbRepair(args: string[], deps: DbRepairDeps = defaultDe
     const mount = (() => { try { return loadMounts().find((m) => m.id === brainId) ?? null; } catch { return null; } })();
     return refuse(opts.json, 1,
       `db-repair targets the host brain, but this context resolves to mount '${brainId}'` +
-      (mount ? ` (engine ${mount.engine}, ${mount.database_url ? 'url: ' + redactPgUrl(mount.database_url) : 'path: ' + (mount.database_path ?? '?')})` : '') +
+      (mount ? ` (engine ${mount.engine}, ${mount.database_url ? 'url: ' + redactDisplayDatabasePath(mount.database_url) : 'path: ' + (mount.database_path ? redactDisplayDatabasePath(mount.database_path) : '?')})` : '') +
       `.\nMount-targeted repair is not supported yet — fix that brain on its host, or pass --brain host to repair the host brain.`,
       'config_error', 'Run db-repair on the mounted brain\'s host, or pass --brain host (or unset GBRAIN_BRAIN_ID / remove .gbrain-mount) to repair the host brain.');
   }
@@ -527,7 +527,7 @@ async function runUndo(opts: DbRepairOpts, brainId: string, deps: DbRepairDeps):
     return refuse(opts.json, 1, 'The undo record does not hold a postgres:// URL — refusing to restore it. Remove it: rm ~/.gbrain/db-repair-undo.json',
       'config_error', 'Remove ~/.gbrain/db-repair-undo.json; it cannot be restored.');
   }
-  const fileCfg = loadConfigFileOnly();
+  const fileCfg = loadConfigFileForSave();
   const rewrittenUrl = fileCfg?.database_url; // the URL undo is about to replace
   saveConfig({ ...(fileCfg ?? {}), engine: 'postgres', database_url: rec.prior_url, database_path: undefined } as GBrainConfig);
   // Undo is itself reversible: the outgoing (rewritten) URL becomes the new
@@ -719,7 +719,7 @@ async function applyLadder(
     }
     human.push(`rewriting database_url -> ${redactPgUrl(newUrl)} (undo: gbrain db-repair --yes --undo-last-rewrite)`);
     if (url) writeUndoRecord({ prior_url: url, ts: deps.now(), reason: d.reason });
-    const fileCfg = loadConfigFileOnly();
+    const fileCfg = loadConfigFileForSave();
     saveConfig({ ...(fileCfg ?? {}), engine: 'postgres', database_url: newUrl, database_path: undefined } as GBrainConfig);
     applied(action);
     // Re-probe against the NEW config.
@@ -848,32 +848,38 @@ async function applyLadder(
       return (await applyRewrite(candidate, 'append_sslmode_require')) ?? manualStop();
     }
 
-    case 'schema_missing': {
-      try {
-        await deps.withEngine(engineConfig, async (engine) => {
-          const { tryRunPendingMigrations } = await import('../core/migrate.ts');
-          await tryRunPendingMigrations(engine);
-        });
-        applied('run_pending_migrations');
-      } catch (e) {
-        refused('run_pending_migrations', `migrations failed: ${classifyPgAccessError(e, { url, source, brainId }).message}`);
-        human.push('Fallback: gbrain apply-migrations --yes (connect directly to Postgres, not the pooler, if it persists).');
-        report.remaining = d;
-        return { code: 1, humanLines: human };
-      }
-      return finishWithReprobe();
-    }
-
+    case 'schema_missing':
     case 'pgvector_missing': {
+      const { assertNotForeignDatabase, isForeignDatabaseError } = await import('../core/foreign-database-guard.ts');
+      const action = d.reason === 'schema_missing' ? 'run_pending_migrations' : 'create_extension_vector';
       try {
         await deps.withEngine(engineConfig, async (engine) => {
-          await engine.executeRaw('CREATE EXTENSION IF NOT EXISTS vector');
+          await assertNotForeignDatabase(engine, { source });
+          if (d.reason === 'schema_missing') {
+            const { tryRunPendingMigrations } = await import('../core/migrate.ts');
+            await tryRunPendingMigrations(engine);
+          } else {
+            await engine.executeRaw('CREATE EXTENSION IF NOT EXISTS vector');
+          }
         });
-        applied('create_extension_vector');
-      } catch {
-        refused('create_extension_vector', 'the role cannot create extensions here');
-        human.push('Run manually in the SQL editor: CREATE EXTENSION IF NOT EXISTS vector;');
-        report.remaining = d;
+        applied(action);
+      } catch (e) {
+        if (isForeignDatabaseError(e)) {
+          refused(action, e.message);
+          human.push(e.message, ...(e.suggestion ? [e.suggestion] : []));
+          const refusalDiag: PgAccessDiagnosis = { ...d, message: e.message, fix: undefined };
+          refusalDiag.remediation = e.suggestion ?? e.message;
+          report.tier = 'manual';
+          report.remaining = refusalDiag;
+        } else if (d.reason === 'schema_missing') {
+          refused(action, `migrations failed: ${classifyPgAccessError(e, { url, source, brainId }).message}`);
+          human.push('Fallback: gbrain apply-migrations --yes (connect directly to Postgres, not the pooler, if it persists).');
+          report.remaining = d;
+        } else {
+          refused(action, 'the role cannot create extensions here');
+          human.push('Run manually in the SQL editor: CREATE EXTENSION IF NOT EXISTS vector;');
+          report.remaining = d;
+        }
         return { code: 1, humanLines: human };
       }
       return finishWithReprobe();

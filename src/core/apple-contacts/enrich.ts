@@ -20,7 +20,9 @@
  * `apple_contacts.write_token_file`. Each run's outcome is one op_checkpoints row, read by
  * `gbrain apple-contacts enrich status`; it holds card ids, fields and source pages, and no email or phone.
  */
+import { readSwitch } from '../config-switches.ts';
 import { createHash } from 'node:crypto';
+import { projectionEligibleSql } from '../eligibility/sql.ts';
 import type { BrainEngine } from '../engine.ts';
 import { canonicalPhone } from '../phone-key.ts';
 import { identityEmailKey } from '../ops/whois.ts';
@@ -63,7 +65,7 @@ const PHONE_RE = /^\+?[\d ().-]{7,}$/;
 
 /** Every enrichment change for this source, in send order (fills, then added values, then new cards), within the caps. */
 export async function proposeEnrichment(engine: BrainEngine, sourceId: string, countryCode: string): Promise<EnrichProposal[]> {
-  const createCards = ['true', 'on'].includes(String(await engine.getConfig(CREATE_CARDS_CONFIG_KEY).catch(() => null) ?? '').trim().toLowerCase());
+  const createCards = await readSwitch(engine, CREATE_CARDS_CONFIG_KEY, false).catch(() => false);
   const cards = (await engine.executeRaw<{ id: number; slug: string; frontmatter: unknown }>(
     `SELECT id, slug, frontmatter FROM pages WHERE source_id=$1 AND deleted_at IS NULL AND frontmatter ? '${APPLE_CONTACT_ID_KEY}' ORDER BY slug`, [sourceId]))
     .map(row => { const fm = json(row.frontmatter); return { pageId: row.id, slug: row.slug, id: String(fm[APPLE_CONTACT_ID_KEY]), emails: list(fm.emails), phones: list(fm.phones),
@@ -97,7 +99,7 @@ export async function proposeEnrichment(engine: BrainEngine, sourceId: string, c
   /** The company and job title a person page gives, each only when every source of it agrees. */
   const personFields = async (person: { ref: Ref; fm: Record<string, unknown> }) => {
     const facts = await engine.executeRaw<{ fact: string; trust_tier: string | null; write_origin: unknown }>(
-      `SELECT fact, trust_tier, write_origin FROM facts WHERE source_id=$1 AND entity_slug=$2 AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now()) AND source NOT LIKE 'apple-contacts:%' AND source <> $3`,
+      `SELECT fact, trust_tier, write_origin FROM facts WHERE source_id=$1 AND entity_slug=$2 AND expired_at IS NULL AND (valid_until IS NULL OR valid_until > now()) AND ${projectionEligibleSql('facts', 'facts', undefined)} AND source NOT LIKE 'apple-contacts:%' AND source <> $3`,
       [person.ref.source_id, person.ref.slug, personFactSource(sourceId)]);
     const one = (values: Array<string | null>) => { const set = new Set(values.filter((v): v is string => !!v)); return set.size === 1 ? [...set][0]! : null; };
     const claim = (prefix: string) => facts.map(f => f.fact.startsWith(prefix) ? text(f.fact.slice(prefix.length)) : null);

@@ -23,6 +23,7 @@ import { loadOperation } from '../operation-load.ts';
 import { OperationError, type OperationContext } from '../ops/contract.ts';
 import { submitPageMutation } from '../persistence/page-mutations.ts';
 import { stripFactsFence } from '../facts-fence.ts';
+import { publicBody } from '../mentions/aliases.ts';
 import { INITIATIVE_TYPE, initiativeStatusOf, slugSegment, stringList, today, type InitiativesConfig } from './model.ts';
 import { readPage, requestIdFor, resolveUnderPrefix, updatePage, writePage } from './store.ts';
 
@@ -42,9 +43,10 @@ const ACTIONS = ['add', 'replace', 'obsolete', 'skip'] as const;
 
 interface TargetContext { slug: string; ref: string; exists: boolean; title: string; body: string; facts: Array<{ id: number; fact: string }> }
 
+/** World facts only: what the plan writes is readable by everyone who can read the target page. */
 async function liveFacts(engine: BrainEngine, sourceId: string, slug: string): Promise<Array<{ id: number; fact: string }>> {
   const rows = await engine.executeRaw<{ id: number | string; fact: string }>(
-    `SELECT id, fact FROM facts WHERE source_id = $1 AND entity_slug = $2 AND expired_at IS NULL ORDER BY id LIMIT $3`,
+    `SELECT id, fact FROM facts WHERE source_id = $1 AND entity_slug = $2 AND expired_at IS NULL AND visibility = 'world' ORDER BY id LIMIT $3`,
     [sourceId, slug, MAX_FACTS]);
   return rows.map(r => ({ id: Number(r.id), fact: r.fact }));
 }
@@ -69,7 +71,7 @@ async function targetContexts(engine: BrainEngine, cfg: InitiativesConfig, initi
     const page = found ? await readPage(engine, cfg.sourceId, found) : null;
     if (page) {
       if (out.some(t => t.slug === page.slug)) continue;
-      out.push({ slug: page.slug, ref, exists: true, title: page.title || page.slug, body: withoutFactsFence(page.body).slice(0, TARGET_BODY_CHARS),
+      out.push({ slug: page.slug, ref, exists: true, title: page.title || page.slug, body: withoutFactsFence(publicBody(page.body)).slice(0, TARGET_BODY_CHARS),
         facts: await liveFacts(engine, cfg.sourceId, page.slug) });
     } else {
       const slug = newProjectSlug(cfg, ref);
@@ -185,7 +187,7 @@ export async function planMerge(engine: BrainEngine, cfg: InitiativesConfig, ini
   if (!page || page.type !== INITIATIVE_TYPE) throw new OperationError('initiative_not_found', `No initiative ${initiativeSlug} in source ${cfg.sourceId}.`, 'List initiatives with initiatives_list and pass one of their slugs.');
   const facts = await liveFacts(engine, cfg.sourceId, page.slug);
   const targets = await targetContexts(engine, cfg, page.slug, stringList(page.frontmatter.targets));
-  const requirements = withoutFactsFence(stripPlanSection(page.body));
+  const requirements = withoutFactsFence(publicBody(stripPlanSection(page.body)));
   const model = await resolveModel(engine, { configKey: MERGE_MODEL_KEY, tier: 'reasoning', fallback: TIER_DEFAULTS.reasoning });
   const chat: ChatFn = deps.chat ?? (async (opts) => (await import('../ai/gateway.ts')).chat(opts));
   const result = await chat({

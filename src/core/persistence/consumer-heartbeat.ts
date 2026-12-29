@@ -153,6 +153,15 @@ function listed(row: RawRow, self: ConsumerProcessIdentity): ListedConsumer {
     self: row.pid === self.pid && row.nonce === self.nonce };
 }
 
+const leftWorktrees = new WeakMap<object, Set<string>>();
+/** #7671: records whether this process does worktree `id`'s queued work or leaves it to a computer with the same host id. */
+export function noteWorktreeWork(engine: object, id: string, mine: boolean): void {
+  const left = leftWorktrees.get(engine);
+  if (mine) left?.delete(id); else leftWorktrees.set(engine, (left ?? new Set()).add(id));
+}
+/** Whether this process leaves queued work to another computer, so no process of this host may wait for it (`restart_required` in its row). */
+export const leavesWorktreeWork = (engine: object): boolean => (leftWorktrees.get(engine)?.size ?? 0) > 0;
+
 /** Every consumer row of `hostId`, oldest first, with liveness on the database clock. Empty on PGLite. */
 export async function listHostConsumers(engine: SqlEngine & Partial<Pick<BrainEngine, 'kind'>>, hostId: string, opts: { signal?: AbortSignal } = {}): Promise<ListedConsumer[]> {
   if (engine.kind === 'pglite') return [];
@@ -219,7 +228,7 @@ type DirectEngine = SqlEngine & Partial<Pick<BrainEngine, 'kind' | 'executeRawDi
  * What this binary's consumer can drain: `refresh_barrier_1` (v292) claims writes deferred behind a worktree refresh,
  * `refresh_barrier_import_1` (v294) writes held for an import.
  */
-export const CONSUMER_CAPABILITIES = ['refresh_barrier_1', 'refresh_barrier_import_1', 'fast_import_head_1', 'head_pin_1', 'skill_bundle_git_1'] as const;
+export const CONSUMER_CAPABILITIES = ['refresh_barrier_1', 'refresh_barrier_import_1', 'fast_import_head_1', 'head_pin_1', 'skill_bundle_git_1', 'derived_purge_git_1'] as const;
 const RENEW_SQL = `WITH purged AS (
     DELETE FROM persistence_consumers WHERE host_id=$1::uuid AND renewed_at < now() - ($14::integer * interval '1 millisecond') AND NOT (pid=$2::integer AND nonce=$3))
   INSERT INTO persistence_consumers(host_id,pid,nonce,pid_ns,kind,mode,restart_required,root_barrier_age_ms,pool,host_json_path,persistence_home,minted_under,version,boot_id,process_start,segment_reader,capabilities)
@@ -264,7 +273,7 @@ export function startConsumerHeartbeat(engine: DirectEngine, hostId: string, opt
     try {
       const status = opts.report();
       const mode = typeof opts.mode === 'function' ? opts.mode() : opts.mode;
-      await bounded(execute(RENEW_SQL, [hostId, self.pid, self.nonce, self.pid_ns, opts.kind, mode, status.restart_required, status.root_barrier_age_ms,
+      await bounded(execute(RENEW_SQL, [hostId, self.pid, self.nonce, self.pid_ns, opts.kind, mode, status.restart_required || leavesWorktreeWork(engine), status.root_barrier_age_ms,
         status.pool ? JSON.stringify(status.pool) : null, paths.host_json_path, paths.persistence_home,
         paths.minted_under ? JSON.stringify(paths.minted_under) : null, VERSION, CONSUMER_PURGE_MS, self.boot_id ?? null, self.start ?? null], cancel.signal), cancel, deadlineMs);
       streak = 0;

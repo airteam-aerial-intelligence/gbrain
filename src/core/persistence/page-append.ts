@@ -22,7 +22,6 @@
  */
 import { normalizeSlug } from '../utils.ts';
 import { createHash } from 'node:crypto';
-import { StringDecoder } from 'node:string_decoder';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import type { OperationContext } from '../operations.ts';
@@ -32,7 +31,8 @@ import { readFix } from '../ops/op-fix.ts';
 import { FACTS_FENCE_BEGIN, FACTS_FENCE_END } from '../facts-fence.ts';
 import { TAKES_FENCE_BEGIN, TAKES_FENCE_END } from '../takes-fence.ts';
 import { LINKS_FENCE_BEGIN, LINKS_FENCE_END } from '../links-fence.ts';
-import { bareTimelineSectionLine, FENCE_TOGGLE_RE, isBareTimelineHeading, parseMarkdown, serializePageToMarkdown, timelineSentinelKind } from '../markdown.ts';
+import { parseMarkdown, serializePageToMarkdown, timelineSentinelKind } from '../markdown.ts';
+import { EMPTY_TIMELINE_SENTINEL, StreamedTruthSentinelTracker } from '../streamed-timeline-sentinel.ts';
 import { buildContentFlagMarker, CONTENT_FLAG_KEY, isQuarantined } from '../quarantine.ts';
 import { sizeStateField } from '../page-embedding-budget.ts';
 import { assertKnowledgePublicationAllowed } from '../shared-skills/knowledge-guard.ts';
@@ -40,10 +40,11 @@ import { loadActivePackForEngine } from '../schema-pack/engine-resolution.ts';
 import { contentRefusalError, loadImportSanityConfig } from '../import-screen.ts';
 import { assessWriteGate, DEFAULT_WRITE_GATE_CONFIG, frontmatterText, stripManagedFenceRows, writeGateApplies, writeGateDetail } from '../write-gate.ts';
 import { applyTrustAllowRules } from '../trust/allow-rules.ts';
-import { gateField, gateInput } from '../trust/gate-outcomes.ts';
+import { gateField, gateInput, loadAgentActivationMode } from '../trust/gate-outcomes.ts';
 import { recordPageGateReceipt } from '../write-gate-store.ts';
 import { assertNotLoweringTrust, pageGateTrust, pageWriteTrust, recordAgentPageLowering, stampPageTrustMarker, storedPageTier } from '../trust/page-write.ts';
 import { readPageBodyPolicy } from '../page-body/limits.ts';
+import { BodyScanner, type BodyPiece, type BodyScanResult } from '../page-body/body-scan.ts';
 import { isSegmentedPage, withoutBody } from '../page-body/page-shape.ts';
 import { openSegmentedBody, readBodyRange } from '../page-body/read-range.ts';
 import { ledgerApplies } from '../page-body/segment-ledger.ts';
@@ -55,11 +56,13 @@ import { APPEND_TAIL_BYTES, inlineRegions, inlineRegionTail, type RegionTail } f
 import { PAGE_MAX_BYTES } from '../page-size-policy.ts';
 import { pageIdentityError } from './page-identity.ts';
 import { remoteLinkHint } from './page-advisories.ts';
-import { applySegmentedBody, materializedSnapshot, sealSegmentedPage } from './segmented-apply.ts';
+import { applySegmentedBody, materializedSnapshot, sealAppliedPage } from './segmented-apply.ts';
 import { StreamedFileContent } from './large-file.ts';
 import { pageDatabaseOnlyPublication, pageFix, pageRefusal, preparePageMutation, prepareFileTarget, snapshotLedger } from './page-prepare.ts';
 import { submitPageMutation } from './page-mutations.ts';
 import { stagedUploadText } from './page-upload.ts';
+import { assertSplicedTablesKeepTheirKind } from './hidden-text.ts';
+import { keepSplicedSecrets, type SentText } from './secret-placeholders.ts';
 import { isWriteRequestId } from './types.ts';
 import type { PreparedMutation } from './coordinator.ts';
 import type { WriteRequest } from './model.ts';
@@ -100,16 +103,17 @@ interface AppendIntent {
 
 /**
  * @internal The forced probe of the append cost test (test/large-pages/append-cost.test.ts): every segmented append
- * restages the whole body, as an append by put_page rewrite would.
+ * restages the whole body, as an append by put_page rewrite would. `unchecked` stores a splice as it came, as releases
+ * before #12500 did, to build the pages they left behind (test/large-pages/segmented-splice-round-trip.test.ts).
  */
-export const appendProbe = { fullRewrite: false };
+export const appendProbe = { fullRewrite: false, unchecked: false };
 
 const MARKERS = [FACTS_FENCE_BEGIN, FACTS_FENCE_END, TAKES_FENCE_BEGIN, TAKES_FENCE_END];
 const SHA256 = /^[0-9a-f]{64}$/;
 const invalid = (message: string, suggestion: string) => opError('invalid_params', message, suggestion);
 
 /** Rejects appended text append_page never writes; the same rules for an inline and a segmented page. */
-function assertAppendText(text: string): void {
+export function assertAppendText(text: string): void {
   if (!text.length) throw invalid('append_page text is empty.', 'Pass the text to add as text.');
   if (text.includes('\0')) throw invalid('append_page text contains a NUL byte.', 'Pass text without NUL bytes; binary files are stored with file_upload.');
   if (!text.isWellFormed()) throw invalid('append_page text contains a lone UTF-16 surrogate.', 'Pass well-formed text.');
@@ -175,7 +179,7 @@ function parseAppendInput(input: AppendPageInput): AppendIntent {
  * Admit one append (append_page, and lane 3b's commit_page_upload for mode 'append' with `body_ref`) and wait for its
  * receipt as put_page does. A `tail_changed` refusal carries the current tail digest when the caller may see it.
  */
-export async function admitPageAppend(ctx: OperationContext, input: AppendPageInput, opts: { stagedBody?: true; includeDanglingLinks?: true } = {}): Promise<Record<string, unknown>> {
+export async function admitPageAppend(ctx: OperationContext, input: AppendPageInput, opts: { stagedBody?: true; includeDanglingLinks?: true; unsourcedForkGuard?: true; sentText?: SentText } = {}): Promise<Record<string, unknown>> {
   const intent = parseAppendInput(input);
   const params = { slug: input.slug, ...(input.source_id !== undefined ? { source_id: input.source_id } : {}), request_id: input.request_id,
     ...(input.wait_ms !== undefined ? { wait_ms: input.wait_ms } : {}), ...intent };
@@ -250,144 +254,35 @@ function revisionRefusal(row: WriteRequest, current: string): OperationError {
         mcp: { tool: 'get_page', arguments: { slug: row.slug, source_id: row.source_id, body: 'none' } } }) });
 }
 
-/** The appended text: the intent's, or an upload session's staged parts read back in order and checked against the reference. */
-async function appendedText(engine: BrainEngine, intent: AppendIntent): Promise<string> {
+/** The appended text: the intent's, or an upload session's staged parts read back in order, checked against the reference and (remote, #13054) without a read's quote fences. */
+async function appendedText(engine: BrainEngine, row: WriteRequest, intent: AppendIntent): Promise<string> {
   if (intent.text !== undefined) return intent.text;
   const ref = intent.body_ref!;
-  const text = await stagedUploadText(engine, ref);
-  if (text === null) {
+  const sent = await stagedUploadText(engine, ref);
+  if (sent === null) {
     throw opError('body_staging_expired', 'The staged text of this append is gone or changed, so nothing was appended.',
       'Begin a new upload session and send the text again.', { detail: JSON.stringify({ staging_id: ref.staging_id }) });
   }
+  if (row.authority.remote) await (await import('./page-visibility.ts')).authorizePageVisibility(engine, row.authority, row.slug);
+  const text = row.authority.remote ? await (await import('./page-mutations.ts')).unquotedPutContent(engine, row.source_id, row.slug, sent, 'commit_page_upload', true) : sent;
   assertAppendText(text);
   return text;
 }
 
 /**
- * O(1)-memory streaming equivalent of `needsEmptyTimelineSentinel` (markdown.ts) over streamed truth bytes:
- * detects whether an emitted timeline-less truth region holds a bare dated `## Timeline` / `## History` section
- * that `splitBody` would peel off on reimport unless guarded by a trailing empty `<!-- timeline -->` sentinel.
+ * The new Markdown file of a segmented page: its stored regions with `replacements` applied (a ledger that rewrites bytes
+ * refuses: null). `parsesBack` (#12500): the importer reads those same regions back from it. It does not when a splice
+ * leaves whitespace at a region's edge or moves where the page splits at its timeline.
  */
-class StreamedTruthSentinelTracker {
-  // Collapse any consecutive run of >=3 whitespace chars or >=3 '*' chars to length 2 before capping at 64 chars.
-  // Every regex in findBareTimelineSection (FENCE_TOGGLE_RE, isBareTimelineHeading, bareTimelineSectionLine,
-  // DATED_BULLET_RE) is invariant under this compression and finishes well before char 64, giving O(1) memory
-  // with exact grammar equivalence on arbitrary-length lines.
-  private static readonly MAX_COMPRESSED_CHARS = 64;
-  private readonly decoder = new StringDecoder('utf8');
-  private line = '';
-  private sawLineChar = false;
-  private wsRun = 0;
-  private starRun = 0;
-  private inFence = false;
-  private sawContent = false;
-  private candidate: { datedBullets: number } | null = null;
-  private foundBareSection = false;
-
-  private feedText(text: string): void {
-    let i = 0;
-    const len = text.length;
-    while (i < len && !this.foundBareSection) {
-      if (this.line.length >= StreamedTruthSentinelTracker.MAX_COMPRESSED_CHARS) {
-        const nl = text.indexOf('\n', i);
-        if (nl === -1) return;
-        this.flushLine();
-        i = nl + 1;
-        continue;
-      }
-      const ch = text[i]!;
-      if (ch === '\n') {
-        this.flushLine();
-        i++;
-        continue;
-      }
-      this.sawLineChar = true;
-      const c = text.charCodeAt(i);
-      const isWs = c <= 0x20
-        ? (c === 0x20 || c === 0x09 || c === 0x0d || c === 0x0b || c === 0x0c)
-        : (c >= 0xa0 && /\s/.test(ch));
-      if (isWs) {
-        this.wsRun++;
-        this.starRun = 0;
-        if (this.wsRun <= 2) this.line += ch;
-      } else if (ch === '*') {
-        this.starRun++;
-        this.wsRun = 0;
-        if (this.starRun <= 2) this.line += ch;
-      } else {
-        this.wsRun = 0;
-        this.starRun = 0;
-        this.line += ch;
-      }
-      i++;
-    }
-  }
-
-  private flushLine(): void {
-    const raw = this.line;
-    this.line = '';
-    this.sawLineChar = false;
-    this.wsRun = 0;
-    this.starRun = 0;
-    this.onLine(raw);
-  }
-
-  push(chunk: Uint8Array): void {
-    if (this.foundBareSection || chunk.length === 0) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
-    const text = this.decoder.write(buf);
-    if (text.length > 0) this.feedText(text);
-  }
-
-  finish(): boolean {
-    if (!this.foundBareSection) {
-      const tail = this.decoder.end();
-      if (tail.length > 0) this.feedText(tail);
-      if (this.sawLineChar) this.flushLine();
-      if (this.candidate && this.candidate.datedBullets > 0) this.foundBareSection = true;
-    }
-    return this.foundBareSection;
-  }
-
-  private onLine(line: string): void {
-    if (this.foundBareSection) return;
-    if (this.candidate !== null) {
-      const step = bareTimelineSectionLine(line, this.candidate.datedBullets);
-      if (step === 'end') {
-        if (this.candidate.datedBullets > 0) { this.foundBareSection = true; return; }
-        this.candidate = null;
-      } else if (step === 'bullet') {
-        this.candidate.datedBullets++;
-        this.sawContent = true;
-        return;
-      } else if (step === 'blank' || step === 'wrap') {
-        if (FENCE_TOGGLE_RE.test(line)) this.inFence = !this.inFence;
-        if (line.trim().length > 0) this.sawContent = true;
-        return;
-      } else {
-        this.candidate = null;
-      }
-    }
-    if (FENCE_TOGGLE_RE.test(line)) {
-      this.inFence = !this.inFence;
-      this.sawContent = true;
-      return;
-    }
-    if (!this.inFence && this.sawContent && isBareTimelineHeading(line)) {
-      this.candidate = { datedBullets: 0 };
-    }
-    if (line.trim().length > 0) this.sawContent = true;
-  }
-}
-
-/** The new Markdown file of a segmented page: its stored regions with `replacements` applied (a ledger that rewrites bytes refuses: null). */
 async function splicedPageFile(engine: BrainEngine, snapshot: PageSnapshot, frontmatter: Record<string, unknown>, replacements: readonly BodyReplacement[],
-  appendTo?: 'truth' | 'timeline'): Promise<StreamedFileContent | null> {
+  appendTo?: 'truth' | 'timeline'): Promise<{ content: StreamedFileContent; parsesBack: boolean } | null> {
   const ledger = snapshotLedger(snapshot);
   if (!appendTo && ledgerApplies(ledger)) return null;
   const head = serializePageToMarkdown({ ...withoutBody(snapshot.page), frontmatter, compiled_truth: '', timeline: '' } as never, snapshot.tags).slice(0, -1);
   const pageId = Number(snapshot.page.id);
+  const written = { truth: 0, timeline: 0 };
   const produce = async function* (exec: BrainEngine): AsyncIterable<Uint8Array | string> {
+    written.truth = written.timeline = 0;
     const body = await openSegmentedBody(exec, { pageId, ledger });
     // Exact same region ownership rule as page-body/splice.ts: an insertion at truthBytes appends to truth.
     const regionOf = (r: BodyReplacement): 'truth' | 'timeline' =>
@@ -430,13 +325,27 @@ async function splicedPageFile(engine: BrainEngine, snapshot: PageSnapshot, fron
         if (!bytes.length) continue;
         if (region === 'truth') truthTracker.push(bytes);
         if (region === 'timeline' && !separated) { yield TIMELINE_SEPARATOR; separated = true; }
+        written[region] += bytes.length;
         yield bytes;
       }
     }
-    if (!separated && truthTracker.finish()) yield '\n\n<!-- timeline -->';
+    if (!separated && truthTracker.finish()) yield EMPTY_TIMELINE_SENTINEL;
     yield '\n';
   };
-  return StreamedFileContent.measure(engine, produce);
+  // The measuring pass also scans the file, so the check reads no segment twice.
+  let scanner: BodyScanner | null = new BodyScanner(snapshot.page.slug);
+  let scan: BodyScanResult | undefined;
+  const content = await StreamedFileContent.measure(engine, async function* (exec) {
+    const measuring = scanner;
+    scanner = null;
+    for await (const piece of produce(exec)) { measuring?.push(typeof piece === 'string' ? Buffer.from(piece, 'utf8') : piece); yield piece; }
+    if (measuring) scan = measuring.finish();
+  });
+  const truthAt = Buffer.byteLength(head, 'utf8');
+  const timelineAt = truthAt + written.truth + Buffer.byteLength(TIMELINE_SEPARATOR, 'utf8');
+  const holds = (pieces: readonly BodyPiece[], start: number, bytes: number) => bytes === 0 ? pieces.length === 0
+    : pieces.length === 1 && 'start' in pieces[0]! && pieces[0].start === start && pieces[0].end === start + bytes;
+  return { content, parsesBack: scan?.kind === 'ok' && holds(scan.truth, truthAt, written.truth) && holds(scan.timeline, timelineAt, written.timeline) };
 }
 
 export interface SegmentedSpliceRequest {
@@ -457,7 +366,7 @@ export interface SegmentedSpliceRequest {
  * then, in the publication transaction, version the page, flip the generation and reseal it when every occurrence has
  * chunks; as put_page, the write stamps the writer's trust marker and files a lowering. Null when the splice does not
  * apply: an external_untrusted write the gate scans whole, an always-loaded core page, a change that creates or empties
- * a region, or a file a withdrawal ledger rewrites. The caller then takes its whole-body path.
+ * a region, a file a withdrawal ledger rewrites, or a file that would not parse back to the spliced regions. The caller then takes its whole-body path.
  */
 export async function prepareSegmentedSpliceMutation(engine: BrainEngine, row: WriteRequest, stored: PageSnapshot, request: SegmentedSpliceRequest): Promise<PreparedMutation | null> {
   const source = { sourceId: row.source_id };
@@ -488,8 +397,12 @@ export async function prepareSegmentedSpliceMutation(engine: BrainEngine, row: W
     ['body', stripManagedFenceRows(built.replacements.map(r => Buffer.from(r.bytes).toString('utf8')).join('\n'))], ['frontmatter', frontmatterText(frontmatter)]],
     gateInput(gateTrust, row.id), gateConfig), { sourceId: row.source_id, sourceUri: gateTrust.origin?.source_uri ?? null }) : null;
   if (gate?.verdict === 'flag' && !isQuarantined(frontmatter)) frontmatter[CONTENT_FLAG_KEY] = buildContentFlagMarker('instruction_like', writeGateDetail(gate));
-  const content = !row.worktree_id ? undefined : request.file ? request.file(frontmatter) : await splicedPageFile(engine, stored, frontmatter, built.replacements, built.appendTo);
-  if (content === null) return null;
+  const rendered = !row.worktree_id || request.file ? undefined : await splicedPageFile(engine, stored, frontmatter, built.replacements, built.appendTo);
+  if (rendered === null) return null;
+  // #12500: the whole-body path stores what the file parses back to. A page over its ceiling keeps the splice; its file
+  // still reads as the page's own (page-prepare.ts segmentedFileMatches).
+  if (rendered && !rendered.parsesBack && !appendProbe.unchecked && Math.max(page.bodyBytes, rendered.content.bytes) <= PAGE_MAX_BYTES) return null;
+  const content = request.file && row.worktree_id ? request.file(frontmatter) : rendered?.content;
   const quarantined = isQuarantined(frontmatter);
   const splice = await spliceSegmentedBody(engine, { sourceId: row.source_id, slug: row.slug, page, frontmatter, tags: stored.tags, replacements: built.replacements,
     owner: { kind: row.operation === 'append_page' ? 'append' : 'edit', principalKind: row.principal_kind, principalId: row.principal_id, baseRevision: stored.revision },
@@ -500,7 +413,7 @@ export async function prepareSegmentedSpliceMutation(engine: BrainEngine, row: W
   try {
     const file = content ? await prepareFileTarget(engine, row, stored, content, undefined, { activePack: pack?.manifest, remote: row.authority.remote }) : undefined;
     const { flipRetireMaxRows } = policy;
-    let applied: { complete: boolean } | null = null;
+    let applied: { complete: boolean; rebuildOwed: boolean } | null = null;
     return { observedRevision: stored.revision, file, ...await pageDatabaseOnlyPublication(engine, row, file), ...(trust ? { trust } : {}),
       validate: async tx => { assertNotLoweringTrust(row, trust, await storedPageTier(tx, row.source_id, row.slug)); },
       apply: async tx => {
@@ -509,9 +422,9 @@ export async function prepareSegmentedSpliceMutation(engine: BrainEngine, row: W
           meta: { title: stored.page.title, type: stored.page.type, frontmatter: frontmatter as never, page_kind: page.pageKind as never,
             content_author: row.authority.remote ? `mcp:${row.operation}` : null } });
         const lowered = storedTier ? await recordAgentPageLowering(tx, row, { tier: storedTier, revision: stored.revision }) : null;
-        if (applied.complete) await sealSegmentedPage(tx, pageId);
+        await sealAppliedPage(tx, pageId, applied);
         if (gate) await recordPageGateReceipt(tx, { slug: row.slug, sourceId: row.source_id, assessment: gate, requestId: row.id });
-        const gateOutcome = gateField(gate, `p:${row.source_id}/${row.slug}`, null);
+        const gateOutcome = gate && gate.verdict !== 'allow' ? gateField(gate, `p:${row.source_id}/${row.slug}`, null, await loadAgentActivationMode(tx)) : undefined;
         const [after] = await tx.executeRaw<{ body_bytes: string }>('SELECT body_bytes::text AS body_bytes FROM pages WHERE id=$1', [pageId]);
         return { ...remoteLinkHint(row), status: 'created_or_updated', slug: row.slug, source_id: row.source_id, chunks: prepared.rows.chunks, noop: false,
           searchable: quarantined ? false : applied.complete ? true : 'pending', ...(applied.complete ? {} : { projection: 'pending' }),
@@ -522,7 +435,7 @@ export async function prepareSegmentedSpliceMutation(engine: BrainEngine, row: W
       },
       afterCommit: async target => {
         if (!applied) { await abort(); return; }
-        if (!applied.complete) await buildSegmentedProjection(target, { sourceId: row.source_id, slug: row.slug }).catch(() => undefined);
+        if (!applied.complete || applied.rebuildOwed) await buildSegmentedProjection(target, { sourceId: row.source_id, slug: row.slug }).catch(() => undefined);
         await segmentWriteScope(target, row.source_id).then(writes => writes(exec => exec.sweepSegments({ pageId }))).catch(() => undefined);
       } };
   } catch (error) {
@@ -542,7 +455,7 @@ export async function prepareAppendMutation(engine: BrainEngine, row: WriteReque
   if ((stored.page.id ?? null) !== row.page_id) throw pageIdentityError(true, 'The accepted page was deleted or recreated.');
   const expected = intent.preconditions?.expected_revision;
   if (expected && expected !== stored.revision) throw revisionRefusal(row, stored.revision);
-  const text = await appendedText(engine, intent);
+  const text = await appendedText(engine, row, intent);
   const remote = row.authority.remote;
   const expectedTail = intent.preconditions?.expected_tail_sha256;
   const checkTail = (tail: RegionTail) => {
@@ -557,10 +470,16 @@ export async function prepareAppendMutation(engine: BrainEngine, row: WriteReque
       const tail = await segmentedRegionTail(engine, row.source_id, page, region);
       checkTail(tail);
       if (region === 'timeline' && page.bodyBytes === page.truthBytes) return null;
-      const bytes = Buffer.from(separatorFor(tail) + text, 'utf8');
+      // Trimmed at its end, as the parse of an inline append trims it (#12500).
+      const bytes = Buffer.from(separatorFor(tail) + (appendProbe.unchecked ? text : text.trimEnd()), 'utf8');
       const at = region === 'truth' ? page.truthBytes : page.bodyBytes;
       mentionRange = region === 'truth' ? { start: at, end: at + bytes.length, sha256: sha256Hex(bytes) } : undefined;
-      return { replacements: [{ start: at, end: at, bytes }], appendTo: region, outcome: { appended_bytes: bytes.length, region } };
+      const replacements = [{ start: at, end: at, bytes }];
+      // Only a code fence in the text, or text joined to the page's last line, can change what code the page's tables sit in.
+      const joined = tail.bytes.length > 0 && tail.bytes[tail.bytes.length - 1] !== 0x0a && !separatorFor(tail);
+      if (remote && (joined || /```|~~~/.test(text))) await assertSplicedTablesKeepTheirKind(engine, row, stored.page, replacements);
+      await keepSplicedSecrets(engine, row, stored, replacements);
+      return { replacements, appendTo: region, outcome: { appended_bytes: bytes.length, region } };
     } });
     if (prepared) {
       if (mentionRange) prepared.mentionRange = mentionRange;

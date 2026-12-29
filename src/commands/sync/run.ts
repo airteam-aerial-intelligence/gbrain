@@ -28,7 +28,7 @@ import { implyManagedNoPull, refuseManagedForbiddenFlags } from './managed-no-pu
 import { legacyLedgerRows } from '../../core/persistence/legacy-sync-failures.ts';
 import type { SyncFlags, SyncFanoutFlags } from './args.ts';
 import { manageGitignoreAtGitRoot } from './gitignore.ts';
-import { partitionMissingPathSources } from './missing-path.ts';
+import { isLocalPathPresentOrTccBlocked, partitionMissingPathSources } from './missing-path.ts';
 import { performSync } from './perform.ts';
 import {
   maybeExtractionNudge,
@@ -42,7 +42,10 @@ import { runSyncTrigger } from './trigger.ts';
 import { maybeHandleAutopilotLeaseContention, maybeHandleLiveAutopilotBareSync, shouldSkipDrainLeaseFollowUnderAutopilot } from './autopilot-guard.ts';
 import { drainJsonFields, formatDrainSummary, syncOutcome } from '../../core/persistence/sync-drain.ts';
 import { readManagedMode } from '../../core/persistence/ownership.ts';
-import { setCliExitVerdict, writeJsonDocument } from '../../core/cli-force-exit.ts';
+import { currentExitSignal, setCliExitSignal, setCliExitVerdict, writeJsonDocument } from '../../core/cli-force-exit.ts';
+import { SyncInterrupted } from '../../core/persistence/sync-stop-class.ts';
+import { withEmbedRunBreaker } from '../../core/embed-run-breaker.ts';
+import { currentJobSignal } from '../../core/minions/submission-authority.ts';
 import { cliRenderContext, renderNotice, type Notice } from '../../core/agent-output.ts';
 
 /** D2: under the `--json` guard only writeStdoutFinal reaches fd 1 (writeJsonDocument). */
@@ -223,7 +226,7 @@ async function runRoutedSync(engine: BrainEngine, args: string[], flags: ReturnT
   if (syncAll && (args.includes('--no-delegate') || process.env.GBRAIN_SYNC_NO_DELEGATE === '1')) {
     (await import('../../core/persistence/consumer-election.ts')).forceOwnConsumer('opted_out');
   }
-  if (syncAll) return await runSyncAll(engine, { ...flags, ...fanout }, { noEmbed, embeddingCredentialError, resumeCommand, ownSignals: opts.ownSignals === true });
+  if (syncAll) return await withEmbedRunBreaker(() => runSyncAll(engine, { ...flags, ...fanout }, { noEmbed, embeddingCredentialError, resumeCommand, ownSignals: opts.ownSignals === true }));
 
   return await runSingleSourceSync(engine, { ...flags, ...fanout }, { sourceId, companyPolicy, noEmbed, resumeCommand, args, ownSignals: opts.ownSignals === true });
 }
@@ -400,6 +403,21 @@ async function resolveCliSyncSource(
   // runs and the guard only WARNS that a real run would be refused). Escape:
   // `--source default` (tier 'flag', never seed_default) or
   // GBRAIN_ALLOW_DEFAULT_WRITE=1. Fail-open: a query error never blocks a sync.
+  // GST-7048: refuse single-source sync targeting a non-canonical duplicate-origin clone (via --repo or ambient cwd).
+  const checkAmbientCwd = !syncAll && !repoPath && process.env.GBRAIN_ENFORCED_MEMBER === undefined && resolved.tier !== 'flag' && resolved.tier !== 'env' && resolved.tier !== 'dotfile' && resolved.tier !== 'local_path';
+  if (!syncAll && (repoPath || checkAmbientCwd)) {
+    const [{ detectNonCanonicalDuplicateCheckout, nonCanonicalCheckoutError }, { localWriterAllowedSourceIds }] = await Promise.all([
+      import('../../core/source-resolver.ts'), import('../../core/persistence/unsourced-put-fork.ts')]);
+    const conflict = await detectNonCanonicalDuplicateCheckout(engine, repoPath, {
+      allowedSourceIds: await localWriterAllowedSourceIds(engine),
+      mode: repoPath ? 'explicit_checkout' : 'ambient_cwd',
+    });
+    if (conflict) {
+      const err = nonCanonicalCheckoutError('sync', conflict, undefined, { suggestSourceFlag: !repoPath });
+      console.error((dryRun ? '[dry-run] a real run would be refused:\n' : '') + `Error [${err.code}]: ${err.message}\nFix: ${err.suggestion}`);
+      if (!dryRun) process.exit(1);
+    }
+  }
   if (resolved.tier === 'seed_default' && !syncAll && !defaultWriteAllowedByEnv()) {
     const { assessDefaultWriteGuard, formatDefaultWriteRefusal } = await import('../../core/source-resolver.ts');
     const assessment = await assessDefaultWriteGuard(engine);
@@ -486,7 +504,7 @@ async function runSyncAll(
   let skippedMissingPath: typeof activeSources = [];
   let runnableSources = activeSources;
   if (missingPathMode === 'skip') {
-    const parts = partitionMissingPathSources(activeSources, existsSync);
+    const parts = partitionMissingPathSources(activeSources, isLocalPathPresentOrTccBlocked);
     runnableSources = parts.runnable;
     skippedMissingPath = parts.missing;
     for (const src of skippedMissingPath) {
@@ -556,7 +574,7 @@ async function runSyncAll(
   // run and can leak per-source locks; here it aborts every in-flight source so
   // each performSync returns `partial` + releases its lock cleanly.
   const allInterrupt = new AbortController();
-  const onAllSigint = () => { try { allInterrupt.abort(new Error('SIGINT')); } catch { /* */ } };
+  const onAllSigint = sigintStop(allInterrupt);
 
   const runOne = async (src: typeof sources[number]): Promise<SyncResult> => {
     if (policyFailures.has(src.id)) throw policyFailures.get(src.id);
@@ -643,7 +661,8 @@ async function runSyncAll(
     ) {
       try {
         const outcome = await resolveSyncEmbedBackfill(engine, src.id, {
-          reason: 'sync_all', autoSubmitDisabled: noAutoEmbed,
+          // An explicit --no-embed never submits a backfill; the outcome names the command that embeds later.
+          reason: 'sync_all', autoSubmitDisabled: noAutoEmbed || noEmbed || allInterrupt.signal.aborted,
         });
         embedBackfillBySource.set(src.id, outcome);
         writeHuman(`  → ${formatSyncEmbedBackfillOutcome(outcome, src.name)}`);
@@ -904,11 +923,24 @@ export function clearTerminationFallback(): void {
   terminationFallback = undefined;
 }
 
-/** GST-2869: the exit of a run `withTerminationOwner` stopped, or null. */
+/**
+ * Ctrl-C stops the run cleanly, then the CLI ends by SIGINT so a calling script stops too (#12712). A worker's sync job
+ * leaves the worker's own exit alone.
+ */
+function sigintStop(interrupt: AbortController): () => void {
+  const inJob = currentJobSignal() !== undefined;
+  return () => {
+    if (!inJob) setCliExitSignal('SIGINT');
+    interrupt.abort(new SyncInterrupted());
+  };
+}
+
+/** The exit of a run `withTerminationOwner` (GST-2869) or Ctrl-C stopped, or null. */
 async function terminatedExit(interrupt: AbortController): Promise<number | null> {
   const { SyncTerminated } = await import('../../core/persistence/sync-stop-class.ts');
   const reason: unknown = interrupt.signal.reason;
-  return reason instanceof SyncTerminated ? terminationExit(reason.signal) : null;
+  if (reason instanceof SyncTerminated) return terminationExit(reason.signal);
+  return interrupt.signal.aborted && currentExitSignal() === 'SIGINT' ? 130 : null;
 }
 
 async function runSingleSourceSync(
@@ -938,7 +970,7 @@ async function runSingleSourceSync(
   // in-flight import cleanly (performSync returns `partial`, bookmark unadvanced,
   // lock released by its own finally) instead of a hard cut.
   const singleSourceInterrupt = new AbortController();
-  const onSingleSourceSigint = () => { try { singleSourceInterrupt.abort(new Error('SIGINT')); } catch { /* */ } };
+  const onSingleSourceSigint = sigintStop(singleSourceInterrupt);
   const opts: SyncOpts = {
     repoPath, dryRun, full, noPull, noEmbed, noExtract, skipFailed, retryFailed, resetCheckpoint, rebindCheckout, noSchemaPack, includeGitignored, workingTree, sourceId,
     strategy: strategyArg, concurrency,
@@ -1098,7 +1130,7 @@ async function runSingleSourceSync(
     // Monthly backup-coverage: the sync CLI legitimately holds the engine
     // (trusted local), so the stale-only compute piggybacks here — covering
     // active CLI users without any serve involvement. Dry-run stays pure.
-    if (terminated === null && !autopilotContended && result.status !== 'dry_run') await maybeBackupCoverageRefresh(engine);
+    if (terminated === null && !autopilotContended && !dryRun && result.status !== 'dry_run') await maybeBackupCoverageRefresh(engine);
     // Issue #2 + eng-review pass-2 finding #1 + Codex P1: manage .gitignore ONLY
     // on successful sync. Skip on dry-run (don't mutate disk in preview mode)
     // and blocked_by_failures (sync state is inconsistent — defer .gitignore
@@ -1138,7 +1170,7 @@ async function runSingleSourceSync(
     ) {
       try {
         singleEmbedBackfill = await resolveSyncEmbedBackfill(engine, sourceId, {
-          reason: 'sync_autodefer', autoSubmitDisabled: noAutoEmbed,
+          reason: 'sync_autodefer', autoSubmitDisabled: noAutoEmbed || singleSourceInterrupt.signal.aborted,
         });
         process.stderr.write(`  → ${formatSyncEmbedBackfillOutcome(singleEmbedBackfill)}.\n`);
       } catch (e) {

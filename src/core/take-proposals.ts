@@ -172,14 +172,15 @@ function proposalFrom(opts: Pick<ListProposalsOpts, 'pageFilterSql'>): string {
     : 'take_proposals tp';
 }
 
-const PROPOSAL_SELECT = PROPOSAL_COLUMNS.split(',').map(column => `tp.${column.trim()}`).join(', ');
+/** The fork's review columns are read through the row, so listing or previewing works before they exist and changes no schema. */
+const PROPOSAL_SELECT = PROPOSAL_COLUMNS.split(',').map(column => column.trim())
+  .map(column => ['acted_via', 'decision_reason'].includes(column) ? `to_jsonb(tp)->>'${column}' AS ${column}` : `tp.${column}`).join(', ');
 
 /**
  * Proposals with the review filters, newest first, and how many matched.
  * Pending is the default; `status: 'all'` lists decided rows too.
  */
 export async function listProposals(engine: BrainEngine, opts: ListProposalsOpts = {}): Promise<{ proposals: TakeProposalRow[]; total: number }> {
-  await ensureProposalReviewColumns(engine);
   const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 20)));
   const offset = Math.max(0, Math.floor(opts.offset ?? 0));
   const params: unknown[] = [];
@@ -201,7 +202,6 @@ export async function getProposal(
   id: number,
   opts: Omit<ListProposalsOpts, 'status' | 'limit' | 'offset'> = {},
 ): Promise<TakeProposalRow | null> {
-  await ensureProposalReviewColumns(engine);
   const params: unknown[] = [id];
   const where = ['tp.id = $1', ...proposalWhere(opts, params)];
   const rows = await engine.executeRaw<TakeProposalRow>(
@@ -428,13 +428,14 @@ export async function acceptProposal(
       throw e;
     }
   }
-  await engine.executeRaw(
-    `UPDATE take_proposals SET promoted_row_num = $2 WHERE id = $1`,
+  // A rename that moved the take meanwhile already recorded where it is now (engine-sql/page-move.ts); this number is the old one then.
+  const [now] = await engine.executeRaw<{ page_slug: string; promoted_row_num: number | null }>(
+    `UPDATE take_proposals SET promoted_row_num = COALESCE(promoted_row_num, CASE WHEN status = 'accepted' THEN $2::int END) WHERE id = $1 RETURNING page_slug, promoted_row_num`,
     [id, rowNum],
   );
   // Outbound sinks (notify.sinks) hear about the decision; never throws.
   await emitTakeProposalEvent(engine, 'take_proposal.accepted', [id]);
-  return { proposal, rowNum };
+  return { proposal: { ...proposal, page_slug: now?.page_slug ?? proposal.page_slug }, rowNum: now?.promoted_row_num ?? rowNum };
 }
 
 /** Mark a pending proposal rejected. No markdown write. #4480: rowcount is

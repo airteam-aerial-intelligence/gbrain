@@ -25,12 +25,9 @@ updates:
 
   - package-ecosystem: "cargo"
     directories:
-      - "/rust"
-      - "/rust/bench"
-      - "/rust/concurrency-bench"
-      - "/rust/crates/gbrain-napi"
-      - "/rust/crates/gbrain-sim"
-      - "/rust/crates/gbrain-store"
+      - "/rust-next"
+      - "/rust-next/stage1-integrated"
+      - "/rust-next/swarmboard"
     target-branch: "master"
     schedule:
       interval: "weekly"

@@ -28,7 +28,7 @@ import { join } from 'node:path';
 import type { BrainEngine } from '../core/engine.ts';
 import { serializeMarkdown } from '../core/markdown.ts';
 import { opError } from '../core/ops/contract.ts';
-import { transcriptFence, unquoteTranscriptText } from '../core/search/transcript-quote.ts';
+import { pageTextFence, unquoteTranscriptText } from '../core/search/transcript-quote.ts';
 import { guestWarningLine } from '../core/guests/marker.ts';
 import { readFix } from '../core/ops/op-fix.ts';
 import { PAGE_MAX_BYTES } from '../core/page-size-policy.ts';
@@ -258,7 +258,7 @@ async function spoolWholePage(call: PagedCall, params: Record<string, unknown>, 
     if (bytes !== size.total_bytes || hash.digest('hex') !== size.sha256) {
       throw new Error(`The paged copy of ${String(params.slug)} does not match the size and sha256 the host reported; the page was not printed.`);
     }
-    return { lengths, revision, fence: quoted ? transcriptFence(String(r.slug), longest) : null };
+    return { lengths, revision, fence: quoted ? pageTextFence(String(r.slug), longest) : null };
   }
   throw new Error(`${String(params.slug)} kept changing while it was being read (${MAX_RESTARTS + 1} attempts); the page was not printed. Try again.`);
 }
@@ -318,7 +318,7 @@ export async function streamSegmentedGet(engine: BrainEngine, params: Record<str
   const json = params.json === true;
   if (json && Number(page.body_bytes) > PAGE_MAX_BYTES) throw jsonTooLargeError(page.slug, page.source_id, Number(page.body_bytes));
   const [{ openSegmentedBody }, { markdownHead, segmentedMarkdownDocument }] = await Promise.all([import('../core/page-body/read-range.ts'), import('../core/page-window/segmented.ts')]);
-  const body = await openSegmentedBody(engine, { pageId: page.id, ledger: { withdrawals: snapshot.withdrawals, ...(snapshot.globalPurges ? { globalPurges: snapshot.globalPurges } : {}) },
+  const body = await openSegmentedBody(engine, { pageId: page.id, ledger: { withdrawals: snapshot.withdrawals, ...(snapshot.globalPurges ? { globalPurges: snapshot.globalPurges } : {}), ...(snapshot.globalWithdrawals ? { globalWithdrawals: snapshot.globalWithdrawals } : {}) },
     pin: { revision: snapshot.revision, generation: snapshot.bodyGeneration } });
   const doc = await segmentedMarkdownDocument(engine, body, markdownHead(page, tags), 'trusted');
   const parts: string[] = [];

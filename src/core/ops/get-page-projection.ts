@@ -1,16 +1,18 @@
 import type { Page } from '../types.ts';
 import { serializePageToMarkdown } from '../markdown.ts';
 import { isQuarantined, pageQuarantinedNotice, QUARANTINE_KEY } from '../quarantine.ts';
+import { appliesRemoteReadPolicy } from '../search/private-visibility.ts';
 import { hasScope } from '../scope.ts';
 import type { OperationContext } from './contract.ts';
 import { createAuditWriter } from '../audit/audit-writer.ts';
 import { MEMORY_CONFIRM_SCOPE } from '../trust/confirm.ts';
 import { renderTrustedText, type TrustFields } from '../eligibility/labels.ts';
 import { loadPageTrust } from '../eligibility/stamp.ts';
+import { outsidePageNote, type SavedClaims } from '../eligibility/saved-claims.ts';
 import { resolveReadEligibility, type ReadEligibility } from '../eligibility/policy.ts';
 import { admitsTrust } from '../trust/tier.ts';
 import { rederiveHiddenSql } from '../eligibility/sql.ts';
-import { fenceTranscriptText, isQuotedPageType, isUnfencedFrontmatterScalar, neutralizeToolCalls, quotesTier } from '../search/transcript-quote.ts';
+import { fencePageText, fenceTranscriptText, isQuotedPageType, isUnfencedFrontmatterScalar, neutralizeToolCalls, quotesTier } from '../search/transcript-quote.ts';
 import { isOperatorAuthoredMeetingPage } from '../search/operator-meetings.ts';
 
 /**
@@ -42,7 +44,7 @@ const quarantinedReads = createAuditWriter<{ ts: string; slug: string; source_id
 export function readQuarantined(ctx: Pick<OperationContext, 'remote' | 'auth' | 'emitNotice'>, page: Pick<Page, 'slug' | 'frontmatter' | 'source_id'>, includeQuarantined: boolean): QuarantinedView | null {
   const scopes = ctx.auth?.scopes ?? [];
   const authorized = hasScope(scopes, 'admin') || hasScope(scopes, MEMORY_CONFIRM_SCOPE);
-  const view = quarantinedView(page, { remote: ctx.remote !== false, admin: authorized, includeQuarantined });
+  const view = quarantinedView(page, { remote: appliesRemoteReadPolicy(ctx.remote), admin: authorized, includeQuarantined });
   if (view) ctx.emitNotice?.(pageQuarantinedNotice(page.slug, view, 'read'));
   if (view?.body_enveloped) quarantinedReads.log({ slug: page.slug, source_id: page.source_id, client_id: ctx.auth?.clientId ?? '', reason: view.reason });
   return view;
@@ -58,7 +60,7 @@ export function historyQuarantine(ctx: Pick<OperationContext, 'remote' | 'auth' 
   return frontmatter => {
     const page = isQuarantined(live.frontmatter as Record<string, unknown> | null) ? live : isQuarantined(frontmatter) ? { ...live, frontmatter: frontmatter! } : null;
     if (!page) return null;
-    if (noticed) return quarantinedView(page, { remote: ctx.remote !== false, admin: false, includeQuarantined: false });
+    if (noticed) return quarantinedView(page, { remote: appliesRemoteReadPolicy(ctx.remote), admin: false, includeQuarantined: false });
     noticed = true;
     return readQuarantined(ctx, page, false);
   };
@@ -69,7 +71,7 @@ export function historyQuarantine(ctx: Pick<OperationContext, 'remote' | 'auth' 
  * GST-687: so is a page whose trust tier is below the owner's (an agent-written note; `trust` from pageTrustForRead).
  */
 export function quotesBody(ctx: Pick<OperationContext, 'remote'>, page: Pick<Page, 'type'>, trust: Pick<TrustFields, 'trust_tier'> | undefined): boolean {
-  return ctx.remote !== false && (isQuotedPageType(page.type) || quotesTier(trust?.trust_tier));
+  return appliesRemoteReadPolicy(ctx.remote) && (isQuotedPageType(page.type) || quotesTier(trust?.trust_tier));
 }
 
 /**
@@ -77,7 +79,7 @@ export function quotesBody(ctx: Pick<OperationContext, 'remote'>, page: Pick<Pag
  * trust, its source unclaimed) says, once per session, which owner command clears it. The quoting itself is unchanged.
  */
 export function unverifiedOriginNotice(ctx: Pick<OperationContext, 'remote' | 'emitNotice'>, page: Pick<Page, 'type' | 'slug'>, trust: Pick<TrustFields, 'trust_tier'> | undefined): void {
-  if (ctx.remote === false || isQuotedPageType(page.type) || (trust?.trust_tier ?? 'unknown') !== 'unknown') return;
+  if (!appliesRemoteReadPolicy(ctx.remote) || isQuotedPageType(page.type) || (trust?.trust_tier ?? 'unknown') !== 'unknown') return;
   ctx.emitNotice?.({ code: 'quoted_unverified_origin', kind: 'info', dedupe_key: 'quoted_unverified_origin',
     why: `${page.slug} is quoted as source material because its origin is unverified: it was saved before gbrain tracked trust and its source is not claimed. If these are the owner's own notes, the brain host's operator runs gbrain trust claim-sources (preview with gbrain trust claim-sources --dry-run --json); gbrain trust backfill classifies the rest. Until then such pages stay quoted.` });
 }
@@ -88,7 +90,7 @@ export function unverifiedOriginNotice(ctx: Pick<OperationContext, 'remote' | 'e
  * view 'markdown') and gbrain's own thin client keep the stored bytes inside the fence.
  */
 export function neutralizesBody(ctx: Pick<OperationContext, 'remote' | 'thinClient'>, page: Pick<Page, 'type'>): boolean {
-  return ctx.remote !== false && ctx.thinClient !== true && isQuotedPageType(page.type);
+  return appliesRemoteReadPolicy(ctx.remote) && ctx.thinClient !== true && isQuotedPageType(page.type);
 }
 
 /**
@@ -146,6 +148,8 @@ export interface GetPageProjectionOpts {
   quarantined?: QuarantinedView | null;
   /** #5575 A6: the page's trust tier and short write origin. */
   trust?: TrustFields;
+  /** Facts-table rows of this body that are less trusted than the page, by who said them (eligibility/saved-claims.ts); not in the content_only round-trip shape. */
+  saved_claims?: SavedClaims;
   /**
    * #8042: the page's text is third-party and the reader untrusted: compiled_truth, timeline and `content` are fenced
    * as quoted source material (text inside byte-exact; put_page removes the fences) and the response carries `quoted`.
@@ -157,6 +161,8 @@ export interface GetPageProjectionOpts {
    */
   neutralize?: boolean;
   readingContent?: boolean;
+  /** The full shape with `content` leaves compiled_truth and timeline out: `content` already holds both, and an agent reads (and pays for) every copy. */
+  bodyOnce?: boolean;
   /** Strip host local file: source_uri from remote get_page projections so local paths never leak over MCP. */
   remote?: boolean;
 }
@@ -171,12 +177,14 @@ export interface GetPageProjectionOpts {
  * and revision included, so the write goes back to the page that was read), without
  * the duplicate compiled_truth / timeline / frontmatter the full shape carries
  * next to `content` (a 30 KB page otherwise comes back as ~62 KB).
+ * `bodyOnce` (an agent's read, `answersFit`) keeps the full shape's metadata but leaves compiled_truth and timeline
+ * out next to `content`; gbrain's thin client, `mcp.result_rows: full` hosts and local reads keep both.
  * Both shapes carry `chars` (#7180): the characters of page text the response
  * holds (compiled_truth, timeline and `content`), so a caller can budget.
  */
 export function projectGetPage(stored: Page, o: GetPageProjectionOpts) {
   const { revision, tags, resolved_slug, content_flag, quarantined } = o;
-  const fence = (text: string) => (text ? fenceTranscriptText(text, stored.slug) : text);
+  const fence = (text: string) => (text ? fencePageText(text, stored.slug) : text);
   const summarize = o.neutralize === true && (!o.includeContent || o.readingContent === true);
   const plain = summarize ? { ...stored, compiled_truth: stored.compiled_truth && neutralizeToolCalls(stored.compiled_truth), timeline: stored.timeline && neutralizeToolCalls(stored.timeline) } : stored;
   const { tags: shownTags, ...meta } = quotedPageMeta(stored, o.quote === true, tags);
@@ -211,14 +219,18 @@ export function projectGetPage(stored: Page, o: GetPageProjectionOpts) {
     };
   }
   const text = o.includeContent && !omitted ? content() : undefined;
+  const { compiled_truth, timeline, ...withoutBody } = visibleBody;
+  const once = o.bodyOnce === true && text !== undefined;
   const redactFileUri = o.remote === true && typeof visibleBody.source_uri === 'string' && /^file:/i.test(visibleBody.source_uri.trim());
   return {
-    ...visibleBody,
+    ...(o.trust?.from_outside && !omitted ? { from_outside: o.trust.from_outside } : {}),
+    ...(o.saved_claims && !omitted ? { saved_claims: o.saved_claims } : {}),
+    ...(once ? withoutBody : visibleBody),
     ...(redactFileUri ? { source_uri: null } : {}),
     revision,
     tags: shownTags,
     ...(text === undefined ? {} : { content: text }),
-    chars: (visibleBody.compiled_truth ?? '').length + (visibleBody.timeline ?? '').length + (text?.length ?? 0),
+    chars: (once ? 0 : (compiled_truth ?? '').length + (timeline ?? '').length) + (text?.length ?? 0),
     // #5575 A6: the reading shape carries the page's trust; the content_only round-trip shape stays minimal.
     ...(o.trust ?? {}),
     ...extras,
@@ -232,16 +244,19 @@ export function projectGetPage(stored: Page, o: GetPageProjectionOpts) {
  * hid it for re-derivation (even with include_deleted), which the caller
  * answers exactly like a missing page (no existence oracle).
  */
-export async function pageTrustForRead(ctx: Pick<OperationContext, 'engine' | 'auth'>, page: Pick<Page, 'id'>, minTrust: unknown):
+export async function pageTrustForRead(ctx: Pick<OperationContext, 'engine' | 'auth'>, page: Pick<Page, 'id'> & { created_at?: Date | string }, minTrust: unknown):
   Promise<{ trust: TrustFields; eligibility: ReadEligibility } | null> {
   const eligibility = await resolveReadEligibility(ctx, { minTrust });
-  const trust = (await loadPageTrust(ctx.engine, [{ page_id: page.id, slug: '' }]).catch(() => null))?.byId.get(page.id)
-    ?? { trust_tier: 'unknown' as const, origin: 'unrecorded' };
-  if (eligibility.floor && !admitsTrust(trust.trust_tier, eligibility.floor)) return null;
-  const [hidden] = await ctx.engine.executeRaw<{ n: number }>(
+  // #12456: both reads take the page id alone, so they go out together; the trust floor still refuses first.
+  const loading = loadPageTrust(ctx.engine, [{ page_id: page.id, slug: '' }]).catch(() => null);
+  const hiding = ctx.engine.executeRaw<{ n: number }>(
     `SELECT count(*)::int AS n FROM pages p WHERE p.id = $1 AND NOT ${rederiveHiddenSql('pages', 'p')}`, [page.id]);
+  hiding.catch(() => {}); // silent-read-ok: only marks a refusal by the trust floor as handled; `await hiding` below still throws
+  const trust = (await loading)?.byId.get(page.id) ?? { trust_tier: 'unknown' as const, origin: 'unrecorded' };
+  if (eligibility.floor && !admitsTrust(trust.trust_tier, eligibility.floor)) return null;
+  const [hidden] = await hiding;
   if (Number(hidden?.n) > 0) return null;
-  return { trust, eligibility };
+  return { trust: trust.trust_tier === 'external_untrusted' && !trust.guest ? { ...trust, from_outside: outsidePageNote(trust.origin, page.created_at) } : trust, eligibility };
 }
 
 /**

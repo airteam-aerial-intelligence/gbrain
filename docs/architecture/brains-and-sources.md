@@ -30,6 +30,9 @@ Brains are enumerated by:
 Routing: `--brain <id>`, `GBRAIN_BRAIN_ID`, `.gbrain-mount` dotfile, or
 longest-path match against registered mount paths. Falls back to `host`.
 
+File storage (`storage` in `~/.gbrain/config.json`) belongs to the host brain. A mount has none of its own, so
+`gbrain files` commands and the file tools that need storage stop when you name one.
+
 ### Sources (the repo axis)
 
 A **source** is a named content repo *inside* one brain. Every `pages` row
@@ -53,7 +56,9 @@ names it in `source_id`.
 
 Most sources are a Git checkout (`local_path`) plus the pages gbrain derived
 from it. The files are the record people read, review and clone; the
-database is an index that gbrain can rebuild from them. How tightly the
+database holds an index of them that gbrain can rebuild. It also holds
+[things no file has](../guides/where-your-memory-lives.md#only-in-the-database),
+so it needs its own backup. How tightly the
 database follows Git depends on the source:
 
 | Source | Where the record is | How the database follows |

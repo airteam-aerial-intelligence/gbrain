@@ -85,9 +85,9 @@ describe('CI execution evidence', () => {
     expect(job.if).toBe(mac.jobs['macos-26'].if);
     const tsc = job.steps.find(step => step.run === 'bash scripts/ci-typecheck.sh bun run typecheck')! as Job['steps'][number] & { id?: string };
     expect(tsc.id).toBe('tsc');
-    expect(tsc['timeout-minutes']).toBe(13);
-    expect(tsc.env?.GBRAIN_TYPECHECK_ATTEMPT_SECONDS).toBe('750');
-    expect((job as Job & { 'timeout-minutes'?: number })['timeout-minutes']).toBe(15);
+    expect(tsc['timeout-minutes']).toBe(27);
+    expect(tsc.env?.GBRAIN_TYPECHECK_ATTEMPT_SECONDS).toBe('1500');
+    expect((job as Job & { 'timeout-minutes'?: number })['timeout-minutes']).toBe(30);
     const restore = job.steps.find(step => step.uses?.startsWith('actions/cache/restore@') && step.with?.path === 'node_modules/.cache/gbrain-typecheck.tsbuildinfo')!;
     expect(restore.with!.key).toBe(unit.jobs.typecheck.steps.find(step => step.uses?.startsWith('actions/cache/restore@') && step.with?.path === restore.with!.path)!.with!.key);
     const save = job.steps.find(step => step.uses?.startsWith('actions/cache/save@'))!;
@@ -168,7 +168,7 @@ describe('CI execution evidence', () => {
     const job = unit.jobs.test as Job;
     const pack = job.steps.find(step => step.run?.includes('scripts/test-shard-pack.sh'))!;
     expect(pack.env).toEqual({ GBRAIN_SHARD_PACK_DIR: '${{ runner.temp }}/shards' });
-    const uploads = job.steps.filter(step => step.uses?.startsWith('actions/upload-artifact@')).map(step => [step.with!.name, step.with!.path]);
+    const uploads = job.steps.filter(step => step.uses?.startsWith('./.github/actions/upload-artifact')).map(step => [step.with!.name, step.with!.path]);
     expect(uploads).toEqual(Array.from({ length: UNIT_SHARDS_PER_JOB }, (_, i) => `\${{ matrix.shards[${i}] }}`).flatMap(shard => [
       [`receipts-unit-${shard}`, `\${{ runner.temp }}/shards/${shard}/receipts`],
       [`coverage-shard-${shard}`, `\${{ runner.temp }}/shards/${shard}/coverage`],

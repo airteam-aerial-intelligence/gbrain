@@ -287,17 +287,20 @@ describe('initiative fact routing', () => {
     const slug = 'initiatives/route-real';
     await engine.putPage(slug, { type: 'initiative', title: 'Route real', compiled_truth: 'Synthetic initiative.',
       frontmatter: { type: 'initiative', status: 'in-progress', slack_channels: ['CROUTE0001'] } }, { sourceId: 'default' });
-    const add = (fact: string, day: string) => engine.executeRaw(
-      `INSERT INTO facts (fact, source, source_id, source_session, visibility) VALUES ($1, 'sync:import', $2, $3, 'world')`,
-      [fact, id, connectorFactsSession(id, day)]);
+    const add = (fact: string, day: string, validFrom: string | null = null) => engine.executeRaw(
+      `INSERT INTO facts (fact, source, source_id, source_session, visibility, valid_from) VALUES ($1, 'sync:import', $2, $3, 'world', $4::timestamptz)`,
+      [fact, id, connectorFactsSession(id, day), validFrom]);
     await add('The synthetic release moved to July.', 'slack/croute0001/2026-06-14');
+    await add('The synthetic contract was signed in May.', 'slack/croute0001/2026-06-14', '2026-05-20T00:00:00Z');
     await add('A fact from a channel no initiative is bound to.', 'slack/cother0001/2026-06-14');
 
     const first = await routeInitiativeFacts(engine, ICFG, id, { channelNames: { CROUTE0001: 'proj-route' } });
-    expect(first).toMatchObject({ scanned: 2, routed: 1, skipped: 1, errors: [] });
-    const rows = await engine.executeRaw<{ fact: string }>(
-      `SELECT fact FROM facts WHERE source_id='default' AND entity_slug=$1 AND expired_at IS NULL`, [slug]);
-    expect(rows.map(r => r.fact)).toEqual(['The synthetic release moved to July.']);
+    expect(first).toMatchObject({ scanned: 3, routed: 2, skipped: 1, errors: [] });
+    const rows = await engine.executeRaw<{ fact: string; valid_from: string | Date }>(
+      `SELECT fact, valid_from FROM facts WHERE source_id='default' AND entity_slug=$1 AND expired_at IS NULL ORDER BY id`, [slug]);
+    // The Slack day dates a fact with no event date of its own.
+    expect(rows.map(r => [r.fact, new Date(r.valid_from).toISOString().slice(0, 10)])).toEqual([
+      ['The synthetic release moved to July.', '2026-06-14'], ['The synthetic contract was signed in May.', '2026-05-20']]);
     expect(await routeInitiativeFacts(engine, ICFG, id)).toMatchObject({ scanned: 0, routed: 0 });
   });
 });

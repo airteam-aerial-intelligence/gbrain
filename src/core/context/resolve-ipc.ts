@@ -51,6 +51,7 @@
  * 0600 set before readiness is announced) — no network surface.
  */
 
+import type { OwnSessionClaim } from './own-session.ts';
 import net from 'node:net';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
@@ -63,6 +64,7 @@ import {
 } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { configDir } from '../config.ts';
+import { assertValidPgliteDatabasePathForConfig, inspectPgliteDatabasePath } from '../pglite-path-inspect.ts';
 import { claimLocalIpcBinding, isWindowsIpcPipe, localIpcSocketPath, prepareLocalIpcPath, unixSocketProbeState } from './ipc-path.ts';
 import type { EntityCandidate } from './entity-salience.ts';
 import type { WindowTurn } from './entity-salience.ts';
@@ -113,6 +115,8 @@ export const CONTEXT_PACK_CLIENT_TIMEOUT_MS = 1000;
 /** Assembler deadline. Backstop = +200; client 1000 leaves a real transport
  * margin (adversarial review: 800+200 == client timeout was zero margin). */
 export const CONTEXT_PACK_SERVER_BUDGET_MS = 600;
+/** Server-side budget for OpenClaw coreOnly IPC fetches (#12048), matching CORE_FETCH_TIMEOUT_MS. */
+export const CORE_ONLY_SERVER_BUDGET_MS = 2500;
 /** Remote Postgres context_pack budgets (#11278), under the 5s SessionStart cap. */
 export const REMOTE_CONTEXT_PACK_SERVER_BUDGET_MS = 1800;
 export const REMOTE_CONTEXT_PACK_CLIENT_TIMEOUT_MS = 2400;
@@ -166,6 +170,8 @@ export interface ResolveRequest {
    * `false` wins; otherwise the server applies its own file-config gate.
    */
   lexicalArms?: boolean;
+  /** Ask for these pages by exact slug instead of `candidates` (reflex.ts pagesStillShown). An older serve ignores it and finds nothing. */
+  slugs?: string[];
 }
 
 export interface TurnContextRequest {
@@ -180,6 +186,8 @@ export interface TurnContextRequest {
   sessionId?: string;
   /** Optional source claim — the server REJECTS any value other than its bound source [CX2-10]. */
   sourceId?: string;
+  /** Authorized project scope for project-scoped bounded memory items (GBEV-333). */
+  project?: string;
   maxBytes?: number;
   /**
    * Event-attribution channel for the delivery-point feedback loop (harness
@@ -192,6 +200,8 @@ export interface TurnContextRequest {
    * pre-feedback-loop status quo).
    */
   channel?: string;
+  /** Additive: the hook's claim that this is the brain owner's own session (own-session.ts); the serve decides. An older serve ignores it. */
+  ownSession?: OwnSessionClaim;
 }
 
 /**
@@ -203,8 +213,8 @@ export interface TurnContextRequest {
  *   - bankOnly: PreCompact banking — extract entities from `window`, merge
  *     them into the session row's standing set, return an empty block. The
  *     post-compaction SessionStart (source=compact) then serves a warm pack.
- * Same secret + source-binding posture as turn_context. World-only ALWAYS
- * (the push path never widens — include_private is a pull-verb affordance).
+ * Same secret + source-binding posture as turn_context. World-only unless the
+ * hook claims the brain owner's own session (`ownSession`) and the serve agrees.
  */
 export interface ContextPackRequest {
   kind: 'context_pack';
@@ -212,6 +222,8 @@ export interface ContextPackRequest {
   secret: string;
   sessionId?: string;
   sourceId?: string;
+  /** Authorized project scope for project-scoped bounded memory items (GBEV-333). */
+  project?: string;
   /** Explicit standing entities (names/slugs); merged with the session row's banked set. */
   entities?: string[];
   /** Recent turns for entity extraction (compact banking / cold-start fallback). */
@@ -238,6 +250,12 @@ export interface ContextPackRequest {
    * OpenClaw assemble poll.
    */
   manifestOnly?: boolean;
+  /** Additive, read-only: return only the slugs of the reference libraries this serve's agent may read now. */
+  librarySlugsOnly?: boolean;
+  /** librarySlugsOnly companion: also return who may read them over a connection, as digests. */
+  libraryAccess?: boolean;
+  /** librarySlugsOnly companion: the caller's GBRAIN_ENFORCED_MEMBER, answered as that member and never as the owner. */
+  enforcedMember?: string;
   /**
    * Always-loaded core (additive, read-only): return only the core block for
    * the session source — no assembly, no cursor advance, no banking. Used by
@@ -262,6 +280,10 @@ export interface ContextPackRequest {
   sections?: string[];
   /** Onboarding PR 2 (additive): the harness whose hook asks (claude-code, codex), for the import the section names. */
   harness?: string;
+  /** Additive: the hook's claim that this is the brain owner's own session (own-session.ts); the serve decides. An older serve ignores it. */
+  ownSession?: OwnSessionClaim;
+  /** Additive: the hook can't tell whose session this is, so a session start says that private notes were left out. */
+  ownSessionUnsure?: boolean;
   /**
    * Onboarding PR 2 (additive, bankOnly companion): the emission receipt for a section the hook's final payload
    * still held after trimming and wrote. An older serve ignores it.
@@ -381,7 +403,7 @@ export interface IpcServerOpts {
 
 /** Canonical socket path for a PGLite data dir. */
 export function resolveSocketPath(dataDir: string): string {
-  return localIpcSocketPath(join(dataDir, SOCK_NAME));
+  return localIpcSocketPath(join(assertValidPgliteDatabasePathForConfig(dataDir), SOCK_NAME));
 }
 
 // -- Engine-uniform paths (#4245, TODOS "engine-uniform IPC listener") --
@@ -402,7 +424,6 @@ function hash12(value: string): string {
 
 /** Minimal config slice the engine-uniform path resolvers key on (loadConfig's shape). */
 export interface IpcPathConfig {
-  /** `rust` keys like PGLite: one store directory, sockets inside it (rust-engine/owner-ipc/). */
   engine?: 'postgres' | 'pglite' | 'rust';
   database_path?: string;
   database_url?: string;
@@ -520,10 +541,21 @@ export function hookBudgetsForConfig(
   };
 }
 
+function validLocalIpcDataDir(cfg: IpcPathConfig): string | null {
+  if (typeof cfg.database_path !== 'string') return null;
+  const trimmed = cfg.database_path.trim();
+  if (!trimmed) return null;
+  if (inspectPgliteDatabasePath(trimmed) !== null) return null;
+  return trimmed;
+}
+
 export function resolveSocketPathForConfig(cfg: IpcPathConfig | null | undefined, kind: 'resolve' | 'persistence' | 'read' = 'resolve', sourceId?: string): string | null {
   if (!cfg) return null;
-  if ((cfg.engine === 'pglite' || cfg.engine === 'rust') && cfg.database_path) return kind === 'read' ? null : localIpcSocketPath(join(cfg.database_path, `.gbrain-${kind}.sock`));
-  if (cfg.engine === 'postgres' && cfg.database_url) {
+  if (cfg.engine === 'pglite') {
+    const dir = validLocalIpcDataDir(cfg);
+    return dir && kind !== 'read' ? localIpcSocketPath(join(dir, `.gbrain-${kind}.sock`)) : null;
+  }
+  if (cfg.engine === 'postgres' && typeof cfg.database_url === 'string' && cfg.database_url) {
     const sourceKey = kind !== 'persistence' && sourceId ? `-${hash12(sourceId)}` : '';
     return localIpcSocketPath(join(ipcRunDir(), `${kind}-${hash12(cfg.database_url)}${sourceKey}.sock`));
   }
@@ -555,8 +587,11 @@ export async function hookResolveSocketForConfig(cfg: IpcPathConfig | null | und
  */
 export function ipcSecretPathForConfig(cfg: IpcPathConfig | null | undefined): string | null {
   if (!cfg) return null;
-  if (cfg.engine === 'pglite' && cfg.database_path) return ipcSecretPath(cfg.database_path);
-  if (cfg.engine === 'postgres' && cfg.database_url) {
+  if (cfg.engine === 'pglite') {
+    const dir = validLocalIpcDataDir(cfg);
+    return dir ? ipcSecretPath(dir) : null;
+  }
+  if (cfg.engine === 'postgres' && typeof cfg.database_url === 'string' && cfg.database_url) {
     return join(ipcRunDir(), `secret-${hash12(cfg.database_url)}`);
   }
   return null;
@@ -600,7 +635,7 @@ export function ipcSecretPath(dataDir: string): string {
  * "turn_context disabled", never as "skip auth").
  */
 export function ensureIpcSecret(dataDir: string): string {
-  return ensureIpcSecretAtPath(ipcSecretPath(dataDir));
+  return ensureIpcSecretAtPath(ipcSecretPath(assertValidPgliteDatabasePathForConfig(dataDir)));
 }
 
 /** Path-keyed body shared by the data-dir and config-keyed secret provisioners. */
@@ -621,8 +656,9 @@ function ensureIpcSecretAtPath(p: string): string {
 
 /** Client-side: read the shared secret; null when absent (no server has created it). */
 export function readIpcSecret(dataDir: string): string | null {
+  if (typeof dataDir !== 'string' || inspectPgliteDatabasePath(dataDir) !== null) return null;
   try {
-    const s = readFileSync(ipcSecretPath(dataDir), 'utf8').trim();
+    const s = readFileSync(ipcSecretPath(dataDir.trim()), 'utf8').trim();
     return s || null;
   } catch {
     return null;
@@ -908,13 +944,16 @@ function roundTrip(
       try { sock.destroy(); } catch { /* noop */ }
       resolve(v);
     };
-    const sock = net.createConnection(socketPath);
-    sock.setTimeout(timeoutMs);
-    sock.on('connect', () => {
-      sock.write(requestLine + '\n');
+    const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 1;
+    const sock = new net.Socket();
+    sock.setTimeout(ms);
+    sock.setEncoding('utf8');
+    sock.once('connect', () => {
+      if (settled) return;
+      try { sock.write(requestLine + '\n'); } catch { finish(IPC_UNAVAILABLE); }
     });
     sock.on('data', (chunk) => {
-      buf += chunk.toString('utf8');
+      buf += chunk;
       if (buf.length > MAX_MSG_BYTES) return finish(IPC_UNAVAILABLE);
       const nl = buf.indexOf('\n');
       if (nl < 0) return;
@@ -929,6 +968,7 @@ function roundTrip(
     sock.on('timeout', () => finish(IPC_UNAVAILABLE));
     sock.on('error', () => finish(IPC_UNAVAILABLE));
     sock.on('close', () => finish(IPC_UNAVAILABLE));
+    try { sock.connect(socketPath); } catch { finish(IPC_UNAVAILABLE); }
   });
 }
 
@@ -1186,7 +1226,8 @@ async function handleContextPack(
   }
   let budgetTimer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const serverBudgetMs = opts.contextPackBudgetMs ?? CONTEXT_PACK_SERVER_BUDGET_MS;
+    const baseBudgetMs = opts.contextPackBudgetMs ?? CONTEXT_PACK_SERVER_BUDGET_MS;
+    const serverBudgetMs = req.coreOnly === true ? Math.max(baseBudgetMs, CORE_ONLY_SERVER_BUDGET_MS) : baseBudgetMs;
     const budget = new Promise<'__budget__'>((r) => {
       budgetTimer = setTimeout(() => r('__budget__'), serverBudgetMs + 200);
       budgetTimer.unref?.();

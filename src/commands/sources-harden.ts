@@ -4,7 +4,7 @@
  *   gbrain sources harden   <id|--all> [--pat-file <p>] [--branch <b>]
  *                                      [--no-cron] [--no-verify] [--dry-run] [--json]
  *   gbrain sources pull     <id> | --path <dir> [--branch <b>]
- *   gbrain sources unharden <id>
+ *   gbrain sources unharden <id> [--dry-run] [--json]
  *
  * `harden`/`unharden` write executables, an OS cron, and a credential helper on
  * the host → CLI-only (never MCP). `pull --path` is DB-free (the cron's entry):
@@ -18,13 +18,15 @@ import {
   type DurabilityReport,
 } from '../core/brain-repo-durability.ts';
 import { divergenceSafePull, detectDefaultBranch, isInsideGitRepo, pullStrategyOf, type PullStrategy } from '../core/git-remote.ts';
-import { parseSourceConfig } from '../core/sources-load.ts';
+import { loadAllSources, parseSourceConfig } from '../core/sources-load.ts';
+import { formatBackup, type BackupStillOn } from '../core/backup-still-on.ts';
 import { setCliExitVerdict } from '../core/cli-force-exit.ts';
 import { invalidateBackupStatus } from '../core/backup/status-file.ts';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { FAILED_EXIT_CODE } from '../core/exit-codes.ts';
 import { opError, type OperationError } from '../core/ops/contract.ts';
+import { firstPositionalArg, hasExplicitDryRunOrPreviewFlag } from './dry-run-args.ts';
 
 interface SourceRow { id: string; local_path: string | null; config: unknown; }
 
@@ -73,11 +75,10 @@ async function loadSourceRows(engine: BrainEngine, id: string | undefined, all: 
 
 export async function runHarden(engine: BrainEngine, args: string[]): Promise<void> {
   const all = args.includes('--all');
-  const id = all ? undefined : args.find(a => !a.startsWith('--')
-    && a !== flagVal(args, '--pat-file') && a !== flagVal(args, '--branch'));
+  const id = all ? undefined : firstPositionalArg(args, new Set(['--pat-file', '--branch']));
   if (!all && !id) throw hardenUsageError();
   const json = args.includes('--json');
-  const dryRun = args.includes('--dry-run');
+  const dryRun = hasExplicitDryRunOrPreviewFlag(args);
   const installCron = !args.includes('--no-cron');
   const verify = !args.includes('--no-verify');
   const branch = flagVal(args, '--branch');
@@ -123,7 +124,7 @@ export async function runHarden(engine: BrainEngine, args: string[]): Promise<vo
 
   // Fix-path invalidation: hardening changes the backup-coverage answer for
   // every touched repo — drop the cached verdict so the next check re-probes.
-  if (reports.length > 0) invalidateBackupStatus();
+  if (!dryRun && reports.length > 0) invalidateBackupStatus();
 
   // Non-zero exit if any source needs attention, so cron/automation notices.
   // Route through setCliExitVerdict — a raw process.exitCode write is zeroed by
@@ -147,6 +148,7 @@ function renderReport(r: DurabilityReport): void {
 // ── pull (DB-free when --path is given) ─────────────────────────────────────
 
 export async function runPull(engine: BrainEngine | null, args: string[]): Promise<void> {
+  const dryRun = hasExplicitDryRunOrPreviewFlag(args);
   const path = flagVal(args, '--path');
   const branchFlag = flagVal(args, '--branch');
 
@@ -155,7 +157,7 @@ export async function runPull(engine: BrainEngine | null, args: string[]): Promi
   if (path) {
     repoPath = path;
   } else {
-    const id = args.find(a => !a.startsWith('--') && a !== branchFlag);
+    const id = firstPositionalArg(args, new Set(['--path', '--branch']));
     if (!engine || !id) {
       console.error('Usage: gbrain sources pull <id> | --path <dir> [--branch <b>]');
       process.exit(2);
@@ -174,12 +176,17 @@ export async function runPull(engine: BrainEngine | null, args: string[]): Promi
     process.exit(1);
   }
   const branch = branchFlag || detectDefaultBranch(repoPath);
+  if (dryRun) {
+    console.log(`Would pull ${repoPath} (${branch}, strategy ${pullStrategy}). (dry-run; no side effects)`);
+    return;
+  }
   const outcome = divergenceSafePull(repoPath, branch, { strategy: pullStrategy });
   switch (outcome.status) {
     case 'up_to_date': console.log(`up to date (${branch})`); break;
     case 'advanced': console.log(`advanced ${outcome.from.slice(0, 7)}→${outcome.to.slice(0, 7)} (${branch})`); break;
     case 'skipped_dirty': console.log(`skipped — working tree dirty (${branch})`); break;
     case 'skipped_busy': console.log(`skipped — another writer holds the commit lock (${branch})`); break;
+    case 'blocked':
     case 'conflict_aborted':
       console.error(`[gbrain] ${outcome.detail}`);
       process.exit(FAILED_EXIT_CODE);
@@ -189,9 +196,13 @@ export async function runPull(engine: BrainEngine | null, args: string[]): Promi
 // ── unharden ────────────────────────────────────────────────────────────────
 
 export async function runUnharden(engine: BrainEngine, args: string[]): Promise<void> {
-  const id = args.find(a => !a.startsWith('--'));
+  const json = args.includes('--json');
+  const say = (line: string) => (json ? console.error(line) : console.log(line));
+  let backup: BackupStillOn | null = null;
+  const dryRun = hasExplicitDryRunOrPreviewFlag(args);
+  const id = firstPositionalArg(args);
   if (!id) {
-    console.error('Usage: gbrain sources unharden <id>');
+    console.error('Usage: gbrain sources unharden <id> [--dry-run] [--json]');
     process.exit(2);
   }
   const rows = await engine.executeRaw<SourceRow>(`SELECT id, local_path, config FROM sources WHERE id = $1`, [id]);
@@ -202,10 +213,16 @@ export async function runUnharden(engine: BrainEngine, args: string[]): Promise<
   const steps = await unhardenBrainRepo({
     repoPath: rows[0].local_path ?? '',
     sourceId: rows[0].id,
+    dryRun,
+    knownSources: await loadAllSources(engine, { includeArchived: true }),
+    onBackup: (b) => { backup = b; },
     logger: (l) => console.error(l),
   });
+  if (backup) say(formatBackup(backup));
   for (const s of steps) {
     const mark = s.status === 'fixed' ? '+' : '·';
-    console.log(`  ${mark} ${s.step}: ${s.detail}`);
+    say(`  ${mark} ${s.step}: ${s.detail}`);
   }
+  if (dryRun) say('(dry-run; no side effects)');
+  if (json) console.log(JSON.stringify({ source_id: id, dry_run: dryRun, steps, backup_still_on: backup }, null, 2));
 }

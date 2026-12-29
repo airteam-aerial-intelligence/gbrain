@@ -45,7 +45,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { priceChatUsage, uncachedTokens, type CacheWriteTtl } from '../budget/chat-pricing.ts';
 import { overrideFor, type PricingOverrides } from '../budget/reservation-cost.ts';
-import { embeddedEngineInScope } from '../engine-scope.ts';
+import { currentEngineScope, embeddedEngineInScope } from '../engine-scope.ts';
+import { isReadOnlyEngine } from '../read-only-state.ts';
 import { engineKey } from '../engine-key.ts';
 import { installUsageObservability } from './usage-observability.ts';
 
@@ -153,6 +154,7 @@ const _engineSinks = new WeakMap<object, ChatUsageSink>();
  * another's database.
  */
 function sinkInScope(): ChatUsageSink | null {
+  if (isReadOnlyEngine(currentEngineScope())) return null;
   const scoped = embeddedEngineInScope();
   if (scoped) return _engineSinks.get(engineKey(scoped)) ?? null;
   return _sinks.at(-1)?.sink ?? null;
@@ -349,6 +351,7 @@ export function makeEngineChatUsageSink(engine: {
           r.error_class ?? null,
         ],
       );
+      // capability-refusal-ok: only a missing column falls back; every other error is rethrown
     } catch (err) {
       // A brain whose schema bootstrap has not added the attribution columns
       // yet (older binary initialized it, no initSchema since): fall back once

@@ -9,13 +9,14 @@
  * helpers, and the PURE policy functions from skillpack/nag-state.ts only.
  * Compute lives in backup/coverage.ts (engine-side).
  *
- * Two machine-owned files under the gbrain home (atomic tmp+rename, 0600,
+ * Three machine-owned files under the gbrain home (atomic tmp+rename, 0600,
  * fail-open on corrupt — a broken state file must never break a session):
  *
  *   backup-status.json    the cached BackupStatus verdict. Written ONLY by a
  *                         successful probed compute (coverage.ts); deleted by
  *                         invalidateBackupStatus() on fix paths (bootstrap
  *                         repo / sources harden / sources push success).
+ *   full-backup.json      the last full archive (recordFullBackup).
  *   backup-nag-state.json bounded-nag state. OWN schema (gbrain-backup-nag-v1)
  *                         — NOT skillpack's: loadNagState() reconstructs only
  *                         {schema_version, entries} on load, so the dampener /
@@ -37,7 +38,7 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import { gbrainPath, loadConfigFileOnly } from '../config.ts';
 import {
@@ -346,6 +347,24 @@ export function invalidateBackupStatus(): void {
   } catch {}
 }
 
+/** The newest archive `gbrain backup create` wrote for this home's brain. */
+export interface FullBackupRecord { brain_id: string; created_at: string; archive: string }
+
+/** Records a published archive and drops the cached verdict, like the other fix paths. Best-effort: the archive is complete without it. */
+export function recordFullBackup(root: string, record: FullBackupRecord): void {
+  try { atomicWriteJson(join(root, '.gbrain', 'full-backup.json'), record); } catch {}
+  invalidateBackupStatus();
+}
+
+/** The recorded archive while it is within the check interval, else null. */
+export function recentFullBackup(now: number): FullBackupRecord | null {
+  try {
+    const record = JSON.parse(readFileSync(gbrainPath('full-backup.json'), 'utf-8')) as FullBackupRecord;
+    const age = now - Date.parse(record.created_at);
+    return typeof record.brain_id === 'string' && typeof record.archive === 'string' && age >= 0 && age <= backupIntervalMs() ? record : null;
+  } catch { return null; } // silent-read-ok: without a readable record nothing shows that a full backup was taken, so the check keeps warning
+}
+
 /**
  * Absent cache counts as stale (cold start computes on the first trigger).
  * A checked_at more than 24h in the FUTURE is stale/invalid (clock skew).
@@ -619,25 +638,27 @@ export function maybeEmitBackupNag(
   command: string | undefined,
   opts: { quiet?: boolean } = {},
   write: (line: string) => void = (line) => process.stderr.write(line),
-): void {
+): boolean {
   try {
-    if (process.env.NODE_ENV === 'test' && process.env.GBRAIN_FORCE_BACKUP_NAG !== '1') return;
-    if (process.env.GBRAIN_SKIP_STARTUP_HOOKS) return;
-    if (opts.quiet) return;
-    if (!command || BACKUP_CLI_NAG_SKIP.has(command)) return;
-    if (backupCheckDisabled()) return;
+    if (process.env.NODE_ENV === 'test' && process.env.GBRAIN_FORCE_BACKUP_NAG !== '1') return false;
+    if (process.env.GBRAIN_SKIP_STARTUP_HOOKS) return false;
+    if (opts.quiet) return false;
+    if (!command || BACKUP_CLI_NAG_SKIP.has(command)) return false;
+    if (backupCheckDisabled()) return false;
     const s = loadBackupStatus();
-    if (!s || s.overall !== 'warn') return;
+    if (!s || s.overall !== 'warn') return false;
     const gate = backupNagGate('cli', s);
-    if (!gate.show) return;
+    if (!gate.show) return false;
     const text = backupNoticeText(s, 'human');
-    if (!text) return;
+    if (!text) return false;
     if (!process.stderr.isTTY) {
       write(`BACKUP_LOCAL_ONLY ${s.totals.no_remote}\n`);
     }
     write(`gbrain backup check: ${text}\n`);
     gate.record();
+    return true;
   } catch {
     // Never break a CLI invocation over a notice.
+    return false;
   }
 }

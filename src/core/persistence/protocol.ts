@@ -49,12 +49,13 @@ export async function declarePersistenceProtocol(tx: DeclaringEngine): Promise<v
  * same transaction engine are free.
  */
 /**
- * Returns the brain id read under that lock (null when the row is missing). `idleInTransaction` also sets a
+ * Returns the brain id read under that lock (null when the row is missing). JIT is off: Postgres prices the
+ * checks a write makes high enough to compile them, which on a large brain took seconds of the five a statement has, for no row. `idleInTransaction` also sets a
  * transaction-local idle bound in the same statement, first (a publication's, publication-deadline.ts).
  */
 export async function declareDurablePersistence(tx: SqlEngine, lockTimeout = '1s', statementTimeout = '5s', idleInTransaction?: string): Promise<string | null> {
   const idle = idleInTransaction === undefined ? '' : "set_config('idle_in_transaction_session_timeout',$3,true),";
-  const [row] = await tx.executeRaw<{ brain: string | null }>(`SELECT ${idle}set_config('gbrain.persistence_protocol','2',true),set_config('synchronous_commit','on',true),
+  const [row] = await tx.executeRaw<{ brain: string | null }>(`SELECT ${idle}set_config('gbrain.persistence_protocol','2',true),set_config('synchronous_commit','on',true),set_config('jit','off',true),
     set_config('lock_timeout',$1,true),set_config('statement_timeout',$2,true),${BRAIN_SHARE}`,
     idleInTransaction === undefined ? [lockTimeout, statementTimeout] : [lockTimeout, statementTimeout, idleInTransaction]);
   if ((tx as { _pageTransaction?: boolean })._pageTransaction === true) declared.add(tx);
@@ -78,6 +79,8 @@ export const PERSISTENCE_PROTOCOL_PREDICATE = "set_config('gbrain.persistence_pr
 
 /** #10357: a consumer that executes multi-file skill_bundle Git effects; older protocol-2 workers would treat them as single-file effects or drop Git durability. */
 export const SKILL_BUNDLE_GIT_CAPABILITY = 'skill_bundle_git_1';
+/** #12022: a consumer that commits a v2 Git effect's deleted_target before walking rewritten derived target pages. */
+export const DERIVED_PURGE_GIT_CAPABILITY = 'derived_purge_git_1';
 export function isSkillGitOperation(operation: string): operation is 'put_skill_git' | 'delete_skill_git' {
   return operation === 'put_skill_git' || operation === 'delete_skill_git';
 }

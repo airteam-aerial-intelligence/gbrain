@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { realpathSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pipelined } from '../page-state/transactions.ts';
 import type { BrainEngine } from '../engine.ts';
@@ -16,16 +16,18 @@ import { repairWedgedReservation, resolveCoordinationLock } from './coordination
 import type { SqlEngine, WriteRequest } from './model.ts';
 import { acquireNativeLock, tryAcquireNativeLock, type NativeLockHandle } from './native-lock.ts';
 import { acquireShared, deferToLease, exclusiveAcquired, foreignWaiterAhead, joinLease, noteWaiting, yieldLease } from './worktree-lease.ts';
-import { managedFilesystemDatastorePath, refreshManagedFilesystemRoots } from './filesystem-guard.ts';
+import { managedFilesystemDatastorePath, refreshManagedFilesystemRoots, withFilesystemPublication } from './filesystem-guard.ts';
 import { assertPhysicalRoot, claimPhysicalRoot, preparePhysicalRootTransfer, readPhysicalRootReservation, restampPhysicalRoot } from './physical-root.ts';
-import { assertPhysicalRootReservation, isNewDeviceDirectoryMessage, readPhysicalRootStamp, relocatedRootTransferFix } from './physical-root-record.ts';
+import { assertPhysicalRootReservation, lostReservationStamp, physicalRootDirectoryChangedError, readPhysicalRootStamp, takenOverElsewhere } from './physical-root-record.ts';
 import { checkoutGitMetadata, nativeFilesystemPath } from './root-registry.ts';
 import { assertWriterAdminState } from './admin-intent.ts';
 import { readGraduationRow } from './graduation-schema.ts';
 import { checkoutGitMissingError, ownerMarkerMissingError, ownershipReservationMissingError } from './owner-marker.ts';
 import { hardenedGitSync } from '../hardened-git.ts';
 import { assertWriterAdminUnlocked } from './admin-lock.ts';
-import { inspectPhysicalRootRecovery, repairPhysicalRoot, type PhysicalRootRecovery } from './physical-root-recovery.ts';
+import { recordClaimOrigin, savesClaimFolders } from './claim-origins.ts';
+import { LockUnavailableError } from '../db-lock.ts';
+import { applyLocalCheckoutRebind, inspectLivePhysicalRootForRebind, inspectPhysicalRootRecovery, repairPhysicalRoot, type PhysicalRootRecovery } from './physical-root-recovery.ts';
 import type { ContentReceiptRebind } from '../shared-skills/receipt-root.ts';
 import type { RawSqlEngine } from './model.ts';
 import { readWedgedPhysicalRootReservation } from './physical-root-record.ts';
@@ -87,14 +89,14 @@ export async function persistenceEnabledForHealth(engine: BrainEngine): Promise<
   return await managedPersistenceEnabled(engine) || await graduationVerifyInheritsPersistence(engine);
 }
 /**
- * The source's binding as this host sees it (`BrainEngine.getWorktreeBinding`); null when the source has none. An engine
- * that carries the typed member answers it (a Rust brain does); an `executeRaw`-only handle runs the same statement.
+ * The source's binding as this host sees it (`BrainEngine.getWorktreeBinding`); null when the source has none. An
+ * engine that carries the typed member answers it; an `executeRaw`-only handle runs the same statement.
  */
-export async function getWorktreeBinding(engine: SqlEngine | (SqlEngine & Pick<BrainEngine, 'getWorktreeBinding'>), sourceId: string, hostId: string | null = hostIdFor(engine)): Promise<WorktreeBinding | null> {
+export async function getWorktreeBinding(engine: RawSqlEngine | (RawSqlEngine & Pick<BrainEngine, 'getWorktreeBinding'>), sourceId: string, hostId: string | null = hostIdFor(engine)): Promise<WorktreeBinding | null> {
   if ('getWorktreeBinding' in engine && typeof engine.getWorktreeBinding === 'function') return engine.getWorktreeBinding(sourceId, hostId);
   return getWorktreeBindingRaw(engine, sourceId, hostId);
 }
-/** `automatic` is only the ordinary first-write claim; the writer admin lock never blocks it. */
+/** `automatic` is only the ordinary first-write claim; the writer admin lock never blocks it, and classic sync runs under it (#13375). */
 export async function claimWorktree(engine: BrainEngine, sourceId: string, path: string, hostId = hostIdFor(engine), expectedAdminState?: string,
   options: { automatic?: boolean } = {}): Promise<WorktreeBinding> {
   if(await managedPersistenceEnabled(engine)) {
@@ -131,7 +133,7 @@ export async function claimWorktree(engine: BrainEngine, sourceId: string, path:
     `Another gbrain process holds the coordination lock for this checkout, so source ${sourceId} was not claimed. Check writer status and run the claim again once that process has finished.`,
     { fix: writerStatusFix(sourceId) });
   await probe.release();
-  await claimWorktreeBinding(engine, async (store, tx) => {
+  const claim = () => claimWorktreeBinding(engine, async (store, tx) => {
     await store.assertAdminState(expectedAdminState);
     if (!options.automatic) await store.assertAdminUnlocked();
     const source = await store.lockSource(sourceId);
@@ -146,6 +148,7 @@ export async function claimWorktree(engine: BrainEngine, sourceId: string, path:
         throw new OperationError('writer_transfer_required', 'This source already has an owner or a different binding.', 'Use a verified source writer transfer.');
       }
       assertPhysicalRoot(current.local_path ?? root, { worktreeId: current.worktree_id, coordinationPath: current.coordination_path });
+      if (!options.automatic) await recordClaimOrigin(tx, source.incarnation, 'person');
       await refreshManagedFilesystemRoots(tx, managedFilesystemDatastorePath(engine));
       return;
     }
@@ -164,9 +167,31 @@ export async function claimWorktree(engine: BrainEngine, sourceId: string, path:
     }
     await store.insertSourceBinding({ sourceId, incarnation: source.incarnation, worktreeId: id,
       relativePath: relative(nativeFilesystemPath(root), nativeFilesystemPath(sourceRoot)).split(sep).join('/') });
+    await recordClaimOrigin(tx, source.incarnation, options.automatic ? 'save' : 'person');
     await refreshManagedFilesystemRoots(tx, managedFilesystemDatastorePath(engine));
   });
+  if (options.automatic && savesClaimFolders(engine) && !existingBinding) await withoutRunningSync(engine, sourceId, root, claim);
+  else await claim();
+  await refreshManagedFilesystemRoots(engine, managedFilesystemDatastorePath(engine)).catch(() => {});
   return (await getWorktreeBinding(engine, sourceId, hostId))!;
+}
+/** How long a first claim waits for a sync that is running in the folder. */
+const FIRST_CLAIM_WAIT_MS = 10_000;
+/**
+ * #13375: a sync that started before the folder was claimed holds no writer lock on it, so a save right after the claim
+ * would publish into the running sync. The first claim is therefore made under the filesystem lock such a sync holds.
+ */
+async function withoutRunningSync(engine: BrainEngine, sourceId: string, root: string, claim: () => Promise<void>): Promise<void> {
+  const { withSourceFilesystemLock } = await import('../minions/source-filesystem.ts');
+  let entered = false;
+  try {
+    await withFilesystemPublication([root], () => withSourceFilesystemLock(engine, root, () => { entered = true; return claim(); }, { waitMs: FIRST_CLAIM_WAIT_MS }));
+  } catch (error) {
+    if (entered || !(error instanceof LockUnavailableError)) throw error;
+    throw opError('writer_lock_unavailable', 'A sync is running in this folder, so nothing was saved.',
+      `Source ${sourceId} is being synced and this would be the first save into its folder. Send the same request again once the sync has finished; writer status shows the source.`,
+      { fix: writerStatusFix(sourceId) });
+  }
 }
 /**
  * With an engine, a device-only physical-root change (#5604) is re-stamped under
@@ -217,6 +242,33 @@ export async function acquireWorktreeShared(binding: WorktreeBinding, engine: Br
 export function joinWorktreeLease(binding: WorktreeBinding): NativeLockHandle | null {
   return binding.local_path && binding.coordination_path ? joinLease(binding.coordination_path) : null;
 }
+/** Another folder was taken over since. The binding may be older than a takeover this process made itself, so a mismatch is read again. */
+async function assertNotReplaced(binding: WorktreeBinding, engine: BrainEngine | undefined): Promise<void> {
+  if (takenOverElsewhere(binding) && (!engine || takenOverElsewhere(await getWorktreeBinding(engine, binding.source_id, hostIdFor(engine)) ?? binding))) throw physicalRootDirectoryChangedError(binding.source_id, binding.local_path!);
+}
+/**
+ * Writes the reservation beside the checkout again when only it is gone: a container whose persistent disk is mounted at
+ * the checkout itself loses the folder around it at every deploy. The caller holds the outside-root native lock. It takes
+ * what the self-transfer asks for: the stamp names this brain, worktree and exact directory (inode and birth time), the
+ * database says that this host owns it here, no transfer is prepared, and Git still holds what sync imported last and the
+ * newest commit GBrain made itself: a disk set back to an older snapshot keeps its inode and birth time. The stamp's
+ * `adoption` goes back with it, so a folder that another one replaced stays refused (`takenOverElsewhere`).
+ */
+async function restoreLostReservation(engine: BrainEngine, binding: WorktreeBinding, hostId: string): Promise<boolean> {
+  const root = binding.local_path!, stamp = lostReservationStamp(root, { worktreeId: binding.worktree_id });
+  if (!stamp || stamp.birth === '0') return false;
+  const owned = await writerAdminTransaction(engine, async (store, tx) => {
+    const owner = await store.lockWorktree(binding.worktree_id), bound = await getWorktreeBinding(tx, binding.source_id, hostId);
+    if (owner?.owner_host_id !== hostId || owner.state === 'draining' || bound?.worktree_id !== binding.worktree_id
+      || bound.local_path !== root || bound.coordination_path !== binding.coordination_path || await store.brainId() !== stamp.brainId) return null;
+    return [...await store.syncedSources(binding.worktree_id), ...await store.newestOwnCommits(binding.worktree_id)];
+  });
+  if (!owned || owned.some(held => sourceHistory(root, held.path, held.commit) !== 'held')) return false;
+  try { applyLocalCheckoutRebind(inspectLivePhysicalRootForRebind(root, { brainId: stamp.brainId, worktreeId: binding.worktree_id, hostId, coordinationPath: binding.coordination_path! })); }
+  catch (error) { if (error instanceof OperationError) return false; throw error; }
+  process.stderr.write(`[persistence] the ownership reservation beside ${root} was gone; the folder is the same one, so it was written again.\n`);
+  return true;
+}
 /**
  * `identity: 'reservation'` (#5914) is for a caller that publishes nothing (the
  * pre-activation release): the native lock plus the reservation's worktree id
@@ -233,25 +285,25 @@ async function lockWorktree(binding: WorktreeBinding, waitMs: number, signal: Ab
     try { assertPhysicalRootReservation(binding.local_path, identity); return lock; }
     catch (error) { await lock.release(); throw error; }
   }
-  try { assertPhysicalRoot(binding.local_path, identity); return lock; }
-  catch (error) {
+  try {
+    try { assertPhysicalRoot(binding.local_path, identity); }
+    catch (error) {
+      if (!engine || !(error instanceof OperationError) || error.detail !== 'ownership_reservation_missing' || !await restoreLostReservation(engine, binding, hostIdFor(engine))) throw error;
+    }
+    await assertNotReplaced(binding, engine);
+    return lock;
+  } catch (error) {
     try {
       if (error instanceof OperationError && error.code === 'owner_marker_missing') throw ownerMarkerMissingError(binding.source_id, { root: binding.local_path, epoch: String(binding.owner_epoch) });
       if (error instanceof OperationError && error.detail === 'ownership_reservation_missing') throw ownershipReservationMissingError(binding.source_id, { root: binding.local_path, epoch: String(binding.owner_epoch) });
-      if (error instanceof OperationError && error.detail === 'physical_root_directory_changed') {
-        // #6501: a directory recreated (or drifted beyond tolerance) at its recorded path; fill the #5914 exit for this source.
-        error.suggestion = `The directory at ${binding.local_path} is not the one this owner stamped (${isNewDeviceDirectoryMessage(error.message)
-          ? 'a new directory on another filesystem device; owner token, brain, worktree and root match'
-          : 'inode or birth time changed; owner token, brain, worktree, root and device match'}). `
-          + `If this checkout was restored or recreated at its recorded path, on the brain host run gbrain sources writer status ${binding.source_id} and note admin_state, `
-          + `then gbrain sources writer transfer prepare ${binding.source_id} --self-transfer --confirm-relocated-root --admin-intent writer_transfer_prepare --expected-state <admin_state>, `
-          + `then gbrain sources writer transfer accept ${binding.source_id} --path ${binding.local_path} --expected-epoch ${binding.owner_epoch} --manifest <manifest digest printed by prepare> `
-          + `--self-transfer --confirm-relocated-root --admin-intent writer_transfer_accept --expected-state <admin_state from a fresh status>. Retry the original write with the same request_id afterwards; never remove the ownership markers.`;
-        error.fix = relocatedRootTransferFix(binding.source_id, { root: binding.local_path, epoch: String(binding.owner_epoch) });
-        throw error;
+      if (error instanceof OperationError && error.code === 'recovery_required' && (error.detail === undefined || error.detail === 'physical_root_directory_changed') && existsSync(binding.local_path)) {
+        const adoption = engine ? await (await import('./checkout-copy.ts')).adoptCheckoutInPlace(engine, binding, hostIdFor(engine)) : 'unproven';
+        if (adoption === 'adopted') { assertPhysicalRoot(binding.local_path, identity); return lock; }
+        if (error.detail === undefined && (adoption === 'not_a_copy' || !engine)) throw error;
+        throw physicalRootDirectoryChangedError(binding.source_id, binding.local_path);
       }
       if (!(error instanceof OperationError) || error.detail !== 'physical_root_device_changed') throw error;
-      if (engine && await restampPhysicalRoot(engine, binding, hostIdFor(engine))) { assertPhysicalRoot(binding.local_path, identity); return lock; }
+      if (engine && await restampPhysicalRoot(engine, binding, hostIdFor(engine))) { assertPhysicalRoot(binding.local_path, identity); await assertNotReplaced(binding, engine); return lock; }
       const why = !engine ? 'this caller cannot verify database ownership'
         : readPhysicalRootStamp(binding.local_path)?.birth === '0' ? 'this filesystem reports no birth time'
           : 'database ownership of this checkout did not verify';
@@ -298,6 +350,7 @@ export async function guardOwnership(tx: SqlEngine, row: WriteRequest, hostId: s
       `Source ${row.source_id}'s owner, epoch or topology changed after request ${row.request_id} was accepted, so this host did not publish it. Inspect the owner and the request's receipt (on the channel that submitted it) before resubmitting anything.`,
       { fix: writerStatusFix(row.source_id) });
   }
+  if (takenOverElsewhere(binding)) throw physicalRootDirectoryChangedError(row.source_id, binding.local_path!);
   return binding;
 }
 export async function activateManagedPersistence(engine: BrainEngine, opts: { confirmQuiesced?: boolean } = {}): Promise<void> {
@@ -473,7 +526,7 @@ export async function acceptWriterTransfer(engine: BrainEngine, sourceId: string
       } catch { probeFailure = 'git_unavailable'; }
       probed = true;
     }
-    return await writerAdminTransaction(engine, async (store, tx) => {
+    const accepted = await writerAdminTransaction(engine, async (store, tx) => {
       await store.assertAdminState(expectedAdminState);
       await store.assertAdminUnlocked();
       const owner = await store.lockWorktree(binding.worktree_id);
@@ -504,5 +557,7 @@ export async function acceptWriterTransfer(engine: BrainEngine, sourceId: string
       await refreshManagedFilesystemRoots(tx, managedFilesystemDatastorePath(engine));
       return { content_receipts: contentReceipts, ...(from === 'enabled' && probeFailure ? { durability_probe_failure: probeFailure } : {}) };
     });
+    if (!opts.dryRun) await refreshManagedFilesystemRoots(engine, managedFilesystemDatastorePath(engine)).catch(() => {});
+    return accepted;
   } finally { await lock.release(); }
 }

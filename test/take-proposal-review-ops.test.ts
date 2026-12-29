@@ -57,7 +57,8 @@ describe('take-proposal review over MCP', () => {
     return Number(row!.id);
   }
   const row = async (id: number) => (await engine.executeRaw<Record<string, any>>(
-    'SELECT status, acted_by, acted_via, decision_reason, promoted_row_num FROM take_proposals WHERE id = $1', [id]))[0]!;
+    // Through the row: a refused call leaves the review columns uncreated.
+    "SELECT status, acted_by, to_jsonb(tp)->>'acted_via' AS acted_via, to_jsonb(tp)->>'decision_reason' AS decision_reason, promoted_row_num FROM take_proposals tp WHERE id = $1", [id]))[0]!;
   const attributed = async (slug: string) => await operationsByName.get_write_attribution.handler({
     engine, sourceId: 'default', remote: false, config: CONFIG, logger: { info() {}, warn() {}, error() {} },
   } as unknown as OperationContext, { slug, versions: true }) as Record<string, any>;

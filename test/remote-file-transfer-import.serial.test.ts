@@ -56,7 +56,7 @@ async function upload(filename: string, extra: Record<string, unknown>) {
 }
 
 describe('file_upload_commit import: true', () => {
-  test('an uploaded image becomes an image page at its storage path, linked to its page, its files row pointing at the stored object', async () => {
+  test('an uploaded image becomes an image page at its storage path, linked to its page, its files row staying with the page it was attached to', async () => {
     const commit = await upload('Whiteboard.png', { page_slug: 'meetings/2026-01-15' });
     expect(commit.isError).toBe(false);
     expect(commit.body).toMatchObject({ status: 'uploaded', storage_path: 'meetings/2026-01-15/Whiteboard.png' });
@@ -64,8 +64,10 @@ describe('file_upload_commit import: true', () => {
 
     const page = await engine.getPage('meetings/2026-01-15/whiteboard.png', { sourceId: 'default' });
     expect(page?.type).toBe('image');
+    // The stored file belongs to the page it was uploaded to; importing it does not take it away.
+    const meeting = await engine.getPage('meetings/2026-01-15', { sourceId: 'default' });
     const [file] = await engine.executeRaw<{ page_id: number; metadata: Record<string, unknown> }>(`SELECT page_id, metadata FROM files WHERE storage_path = 'meetings/2026-01-15/Whiteboard.png'`);
-    expect(file.page_id).toBe(page!.id);
+    expect(file.page_id).toBe(meeting!.id);
     expect(file.metadata).toMatchObject({ storage: 'local' });
     const links = await engine.getLinks('meetings/2026-01-15/whiteboard.png');
     expect(links.some((l: { to_slug: string; link_type: string }) => l.to_slug === 'meetings/2026-01-15' && l.link_type === 'image_of')).toBe(true);

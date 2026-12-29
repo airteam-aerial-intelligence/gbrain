@@ -23,8 +23,8 @@ const REPO = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '')
 const PROBE = join(REPO, 'test/helpers/cli-side-effect-probe.ts');
 /** Files any run may touch without acting: the agent-contract event log is written by the error/exit seam. */
 const TREE_ALLOW = [/^\.gbrain\/agent-contract\//];
-/** Bookkeeping a brain connection writes (managed-root registration, the behavior-notice baseline): allowed only for cases that connect on purpose. */
-const CONNECT_ALLOW = [/^\.gbrain\/persistence\/managed-roots\//, /^\.gbrain\/notices\/behavior-changes\//];
+/** Bookkeeping a brain connection writes (managed-root registration, the behavior-notice baseline, the record of opened brains): allowed only for cases that connect on purpose. */
+const CONNECT_ALLOW = [/^\.gbrain\/persistence\/managed-roots\//, /^\.gbrain\/notices\/behavior-changes\//, /^\.gbrain\/opened-datastores\//];
 
 export interface GateCase {
   argv: string[];
@@ -44,6 +44,7 @@ export interface GateCase {
 
 /** The usage marker each router prints. */
 const ROUTER_USAGE: Record<string, string> = {
+  episodes: 'Usage: gbrain episodes',
   pages: 'gbrain pages —', cache: 'gbrain cache —', integrity: 'Usage: gbrain integrity', hook: 'Usage: gbrain hook',
   search: 'Usage: gbrain search <modes', 'edge-proposals': 'Usage: gbrain edge-proposals', schema: 'gbrain schema —',
   config: 'Usage: gbrain config', core: 'Usage: gbrain core', loops: 'gbrain loops —',

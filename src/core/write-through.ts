@@ -1,3 +1,4 @@
+import { pageFolderUnder } from './page-folder.ts';
 import { hasSourceFilesystemLock, withSourceFilesystemLock, assertSourceFilesystemActive } from './minions/source-filesystem.ts';
 /**
  * Shared disk write-through for the canonical ingestion path.
@@ -28,7 +29,7 @@ import { atomicStagingPath, atomicWriteFileSync } from './atomic-write.ts';
 import { flushDirectory } from './fs-durable.ts';
 import { isSegmentedPage } from './page-body/page-shape.ts';
 import type { BrainEngine } from './engine.ts';
-import type { StreamedFileContent } from './persistence/large-file.ts';
+import { hashFile, type StreamedFileContent } from './persistence/large-file.ts';
 import { isRelativeFileUri, serializePageToMarkdown, resolvePageFilePath, resolveSourceLocalFilePath } from './markdown.ts';
 import { isForeignAbsolutePath, isHostAbsolutePath, isWriteTargetContained, msysToNativePath } from './path-confine.ts';
 import { readSlugRootMode, resolveSlugRootMode, type SlugRootMode } from './sync-anchor.ts';
@@ -126,6 +127,8 @@ export interface WritePageThroughOpts {
    * (`skipped: 'file_changed'`). Omitted: no preimage check.
    */
   expectedFileBytes?: string | null;
+  /** Streaming preimage SHA-256 hash check for segmented files (null: file must be absent). */
+  expectedFileHash?: string | null;
   /** The caller commits the file itself (#8073: one commit per batch), so the hardened per-file commit is skipped. */
   deferCommit?: boolean;
   /** GST-2468: the exact file to write instead of the page rendered from its row (a label-only write keeps the file's own bytes). Inline pages only. */
@@ -199,7 +202,24 @@ export function recordedPathFromFileUri(sourceUri: string | null | undefined, pa
   if (abs.includes('\0') || !abs.toLowerCase().endsWith('.md')) return null;
   if (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(abs)) abs = abs.slice(1);
   const rel = relative(resolve(pageRoot), resolve(abs));
-  if (!rel || isAbsolute(rel) || rel.split(/[\\/]/).some((segment) => segment === '..')) return null;
+  if (!rel || isAbsolute(rel) || rel.split(/[\\/]/).some((segment) => segment === '..')) {
+    try {
+      // Canonicalize only the parent directory so symlinked roots/ancestors match
+      // while external leaf symlinks targeting files inside pageRoot stay outside.
+      const resolvedAbs = resolve(abs);
+      const canonAbs = join(canonicalFilesystemPath(dirname(resolvedAbs)), basename(resolvedAbs));
+      const canonRel = relative(canonicalFilesystemPath(pageRoot), canonAbs);
+      if (
+        !canonRel
+        || isAbsolute(canonRel)
+        || !canonRel.toLowerCase().endsWith('.md')
+        || canonRel.split(/[\\/]/).some((segment) => segment === '..')
+      ) return null;
+      return canonRel;
+    } catch {
+      return null;
+    }
+  }
   return rel;
 }
 
@@ -253,6 +273,7 @@ export type PageWriteTarget =
       ok: true;
       filePath: string;
       writeRoot: string;
+      scanRoot: string;
       /**
        * `filePath` expressed in the file scanner's `pages.source_path`
        * convention (#774: git-root-relative when the scan root sits inside a
@@ -324,6 +345,18 @@ export async function otherSourceOwning(engine: BrainEngine, sourceId: string, p
     const rel = relative(other, target);
     return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
   })?.id ?? null;
+}
+
+/**
+ * The folder `resolvePageWriteTarget` gives a source without a `local_path` of its own: under `sync.repo_path`. Null when
+ * that is not a folder on this machine, undefined when no such folder is set up or it is another source's tree.
+ */
+export async function fallbackSourceRoot(engine: BrainEngine, sourceId: string): Promise<string | null | undefined> {
+  const repo = await engine.getConfig('sync.repo_path');
+  if (!repo) return undefined;
+  if (!isHostAbsolutePath(repo) || !existsSync(repo)) return null;
+  const root = sourceId === 'default' ? repo : join(repo, '.sources', sourceId); // nosemgrep: javascript.lang.security.audit.path-traversal.path-join-resolve-traversal.path-join-resolve-traversal -- sourceId names a sources row; every file under it passes isWriteTargetContained before a write
+  return existsSync(root) && await otherSourceOwning(engine, sourceId, root) === null ? root : undefined;
 }
 
 /**
@@ -409,7 +442,7 @@ export async function resolvePageWriteTarget(
     if (!isHostAbsolutePath(repoPath) || !existsSync(repoPath) || !statSync(repoPath).isDirectory()) {
       return { ok: false, skipped: 'repo_not_found' };
     }
-    const pageRoot = sourceId === 'default' ? repoPath : join(repoPath, '.sources', sourceId);
+    const pageRoot = pageFolderUnder(repoPath, sourceId);
     const knownPath = recordedPath ?? recordedPathFromFileUri(recordedUri, pageRoot);
     filePath = knownPath ? join(pageRoot, knownPath) : resolvePageFilePath(repoPath, slug, sourceId);
     // Leak guard: refuse a file inside some OTHER source's own working tree
@@ -433,7 +466,7 @@ export async function resolvePageWriteTarget(
     return { ok: false, skipped: 'path_escapes_source_root' };
   }
 
-  return { ok: true, filePath, writeRoot, sourcePathToBind: scannerSourcePath(scanRoot, filePath, await scannerSlugRootMode(engine, sourceId, scanRoot)) };
+  return { ok: true, filePath, writeRoot, scanRoot, sourcePathToBind: scannerSourcePath(scanRoot, filePath, await scannerSlugRootMode(engine, sourceId, scanRoot)) };
 }
 
 /**
@@ -522,8 +555,9 @@ export async function writePageThrough(
     // EEXIST when the directory already exists (POSIX no-ops it). That aborts
     // the put_page / enrich / capture write-through whenever the prefix dir
     // already exists, silently leaving the DB and the .md file plane out of sync.
-    const fileChanged = () => opts.expectedFileBytes !== undefined
-      && (existsSync(filePath) ? readFileSync(filePath, 'utf-8') : null) !== opts.expectedFileBytes;
+    const fileChanged = () => (opts.expectedFileBytes !== undefined
+      && (existsSync(filePath) ? readFileSync(filePath, 'utf-8') : null) !== opts.expectedFileBytes)
+      || (opts.expectedFileHash !== undefined && hashFile(filePath) !== opts.expectedFileHash);
     if (fileChanged()) return { written: false, skipped: 'file_changed' };
 
     await engine.transaction(tx => bindOrigin(tx, { sourceId, slug, sourcePath: sourcePathToBind, onlyIfUnset: true, liveOnly: true }));

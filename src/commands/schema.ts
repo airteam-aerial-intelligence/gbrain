@@ -38,6 +38,7 @@ import {
   removeTypeFromPack,
   resolveActivePackNameOnly,
   resolveLoadedPack,
+  assertPackFits,
   loadPackFromFile,
   parseSchemaPackManifest,
   runStatsCore,
@@ -55,7 +56,8 @@ import {
 import type { SchemaPackManifest, PackPrimitive } from '../core/schema-pack/manifest-v1.ts';
 import { PACK_PRIMITIVES } from '../core/schema-pack/manifest-v1.ts';
 import { bundledPackPath } from '../core/schema-pack/bundled-assets.ts';
-import { gbrainPath, loadConfig, configPath, toEngineConfig, isThinClient, type GBrainConfig } from '../core/config.ts';
+import { gbrainPath, loadConfig, saveConfig, configPath, toEngineConfig, isThinClient, type GBrainConfig } from '../core/config.ts';
+import { readConfigFileStrict } from '../core/gbrain-home-guard.ts';
 import { opError } from '../core/ops/contract.ts';
 import { readDbSchemaPack } from '../core/schema-pack/best-effort.ts';
 import { sanitizeTypeForDisplay } from '../core/schema-pack/type-usage.ts';
@@ -260,9 +262,19 @@ async function runShow(args: string[]): Promise<void> {
     manifest = loadPackFromFile(path);
   } else {
     const cfg = loadConfig();
-    const pack = source && cfg
-      ? await withConnectedEngine((engine) => loadActivePackForEngine(engine, { remote: false, sourceId: source }))
-      : await loadActivePack({ cfg, remote: false, dbConfig: await readDbSchemaPackConfig(cfg), sourceId: source });
+    const pack = await (source && cfg
+      ? withConnectedEngine((engine) => loadActivePackForEngine(engine, { remote: false, sourceId: source }))
+      : loadActivePack({ cfg, remote: false, dbConfig: await readDbSchemaPackConfig(cfg), sourceId: source })
+    ).catch(async (e: unknown) => {
+      if (!(e instanceof UnknownPackError)) throw e;
+      const { writeCliRefusal } = await import('../cli/cli-error.ts');
+      return process.exit(writeCliRefusal(opError('invalid_params',
+        `The configured schema pack "${e.name_}" is not installed.`,
+        'Run `gbrain schema list` for the installed packs, then correct the configured selection or clear it.', {
+          fix: { argv: ['gbrain', 'schema', 'list'], consent: [], actor: 'agent', requires_exclusive: false,
+            why: 'Lists the installed schema packs, so the configured name can be corrected.' },
+        }), 'schema', { json: jsonFlag }));
+    });
     manifest = pack.manifest;
   }
   if (asFilingRules) {
@@ -392,14 +404,16 @@ function runUse(args: string[]): void {
   // Write to file-plane config (~/.gbrain/config.json schema_pack field).
   // Tier 6 in the resolution chain — tiers 1-5 (per-call, env, DB) can
   // still override this without editing the file.
-  const cfg = loadConfig() ?? { engine: 'pglite' as const };
-  const updated = { ...cfg, schema_pack: packName };
-  const cfgPath = configPath();
-  mkdirSync(dirname(cfgPath), { recursive: true });
-  writeFileSync(cfgPath, JSON.stringify(updated, null, 2) + '\n', 'utf-8');
+  const cfgPath = saveSchemaPack(packName);
   console.log(`✓ Active schema pack set to: ${packName}`);
   console.log(`  Written to: ${cfgPath}`);
   console.log(`\nRun \`gbrain schema active\` to verify resolution.`);
+}
+
+/** Changes `schema_pack` in the config file and nothing else: `loadConfig()` also holds this shell's database address and keys. */
+function saveSchemaPack(packName: string): string {
+  saveConfig({ ...readConfigFileStrict(configPath), schema_pack: packName } as GBrainConfig);
+  return configPath();
 }
 
 function packPathByName(name: string): string | null {
@@ -675,10 +689,11 @@ async function runForkCmd(args: string[]): Promise<void> {
     process.exit(1);
   }
   assertManagedFilesystemWrite(toDir);
-  mkdirSync(toDir, { recursive: true });
   const sourceManifest = loadPackFromFile(fromPath);
-  const forked = { ...sourceManifest, name: to, version: '0.0.1' };
-  writeFileSync(join(toDir, 'pack.json'), JSON.stringify(forked, null, 2));
+  const forked = JSON.stringify({ ...sourceManifest, name: to, version: '0.0.1' }, null, 2);
+  assertPackFits(toDir, forked);
+  mkdirSync(toDir, { recursive: true });
+  writeFileSync(join(toDir, 'pack.json'), forked);
   if (json) {
     console.log(JSON.stringify({ schema_version: 1, from, to, path: toDir, tier: 'experimental' }, null, 2));
     return;
@@ -792,7 +807,12 @@ async function runLintCmd(args: string[]): Promise<void> {
     if (name) {
       const p = packPathByName(name);
       let raw: SchemaPackManifest | null;
-      try { raw = p ? loadPackFromFile(p) : null; } catch { raw = null; }
+      try {
+        raw = p ? loadPackFromFile(p) : null;
+      } catch (e) {
+        console.error(`Cannot read pack \`${name}\` at ${p}: ${(e as Error).message}`);
+        return process.exit(1);
+      }
       if (raw) {
         // #4501: lint the MERGED manifest (extends chain + borrow_from
         // resolved), matching the no-name branch's loadActivePack path —
@@ -921,11 +941,7 @@ async function runDowngradeCmd(args: string[]): Promise<void> {
   if (!restoredTo) {
     restoredTo = 'gbrain-base';
   }
-  const cfg = loadConfig();
-  const updated = { ...cfg, schema_pack: restoredTo };
-  const path = configPath();
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(updated, null, 2));
+  const path = saveSchemaPack(restoredTo);
   if (json) {
     console.log(JSON.stringify({ schema_version: 1, downgraded_to: restoredTo }, null, 2));
     return;

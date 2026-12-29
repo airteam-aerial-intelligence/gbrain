@@ -16,15 +16,23 @@ import { activationSuppressedSql, contestedRefSql } from './sql.ts';
 import { GUEST_ORIGIN, guestView, loadGuestMarks, unattributedGuest, type GuestStamp } from '../guests/marker.ts';
 import type { RowTrustLookup } from '../engine.ts';
 import { rethrowCapabilityRefusal } from '../engine-capability-refusal.ts';
-import { isPrecedence } from './precedence.ts';
+import { isPrecedence, rowPrecedence } from './precedence.ts';
+import { LEADING_DATE_HEADER_LINE_RE, LEADING_DATE_HEADER_RE } from '../search/evidence-date.ts';
 
 const withFlag = (fields: TrustFields, flagged: unknown): TrustFields => (flagged === true ? { ...fields, unconfirmed: true } : fields);
+
+/**
+ * The facts-fence row numbers a cut of a page's text shows, set by the read that made the cut: a line from the middle of
+ * the table does not say it is one. A symbol, so copies of the row keep it and no answer carries it.
+ */
+export const SHOWN_FACT_ROWS = Symbol('gbrain.shownFactRows');
 
 interface PageRef {
   page_id?: number | null; source_id?: string | null; slug: string; chunk_text?: string | null;
   trust_tier?: string; origin?: string; unconfirmed?: true; contested?: Contested; guest?: GuestStamp; precedence?: string;
   /** A saved-fact row (search/facts-arm.ts): labeled with the fact's own tier, not a page's. */
   fact_row?: { id: number };
+  [SHOWN_FACT_ROWS]?: readonly number[];
 }
 
 type Exec = Pick<BrainEngine, 'executeRaw'>;
@@ -49,7 +57,7 @@ export async function loadPageTrust(engine: TrustExec, refs: readonly PageRef[],
   const marks = rows.some(r => r.guest === true) ? await loadGuestMarks(engine, rows.filter(r => r.guest === true).map(r => Number(r.id))) : null;
   for (const row of rows) {
     const labeled = withFlag(trustFields(row.trust_tier, row.write_origin), row.flagged);
-    const base: TrustFields = isPrecedence(row.precedence) ? { ...labeled, precedence: row.precedence } : labeled;
+    const base: TrustFields = isPrecedence(row.precedence) ? { ...labeled, precedence: rowPrecedence(row.precedence, labeled.trust_tier) } : labeled;
     const fields: TrustFields = row.guest === true
       ? { ...base, trust_tier: minTrust(base.trust_tier, 'external_untrusted'), origin: GUEST_ORIGIN, guest: guestView(marks?.get(Number(row.id)) ?? unattributedGuest(), opts.guestWriter === true) }
       : base;
@@ -70,9 +78,9 @@ export async function loadPageTrust(engine: TrustExec, refs: readonly PageRef[],
  * `hideHeld` (worldOnlyFacts for the caller) also drops the fence rows held from the caller (`dropHeldFenceRows`).
  */
 export async function stampPageTrust<T extends PageRef>(engine: TrustExec, rows: T[], floor?: TrustTier,
-  pageTrust?: ReturnType<typeof loadPageTrust>, hideHeld = false): Promise<T[]> {
+  pageTrust?: ReturnType<typeof loadPageTrust>, hideHeld = false, hasDateHeader = false): Promise<T[]> {
   if (rows.length === 0) return rows;
-  if (hideHeld) rows = await dropHeldFenceRows(engine, rows);
+  if (hideHeld) rows = await dropHeldFenceRows(engine, rows, hasDateHeader);
   const factRows = rows.filter(row => typeof row.fact_row?.id === 'number');
   const factTrust = factRows.length ? await stampRowTrust(engine, 'facts', factRows, row => row.fact_row!.id) : [];
   factRows.forEach((row, i) => Object.assign(row, factTrust[i]));
@@ -89,11 +97,14 @@ export async function stampPageTrust<T extends PageRef>(engine: TrustExec, rows:
     row.origin = fields.guest ? GUEST_ORIGIN : lowered ? FENCE_TRUST_ORIGIN : fields.origin;
     if (fields.guest) row.guest = fields.guest;
     if (fields.unconfirmed) row.unconfirmed = true;
-    if (fields.precedence) row.precedence = fields.precedence;
+    if (fields.precedence) row.precedence = rowPrecedence(fields.precedence, row.trust_tier);
   }
-  await applyFenceRowTrust(engine, pageRows);
+  await applyFenceRowTrust(engine, pageRows, hasDateHeader);
   return floor ? rows.filter(row => admitsTrust(row.trust_tier as TrustTier, floor)) : rows;
 }
+
+/** The most the column of row numbers holds. A longer number, such as a barcode in another table, is no fact's. */
+const MAX_ROW_NUMBER = 2_147_483_647;
 
 /**
  * A text's lines that read as facts-fence table rows (`| 3 | claim |…`, inside a fence or not: a chunk can start
@@ -103,15 +114,17 @@ export async function stampPageTrust<T extends PageRef>(engine: TrustExec, rows:
  * the claim cell; row number unknown) and the last can stop inside one; both are `partial`, so the claim is matched as a
  * fragment.
  */
-function fenceRowLines(text: string): Array<{ line: number; rowNum: number; claim: string; partial: boolean }> {
+function fenceRowLines(text: string, hasDateHeader = false): Array<{ line: number; rowNum: number; claim: string; partial: boolean }> {
   const out: Array<{ line: number; rowNum: number; claim: string; partial: boolean }> = [];
   const lines = text.split('\n');
-  const first = chunkFenceMarker(lines[0]) ? 1 : 0;
+  const base = hasDateHeader && LEADING_DATE_HEADER_LINE_RE.test(lines[0] ?? '') ? 1 : 0;
+  const first = chunkFenceMarker(lines[base]) ? base + 1 : base;
   lines.forEach((line, i) => {
+    if (i < base) return;
     const cells = /^\s*\|\s*\d+\s*\|/.test(line) ? parseRowCells(line) : null;
     const claim = cells?.[1];
     const cut = i === first && /\|\s*world\s*\|/.test(line) ? (line.trim().startsWith('|') ? parseRowCells(line)?.[0] : /^\s*\d+\s*\|/.test(line) ? parseRowCells('| ' + line)?.[1] : null) : null;
-    if (cells && claim) out.push({ line: i, rowNum: Number(cells[0]), claim: claim.replace(/^~~([\s\S]*)~~$/, '$1').replace(/^~~/, ''), partial: i === lines.length - 1 });
+    if (cells && claim) out.push({ line: i, rowNum: Number(cells[0]) <= MAX_ROW_NUMBER ? Number(cells[0]) : -1, claim: claim.replace(/^~~([\s\S]*)~~$/, '$1').replace(/^~~/, ''), partial: i === lines.length - 1 });
     else if (cut) out.push({ line: i, rowNum: -1, claim: cut.replace(/^~~|~~$/g, ''), partial: true });
     else if (i === first && !line.trim().startsWith('|') && /[^\\]\|/.test(line)) {
       const fragment = decodeFenceCell(line.split(/(?<!\\)\|/)[0]!.trim()).replace(/^~~|~~$/g, '');
@@ -122,9 +135,11 @@ function fenceRowLines(text: string): Array<{ line: number; rowNum: number; clai
 }
 
 /** Whether a text holds anything a reader reads once fence rows are gone: not only a marker, fence markers, a table header or separator. */
-function holdsText(text: string): boolean {
-  return text.split('\n').some((line, i) => {
-    if (!line.trim() || line.includes('gbrain:facts:') || (i === 0 && chunkFenceMarker(line))) return false;
+function holdsText(text: string, hasDateHeader = false): boolean {
+  const lines = text.split('\n');
+  const base = hasDateHeader && LEADING_DATE_HEADER_LINE_RE.test(lines[0] ?? '') ? 1 : 0;
+  return lines.some((line, i) => {
+    if (i < base || !line.trim() || line.includes('gbrain:facts:') || (i === base && chunkFenceMarker(line))) return false;
     const cells = parseRowCells(line);
     return !(cells && (isSeparatorRow(cells) || (cells[0] === '#' && cells[1] === 'claim')));
   });
@@ -136,8 +151,8 @@ function holdsText(text: string): boolean {
  * the text was cut. One batched lookup (BrainEngine listHeldFenceCells); a failed lookup, or a row that names no source,
  * returns every fence row line (fail closed).
  */
-export async function heldFenceLines(engine: HeldExec, rows: readonly PageRef[]): Promise<Array<Set<number>>> {
-  const perRow = rows.map(row => typeof row.chunk_text === 'string' ? fenceRowLines(row.chunk_text) : []);
+export async function heldFenceLines(engine: HeldExec, rows: readonly PageRef[], hasDateHeader = false): Promise<Array<Set<number>>> {
+  const perRow = rows.map(row => typeof row.chunk_text === 'string' ? fenceRowLines(row.chunk_text, hasDateHeader) : []);
   const keys = rows.flatMap((row, i) => { const src = row.source_id; return src == null ? [] : perRow[i]!.map(l => ({ sourceId: src, slug: row.slug, rowNum: l.rowNum, claim: l.claim, partial: l.partial })); });
   let held: Set<string> | null = new Set();
   if (keys.length) try {
@@ -149,13 +164,13 @@ export async function heldFenceLines(engine: HeldExec, rows: readonly PageRef[])
 }
 
 /** GST-2891: removes from each row's text the fence row lines held from the caller (heldFenceLines), and drops a row left with nothing to read. */
-export async function dropHeldFenceRows<T extends PageRef>(engine: HeldExec, rows: T[]): Promise<T[]> {
-  const drops = await heldFenceLines(engine, rows);
+export async function dropHeldFenceRows<T extends PageRef>(engine: HeldExec, rows: T[], hasDateHeader = false): Promise<T[]> {
+  const drops = await heldFenceLines(engine, rows, hasDateHeader);
   return rows.filter((row, i) => {
     const drop = drops[i]!;
     if (!drop.size) return true;
     row.chunk_text = (row.chunk_text as string).split('\n').filter((_l, n) => !drop.has(n)).join('\n');
-    return holdsText(row.chunk_text);
+    return holdsText(row.chunk_text, hasDateHeader);
   });
 }
 
@@ -168,7 +183,7 @@ function fenceRowNumbers(text: string | null | undefined): number[] {
     if (line.includes('gbrain:facts:begin')) { inside = true; continue; }
     if (line.includes('gbrain:facts:end')) { inside = false; continue; }
     const m = inside ? /^\|\s*(\d+)\s*\|/.exec(line) : null;
-    if (m) out.push(Number(m[1]));
+    if (m && Number(m[1]) <= MAX_ROW_NUMBER) out.push(Number(m[1]));
   }
   return out;
 }
@@ -190,8 +205,8 @@ const FENCE_ROW_SQL = `SELECT DISTINCT ON (f.source_id, f.source_markdown_slug, 
  * its rows wrapped as data. A failed lookup keeps the stored labels; an engine that refuses the read
  * (`engine_capability_missing`) refuses the caller too.
  */
-async function applyFenceRowTrust<T extends PageRef>(engine: Exec, rows: T[]): Promise<void> {
-  const perRow = rows.map(row => fenceRowNumbers(row.chunk_text));
+async function applyFenceRowTrust<T extends PageRef>(engine: Exec, rows: T[], hasDateHeader = false): Promise<void> {
+  const perRow = rows.map(row => [...new Set([...fenceRowNumbers(row.chunk_text), ...row[SHOWN_FACT_ROWS] ?? []])]);
   const keys: Array<[string, string, number]> = [];
   rows.forEach((row, i) => { for (const n of perRow[i]!) keys.push([row.source_id ?? 'default', row.slug, n]); });
   if (!keys.length) return;
@@ -203,16 +218,23 @@ async function applyFenceRowTrust<T extends PageRef>(engine: Exec, rows: T[]): P
     if (!facts.length) return;
     const before = storedTrustTier(row.trust_tier);
     const tier = minTrust(before, ...facts.map(f => storedTrustTier(f.trust_tier)));
-    if (compareTrust(tier, before) < 0) { row.trust_tier = tier; row.origin = FENCE_TRUST_ORIGIN; }
+    if (compareTrust(tier, before) < 0) {
+      row.trust_tier = tier; row.origin = FENCE_TRUST_ORIGIN;
+      if (isPrecedence(row.precedence)) row.precedence = rowPrecedence(row.precedence, tier);
+    }
     const unconfirmed = facts.some(f => f.flagged === true);
     if (unconfirmed) row.unconfirmed = true;
     const contested = facts.map(f => parseContested(f.contested)).find(c => c !== undefined);
     if (contested) row.contested = contested;
-    const marker = chunkFenceMarker(row.chunk_text);
-    if (!marker || typeof row.chunk_text !== 'string') return;
-    const body = row.chunk_text.slice(row.chunk_text.indexOf('\n') + 1);
+    if (typeof row.chunk_text !== 'string') return;
+    const headerMatch = hasDateHeader ? LEADING_DATE_HEADER_RE.exec(row.chunk_text) : null;
+    const dateHead = headerMatch ? headerMatch[0] : '';
+    const rest = dateHead ? row.chunk_text.slice(dateHead.length) : row.chunk_text;
+    const marker = chunkFenceMarker(rest);
+    if (!marker) return;
+    const body = rest.slice(rest.indexOf('\n') + 1);
     const shown = storedTrustTier(row.trust_tier);
-    row.chunk_text = `${fenceTrustMarker(shown, unconfirmed || marker.unconfirmed)}\n${needsDataEnvelope(shown) ? renderTrustedText(body, { trust_tier: shown, origin: FENCE_TRUST_ORIGIN }) : body}`;
+    row.chunk_text = `${dateHead}${fenceTrustMarker(shown, unconfirmed || marker.unconfirmed)}\n${needsDataEnvelope(shown) ? renderTrustedText(body, { trust_tier: shown, origin: FENCE_TRUST_ORIGIN }) : body}`;
   });
 }
 
@@ -238,7 +260,7 @@ export async function stampRowTrust<T extends object>(
     for (const row of await engine.readRowTrustRows({ table, ids })) {
       const labeled = withFlag(trustFields(row.trust_tier, row.write_origin), row.flagged);
       // C3: a fact's precedence is its source's class, or approved when it came from an allowed-claims page.
-      const fields: TrustFields = isPrecedence(row.precedence) ? { ...labeled, precedence: row.precedence } : labeled;
+      const fields: TrustFields = isPrecedence(row.precedence) ? { ...labeled, precedence: rowPrecedence(row.precedence, labeled.trust_tier) } : labeled;
       const c = parseContested(row.contested);
       byId.set(Number(row.id), c ? { ...fields, contested: c } : fields);
     }

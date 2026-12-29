@@ -10,7 +10,7 @@
  * or `bun run verify` will reject the change.
  */
 
-export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm' | 'files' | 'declare_end_user' | 'known_names' | 'executor';
+export type Scope = 'read' | 'write' | 'admin' | 'sources_admin' | 'users_admin' | 'agent' | 'skill_editor' | 'skill_publisher' | 'skills_member_self' | 'memory_confirm' | 'files' | 'declare_end_user' | 'known_names' | 'executor' | 'work_read' | 'work_claim' | 'work_report' | 'work_verify';
 
 // MIRROR OF src/core/scope.ts ALLOWED_SCOPES_LIST — keep alphabetically sorted.
 // v0.38: 'agent' added for the submit_agent remote-MCP op (sibling to admin,
@@ -31,5 +31,9 @@ export const ALLOWED_SCOPES_LIST: ReadonlyArray<Scope> = [
   'skills_member_self',
   'sources_admin',
   'users_admin',
+  'work_claim',
+  'work_read',
+  'work_report',
+  'work_verify',
   'write',
 ];

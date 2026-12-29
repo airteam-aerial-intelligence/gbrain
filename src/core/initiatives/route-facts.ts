@@ -24,7 +24,7 @@ const REMEMBER_KINDS = ['event', 'preference', 'commitment', 'belief', 'fact'];
 
 export const routeWatermarkKey = (slackSourceId: string) => `initiatives.route_watermark.${slackSourceId}`;
 
-interface FactRow { id: number | string; fact: string; kind: string; valid_from: string | Date; source_session: string | null; visibility: string }
+interface FactRow { id: number | string; fact: string; kind: string; valid_from: string | Date | null; source_session: string | null; visibility: string }
 
 export interface RouteResult { scanned: number; routed: number; skipped: number; watermark: number; errors: string[] }
 
@@ -43,7 +43,7 @@ export async function routeInitiativeFacts(engine: BrainEngine, cfg: Initiatives
   const bound = await initiativeChannels(engine, cfg);
   const byChannel = new Map(bound.filter(b => !opts.onlyChannels || opts.onlyChannels.includes(b.channel)).map(b => [b.channel, b.initiative]));
   const key = routeWatermarkKey(slackSourceId);
-  const start = Number(await engine.getConfig(key).catch(() => null)) || 0;
+  const start = Number(await engine.getConfig(key)) || 0;
   result.watermark = start;
   if (byChannel.size === 0) return result;
   const rows = await engine.executeRaw<FactRow>(
@@ -76,6 +76,8 @@ export async function routeInitiativeFacts(engine: BrainEngine, cfg: Initiatives
         provenance: `Slack #${opts.channelNames?.[channel] ?? channel} ${day} (fact ${row.id} in source ${slackSourceId})`,
         kind: REMEMBER_KINDS.includes(row.kind) ? row.kind : 'fact',
         visibility: row.visibility === 'private' ? 'private' : 'world',
+        // The extractor's event date, else the Slack day: without it the routed copy reads as undated.
+        valid_from: row.valid_from ? new Date(row.valid_from).toISOString() : day,
       }));
       try {
         await remember.handler({ ...ctx }, {
