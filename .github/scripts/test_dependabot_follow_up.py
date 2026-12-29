@@ -1,5 +1,6 @@
 """Tests of dependabot_follow_up.py: python3 .github/scripts/test_dependabot_follow_up.py"""
 
+import io
 import json
 import unittest
 from typing import Any
@@ -50,6 +51,12 @@ class Wheels(unittest.TestCase):
 
 
 class Files(unittest.TestCase):
+    def test_alpine_has_its_own_wheels(self) -> None:
+        glibc, musl = (f"x-1-cp315-cp315-{system}_x86_64.whl" for system in ("manylinux_2_28", "musllinux_1_2"))
+        self.assertEqual([fits(glibc, (3, 15)), fits(musl, (3, 15))], [True, False])
+        self.assertEqual([fits(glibc, (3, 15), True), fits(musl, (3, 15), True)], [False, True])
+        self.assertTrue(fits("x-1-py3-none-any.whl", (3, 15), True))
+
     def test_runtime_of(self) -> None:
         self.assertEqual(runtime_of("FROM python:3.11-slim-bookworm\n"), ("Python", (3, 11)))
         self.assertEqual(runtime_of("# x\nFROM --platform=linux/amd64 python:3.15.1 AS app\n"), ("Python", (3, 15)))
@@ -118,6 +125,7 @@ class Wait(unittest.TestCase):
         comments.append({"id": 6, "user": {"login": "somebody"}, "body": job.WAITING})
         raised = {"a/": ("Python", OLD, NEW)}
         with (
+            patch("time.sleep"),
             patch.object(job, "api", api),
             patch.object(job, "pages", lambda _: comments),
             patch.object(job, "updates", lambda *_: raised),
@@ -193,6 +201,16 @@ class Leftovers(unittest.TestCase):
         for have, want in (("5.1.1", "5.1.2"), ("4", "5"), ("6.0.0-beta.1", "5.0.0"), ("5.0.0rc1", "5.0.0")):
             self.assertFalse(reaches(have, want), (have, want))
 
+    def test_a_line_of_versions(self) -> None:
+        self.assertTrue(reaches("3.1.*", "3.0.*"))
+        self.assertTrue(reaches("3.1.5", "3.1.*"))
+        self.assertFalse(reaches("3.0.*", "3.1.*"))
+        self.assertEqual(job.pinned("flask==2.3.*  # web\nredis==5.0.1\n"), [("flask", "2.3.*"), ("redis", "5.0.1")])
+        files = {v: [{"filename": f"flask-{v}.whl", "yanked": False}] for v in ("2.3.9", "2.3.10", "2.3.11rc1", "3.0")}
+        answer = io.BytesIO(json.dumps({"info": {"version": "3.0"}, "releases": files, "urls": []}).encode())
+        with patch("urllib.request.urlopen", lambda *_, **__: answer):
+            self.assertEqual(job.release("flask-of-this-test", "2.3.*").version, "2.3.10")
+
     def test_covered(self) -> None:
         self.assertTrue(self.covers("4.1 1", "5.1 1", "5.1 1"))
         self.assertTrue(self.covers("4.1 1", "5.1 2", "5.2 1"))  # only what the update is about counts
@@ -249,7 +267,8 @@ class Look(unittest.TestCase):
         def commit(login: str | None) -> dict[str, Any]:
             message = "- dependency-name: foo"
             made = {"message": message, "verification": {"verified": True}}
-            return {"sha": "a", "author": login and {"login": login}, "commit": made, "parents": [{"sha": "0"}]}
+            who = {"author": login and {"login": login}, "committer": {"login": "web-flow"}}
+            return {"sha": "a", "commit": made, "parents": [{"sha": "0"}]} | who
 
         for login, leftover in [
             (job.UPDATER, True),

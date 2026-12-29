@@ -26,12 +26,14 @@ def check(name: str = CI, conclusion: str | None = "success", app: str = "github
 
 def update(sha: str, parents: list[str], login: str = "github-actions[bot]", verified: bool = True) -> dict:
     made = {"sha": sha, "parents": [{"sha": parent} for parent in parents], "author": {"login": login}}
+    made["committer"] = {"login": "web-flow"}
     return made | {"commit": {"message": "Merge", "verification": {"verified": verified}}}
 
 
 def commit(login: str = "dependabot[bot]", verified: bool = True, text: str | None = None) -> dict:
     text = text or message(("1.0.0", "1.1.0", "minor"))
-    return {"author": {"login": login}, "commit": {"message": text, "verification": {"verified": verified}}}
+    made = {"message": text, "verification": {"verified": verified}}
+    return {"author": {"login": login}, "committer": {"login": "web-flow"}, "commit": made}
 
 
 def change(line: str, at: int = 1, **other: object) -> dict:
@@ -49,7 +51,7 @@ class Hub:
         self.started: list[str] = []
         self.heads = {number: f"h{number}" for number in behind}
         self.lines: dict[str, str] = {}  # what a commit changes
-        self.major, self.record = 0, f"h{repair}"
+        self.major, self.record, self.file = 0, f"h{repair}", "uv.lock"
 
     def runs(self, sha: str) -> list[dict]:
         return [check(CI if sha.startswith("h") else f"test / {CI}", "failure" if sha in self.breaks else "success")]
@@ -75,6 +77,8 @@ class Hub:
             return [first] if self.heads[number] == f"h{number}" else [first, mine]
         if path.endswith("/events"):
             return [{"event": "labeled", "label": {"name": "carrier-approved"}, "actor": {"login": BOT}}]
+        if path.endswith("/files"):
+            return [{"filename": self.file}]
         if path.endswith("/comments"):
             record = f"<!-- carrier:approved head={self.record} base=staging -->"
             return [{"user": {"login": BOT}, "body": record, "created_at": "1", "updated_at": "1"}]
@@ -202,6 +206,15 @@ class Tests(unittest.TestCase):
         self.assertFalse(running([check(conclusion="failure")], 10))
         self.assertFalse(running([], 11))
 
+    def test_several_required_checks(self):
+        none = {"total_count": 0, "state": "pending"}
+        self.assertIsNone(merge.not_green([check("a"), check("b")], none, "a&b"))
+        self.assertIsNotNone(merge.not_green([check("a")], none, "a&b"))
+        self.assertIsNotNone(merge.unsettled([check("a")], 0, "a&b"))
+        self.assertIsNone(merge.is_over([check("a")], "a&b", True))
+        self.assertIsNotNone(merge.unsettled([check("a", "failure")], merge.APPEARS, "a&b"))
+        self.assertIsNone(merge.not_green([check("b")], none, "a|b"))
+
     def test_when_checks_are_over(self):
         other = check("other", None)
         for on_base in (True, False):
@@ -301,6 +314,57 @@ class Tests(unittest.TestCase):
             hub.major, hub.record, hub.lines = 1, "a" * 40, {"h1": line}
             hub.run()
             self.assertEqual(hub.done, done)
+
+    def test_carrier_approved_the_update_with_the_base_branch_in_it(self):
+        hub = Hub({1: 0})
+        hub.major, hub.record, hub.heads[1] = 1, "h1+", "h1+"
+        hub.run()
+        self.assertEqual(hub.done, ["merge 1"])
+
+    def test_the_base_branch_moved_after_carrier_approved_a_merge_of_it(self):
+        hub = Hub({1: 1})
+        hub.major, hub.record, hub.heads[1] = 1, "h1+", "h1+"
+        first = commit(text=message(("1.0", "2.0", "major"))) | {"sha": "h1", "parents": [{"sha": "0"}]}
+        merges = [update("h1+", ["h1", "m"]), update("h1++", ["h1+", "m"])]
+        for made in merges:
+            made["commit"]["committer"] = {"date": "2026-12-29T10:00:00Z"}
+        pages, api = hub.pages, hub.api
+
+        def commits(path, key=None):
+            whole = [first, *merges]
+            return whole[: 3 if hub.heads[1] == "h1++" else 2] if path.endswith("/commits") else pages(path, key)
+
+        def moved(path, *args):
+            answer = api(path, *args)
+            if path.endswith("update-branch"):
+                hub.heads[1] = "h1++"
+            return answer
+
+        hub.pages, hub.api = commits, moved
+        hub.run()
+        self.assertEqual(hub.done, ["update 1", "merge 1"])
+
+    def test_a_person_merges_what_changes_this_job(self):
+        for file in (".github/scripts/dependabot_merge.py", ".github/workflows/dependabot-merge.yml"):
+            hub = Hub({1: 0}, repair=1)
+            hub.file = file
+            hub.run()
+            self.assertEqual(hub.done, [], file)
+
+    def test_a_person_cannot_pass_for_a_bot(self):
+        person = {"committer": {"login": "ada"}}
+        self.assertIsNotNone(merge.not_plain([commit() | person], set()))
+        first = commit() | {"sha": "a", "parents": [{"sha": "0"}]}
+        hidden = update("b", ["a", "s1"]) | person
+        self.assertEqual(merge.without_updates([first, hidden]), [first, hidden])
+        self.assertFalse(merge.same_change(change("+1"), change("+1") | person))
+
+    def test_a_deleted_author_stops_nothing(self):
+        hub = Hub({1: 0, 2: 0})
+        whole = hub.pull
+        hub.pull = lambda number: whole(number) | ({"user": None} if number == 1 else {})
+        hub.run()
+        self.assertEqual(hub.done, ["merge 2"])
 
     def test_a_base_branch_without_builds(self):
         hub = Hub({1: 0, 2: 0})

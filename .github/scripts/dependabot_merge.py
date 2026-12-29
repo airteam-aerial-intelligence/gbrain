@@ -42,6 +42,9 @@ PATIENCE = timedelta(hours=1)
 APPEARS = 10 * 60
 TOGETHER = 280 * 60
 PAUSE = 45
+# What decides about merging, and runs with a token that can write.
+OWN = re.compile(r"\.github/(scripts/|workflows/(dependabot-merge|carrier-approved)\.yml$)")
+NAMES = ("filename", "previous_filename")
 STALE = "carrier approved another commit or base branch"
 
 
@@ -84,13 +87,18 @@ def update_type(message: str) -> str:
 def is_ci(run: dict[str, Any], required: str) -> bool:
     """Whether this is a required check, also when another workflow calls the one that has it ("test / ci").
 
-    REQUIRED may name several, separated by "|": pull requests and BASE can have different ones."""
-    return run["app"]["slug"] == CI_APP and run["name"].split(" / ")[-1] in required.split("|")
+    REQUIRED may name several: "a&b" needs both, "a|b" one of them, as pull requests and BASE can differ."""
+    return run["app"]["slug"] == CI_APP and run["name"].split(" / ")[-1] in re.split(r"[|&]", required)
+
+
+def is_there(runs: list[dict[str, Any]], required: str) -> bool:
+    """Whether every required check has reported, which it does when it is queued."""
+    return any(all(any(is_ci(r, name) for r in runs) for name in way.split("&")) for way in required.split("|"))
 
 
 def not_green(runs: list[dict[str, Any]], status: dict[str, Any], required: str) -> str | None:
     """Why the checks of a commit are not all green."""
-    if not any(is_ci(r, required) for r in runs):
+    if not is_there(runs, required):
         return f"check '{required}' has not reported yet"
     for run in runs:
         if run["status"] != "completed":
@@ -105,15 +113,20 @@ def not_green(runs: list[dict[str, Any]], status: dict[str, Any], required: str)
 def unsettled(runs: list[dict[str, Any]], age: float, required: str) -> str | None:
     """Why nothing may be merged into BASE now, by the builds of its last commit, which is AGE seconds old."""
     builds = [run for run in runs if is_ci(run, required)]
-    if not builds:
-        # Not every repository builds BASE, or not after every change.
-        return "has no build yet" if age < APPEARS else None
     for run in builds:
         if run["status"] != "completed":
             return f"is still being built ('{run['name']}')"
         if run["conclusion"] not in GREEN:
             return f"is broken: '{run['name']}' is red ({run['conclusion']})"
-    return None
+    # Not every repository builds BASE, or not after every change.
+    return "has no build yet" if age < APPEARS and not is_there(runs, required) else None
+
+
+def made_by(commit: dict[str, Any], login: str) -> bool:
+    """Whether GitHub made this commit for LOGIN. Anybody can write another author into a commit of their own,
+    and sign it, but only GitHub signs as this committer."""
+    author, committer = ((commit.get(who) or {}).get("login") for who in ("author", "committer"))
+    return author == login and committer == "web-flow" and commit["commit"]["verification"]["verified"]
 
 
 def without_updates(commits: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -122,8 +135,7 @@ def without_updates(commits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     while len(kept) > 1:
         last, before = kept[-1], kept[-2]
         parents = [parent["sha"] for parent in last["parents"]]
-        by_us = (last["author"] or {}).get("login") == UPDATER and last["commit"]["verification"]["verified"]
-        if not by_us or len(parents) != 2 or parents[0] != before["sha"]:
+        if not made_by(last, UPDATER) or len(parents) != 2 or parents[0] != before["sha"]:
             break
         kept.pop()
     return kept
@@ -133,7 +145,7 @@ def is_running(runs: list[dict[str, Any]], required: str, updated_at: str, now: 
     """Whether the checks of a branch that was just brought up to date are still to come."""
     if now - datetime.fromisoformat(updated_at) > PATIENCE:
         return False
-    return all(not is_ci(run, required) for run in runs) or any(run["status"] != "completed" for run in runs)
+    return not is_there(runs, required) or any(run["status"] != "completed" for run in runs)
 
 
 def not_plain(commits: list[dict[str, Any]], labels: set[str]) -> str | None:
@@ -141,10 +153,8 @@ def not_plain(commits: list[dict[str, Any]], labels: set[str]) -> str | None:
     held = labels & {"needs_human", "carrier-needs-human", "carrier-fixing", "carrier-waiting"}
     if held:
         return f"it has the label {', '.join(sorted(held))}"
-    if len(commits) != 1 or (commits[0]["author"] or {}).get("login") != DEPENDABOT:
+    if len(commits) != 1 or not made_by(commits[0], DEPENDABOT):
         return "it has commits that are not Dependabot's"
-    if not commits[0]["commit"]["verification"]["verified"]:
-        return "its commit is not signed"
     size = update_type(commits[0]["commit"]["message"])
     return "it is a major, breaking 0.x or language version update" if size == "major" else None
 
@@ -188,7 +198,7 @@ def same_change(old: dict[str, Any], new: dict[str, Any]) -> bool:
 
     def lines(commit: dict[str, Any]) -> list[tuple[str, str, str]] | None:
         files = commit.get("files") or []
-        own = (commit["author"] or {}).get("login") == DEPENDABOT and commit["commit"]["verification"]["verified"]
+        own = made_by(commit, DEPENDABOT)
         # GitHub lists 300 files at most, and leaves out the patch of a big or binary one.
         if not own or len(commit["parents"]) != 1 or not 0 < len(files) < 300 or any("patch" not in f for f in files):
             return None
@@ -201,7 +211,7 @@ def same_change(old: dict[str, Any], new: dict[str, Any]) -> bool:
 
 def is_repair(pull: dict[str, Any], bot: str) -> bool:
     """Whether carrier repairs BASE in it. No agent can open one: carrier refuses them such branches."""
-    return pull["user"]["login"] == bot and pull["head"]["ref"].startswith(REPAIR)
+    return (pull["user"] or {}).get("login") == bot and pull["head"]["ref"].startswith(REPAIR)
 
 
 def api(path: str, *args: str) -> Any:
@@ -239,7 +249,7 @@ def start(repo: str, workflows: str, branch: str) -> None:
 def is_over(runs: list[dict[str, Any]], required: str, on_base: bool) -> bool | None:
     """Whether the checks of a commit have ended; None if the required one is not there."""
     builds = [run for run in runs if is_ci(run, required)]
-    if not builds:
+    if not is_there(runs, required):
         return None
     # On BASE this job is among the checks.
     return all(run["status"] == "completed" for run in (builds if on_base else runs))
@@ -257,7 +267,7 @@ def decide(repo: str, number: int, base: str, required: str, bot: str) -> tuple[
     if (
         pull["state"] != "open"
         or pull["draft"]
-        or not (pull["user"]["login"] == DEPENDABOT or is_repair(pull, bot))
+        or not ((pull["user"] or {}).get("login") == DEPENDABOT or is_repair(pull, bot))
         or pull["base"]["ref"] != base
         or (pull["head"]["repo"] or {}).get("full_name") != repo
     ):
@@ -282,7 +292,12 @@ def decide(repo: str, number: int, base: str, required: str, bot: str) -> tuple[
         return head, "minor or patch update, all checks green"
     comments = pages(f"repos/{repo}/issues/{number}/comments")
     events = pages(f"repos/{repo}/issues/{number}/events")
-    open_question = not_approved(labels, events, comments, bot, commits[-1]["sha"], base)
+    if any(OWN.match(f.get(name) or "") for f in pages(f"repos/{repo}/pulls/{number}/files") for name in NAMES):
+        return None, "it changes the scripts or workflows of this job: a person merges it"
+    # Carrier looked at the update alone, or at what it became with BASE merged into it.
+    seen = [commit["sha"] for commit in everything[len(commits) - 1 :]]
+    questions = [not_approved(labels, events, comments, bot, sha, base) for sha in seen]
+    open_question = None if None in questions else questions[0]
     if open_question == STALE:
         # Dependabot moves its open pull requests whenever BASE changes, which gives them another commit.
         approved = approved_commit(comments, bot, base)
@@ -332,7 +347,7 @@ class Round:
         pulls = [
             pull
             for pull in pages(f"repos/{self.repo}/pulls?state=open&base={self.base}")
-            if pull["user"]["login"] == DEPENDABOT or is_repair(pull, self.bot)
+            if (pull["user"] or {}).get("login") == DEPENDABOT or is_repair(pull, self.bot)
         ]
         if not pulls:
             say("No pull request of Dependabot and no repair is open")
