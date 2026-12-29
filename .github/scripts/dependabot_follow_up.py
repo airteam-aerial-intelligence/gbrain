@@ -97,6 +97,8 @@ def release(name: str, version: str | None = None) -> Package | None:
     """A release on PyPI, the newest one without VERSION."""
     path = "/".join(urllib.parse.quote(part) for part in (name, version) if part)
     try:
+        # The address is always https with a fixed host.
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         with urllib.request.urlopen(f"https://pypi.org/pypi/{path}/json", timeout=30) as answer:
             found = json.load(answer)
     except urllib.error.HTTPError as error:
@@ -155,6 +157,8 @@ def engines_of(name: str, version: str = "latest") -> tuple[str, str] | None:
     """Version of a release on npm and the Node versions it says it supports."""
     url = f"https://registry.npmjs.org/{name.replace('/', '%2F')}/{version}"
     try:
+        # The address is always https with a fixed host.
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
         with urllib.request.urlopen(url, timeout=30) as answer:
             found = json.load(answer)
     except urllib.error.HTTPError as error:
