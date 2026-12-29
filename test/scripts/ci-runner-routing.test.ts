@@ -41,7 +41,7 @@ const resolveRunner = (runner: string, repository: string, matrix: Record<string
   const expression = runner
     .replace(/^\$\{\{\s*|\s*\}\}$/g, '')
     .replace(/github\.event\.pull_request\.head\.repo\.full_name/g, '(github.event?.pull_request?.head?.repo?.full_name ?? null)');
-  return runInNewContext(expression, { github: { repository, event_name: 'push', event: {} }, matrix, fromJSON: JSON.parse }, { timeout: 100 }) as string;
+  return runInNewContext(expression, { github: { repository, event_name: 'push', event: { pull_request: { head: { repo: { full_name: repository } } } } }, vars: {}, inputs: {}, matrix, fromJSON: JSON.parse }, { timeout: 100 }) as string;
 };
 
 describe('CI runner routing', () => {

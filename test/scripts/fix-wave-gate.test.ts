@@ -224,7 +224,8 @@ describe('fix-wave gate workflow', () => {
     // An outside PR opened against another branch can carry a passing job of its own named contributor-gate. Moving that PR
     // to master starts nothing, so the real check must have run, and failed, before the move.
     expect(Object.keys(wf.on.pull_request_target)).toEqual(['types']);
-    expect(wf.jobs['contributor-gate'].if).toBeUndefined();
+    // Airteam fork: the gate is upstream's contributor policy and runs only there.
+    expect(wf.jobs['contributor-gate'].if).toBe("github.repository == 'garrytan/gbrain'");
     expect([...wf.on.pull_request_target.types].sort()).toEqual(['opened', 'reopened', 'synchronize']);
     const scripts: Record<string, string> = { 'contributor-gate': 'scripts/fix-wave-gate.ts\nscripts/ci-doc-deletion-guard.ts\n', 'welcome-comment': 'scripts/fix-wave-gate.ts' };
     for (const [name, job] of Object.entries(wf.jobs)) {

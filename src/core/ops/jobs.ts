@@ -1,3 +1,4 @@
+import { isProtectedJobName } from '../minions/protected-names.ts';
 import { assertRemoteJobName, prepareRemoteJob, prepareRemoteAgent, assertRemoteJobControl } from '../minions/submission-authority.ts';
 import type { MinionJob } from '../minions/types.ts';
 import { jobAudienceKey, jobOwnedSql, jobOwnerParams, type JobActor, type JobOwner } from '../minions/types.ts';
@@ -223,11 +224,14 @@ const submit_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
-  refuse: (ctx, p) => { if (ctx.remote !== false) assertRemoteJobName(typeof p.name === 'string' ? p.name.trim() : ''); },
+  refuse: (ctx, p) => {
+    const name = typeof p.name === 'string' ? p.name.trim() : '';
+    // Airteam fork: the handler decides about a protected name (jobs.remote_protected_allow needs a config read) and refuses one the host did not open.
+    if (ctx.remote !== false && !isProtectedJobName(name)) assertRemoteJobName(name);
+  },
   handler: async (ctx, p) => {
     let name = typeof p.name === 'string' ? p.name.trim() : '';
     let jobData = { ...((p.data as Record<string, unknown>) || {}) };
-    const { isProtectedJobName } = await import('../minions/protected-names.ts');
     // Airteam fork: a protected name the host opened to remote admin callers skips the generic
     // remote-job path (sync/import/lint only) and is queued as trusted work under a spend cap.
     const remoteProtected = ctx.remote !== false && isProtectedJobName(name) && await remoteProtectedJobAllowed(ctx, name);

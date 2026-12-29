@@ -54,6 +54,7 @@ const CALLERS: Record<string, string> = {
   'src/core/google/loops-extract.ts': OWN_TEXT,
   'src/core/extract-takes-from-pages.ts': OWN_TEXT,
   'src/core/cycle/propose-takes.ts': WORLD_TEXT,
+  'src/core/initiatives/merge.ts': WORLD_TEXT,
   'src/core/cycle/drift.ts': HIDES,
   'src/core/think/index.ts': HIDES,
   'src/core/brainstorm/orchestrator.ts': HIDES,

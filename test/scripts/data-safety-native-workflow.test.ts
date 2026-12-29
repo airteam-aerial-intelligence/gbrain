@@ -84,7 +84,7 @@ describe('data-safety native CI coverage', () => {
 
   test('each Windows runner type runs the contracts and both probes in one job, and no other job uses a Windows runner', () => {
     const job = workflow.jobs.native;
-    const runners = JSON.parse(/fromJSON\('(\{.*\})'\)\[matrix\.target\]/.exec(job['runs-on'])![1]!) as Record<string, string>;
+    const runners = JSON.parse(/fromJSON\('(\{[^']*\})'\)\[matrix\.target\]/.exec(job['runs-on'])![1]!) as Record<string, string>;
     expect(Object.entries(runners).filter(([, runner]) => runner.startsWith('windows'))).toEqual([['win32-x64', 'windows-2022'], ['win32-arm64', 'windows-11-arm']]);
     expect(job.strategy['fail-fast']).toBe(false);
     expect(job.strategy.matrix.target).toEqual(expect.arrayContaining(['win32-x64', 'win32-arm64']));
@@ -209,7 +209,7 @@ describe('data-safety native CI coverage', () => {
   test('every native target has its own suite bound, above that target\'s slowest measured suite and inside the job timeout', () => {
     const job = workflow.jobs.native;
     const step = job.steps.find(entry => entry.name === 'Verify native data-safety contracts')!;
-    const mapping = /fromJSON\('(\{.*\})'\)\[matrix\.target\]/.exec(step.env!.GBRAIN_NATIVE_SUITE_BOUND_S!)![1]!;
+    const mapping = /fromJSON\('(\{[^']*\})'\)\[matrix\.target\]/.exec(step.env!.GBRAIN_NATIVE_SUITE_BOUND_S!)![1]!;
     const bounds = JSON.parse(mapping) as Record<string, string>;
     expect(Object.keys(bounds).sort()).toEqual([...job.strategy.matrix.target].sort());
     // Slowest observed backup-portability-native durations (seconds) per target, 68-78 runs each, 2026-10-19.

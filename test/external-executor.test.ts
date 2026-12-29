@@ -139,12 +139,14 @@ describe('maintenance operations', () => {
   });
 
   test('run_maintenance: the same idempotency key and cursor return the stored result', async () => {
-    const first = await call('run_maintenance', { phase: 'orphans', dry_run: true, idempotency_key: 'run-1' });
+    await call('run_maintenance', { phase: 'orphans', dry_run: true, idempotency_key: 'run-1' }); // a preview is not stored
+    expect(await engine.executeRaw('SELECT 1 FROM gbrain_maintenance_runs', [])).toEqual([]);
+    const first = await call('run_maintenance', { phase: 'orphans', idempotency_key: 'run-1' });
     expect(first.phase).toBe('orphans');
     expect(typeof first.done).toBe('boolean');
     expect(first.stats).toMatchObject({ processed: expect.any(Number), written: expect.any(Number), skipped: expect.any(Number), errors: expect.any(Number) });
     await engine.executeRaw("UPDATE gbrain_maintenance_runs SET result = jsonb_set(result, '{summary}', '\"stored\"')", []);
-    const again = await call('run_maintenance', { phase: 'orphans', dry_run: true, idempotency_key: 'run-1' });
+    const again = await call('run_maintenance', { phase: 'orphans', idempotency_key: 'run-1' });
     expect(again.summary).toBe('stored');
   });
 

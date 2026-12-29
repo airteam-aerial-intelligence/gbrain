@@ -28,6 +28,14 @@ function git(args: string[]): { ok: boolean; out: string } {
   return { ok: r.status === 0, out: r.stdout ?? '' };
 }
 
+/**
+ * Airteam fork: versions the fork used before upstream did, moved when upstream was merged. `movedTo` is the fork migration's new
+ * version, `coveredBy` the new migration that does upstream's work on brains already stamped with the old number. Both must exist here.
+ */
+const RENUMBERED: Record<number, { was: string; now: string; movedTo: number; coveredBy: number }> = {
+  353: { was: 'external_executor_outbox', now: 'pages_source_lower_path_index', movedTo: 365, coveredBy: 366 },
+};
+
 /** version -> name on the base ref. */
 export function baseMigrations(ref: string): Map<number, string> {
   const out = new Map<number, string>();
@@ -95,6 +103,8 @@ function main(): number {
     const file = relative(REPO, m.file);
     const baseName = base.get(m.version);
     if (baseName !== undefined) {
+      const moved = RENUMBERED[m.version];
+      if (moved && moved.was === baseName && moved.now === m.name && head.some(h => h.version === moved.movedTo && h.name === moved.was) && head.some(h => h.version === moved.coveredBy)) continue;
       if (baseName !== m.name) {
         problems.push(`FAIL: ${file} reuses version ${m.version}, which ${ref} already assigns to '${baseName}'.`);
       }
