@@ -3821,6 +3821,7 @@
         "members": [
           "agent_label?: string | undefined",
           "at: string | null",
+          "end_user?: string | undefined",
           "operation: string | null",
           "origin: \"request\" | \"maintenance\" | \"unrecorded\"",
           "principal: { kind: string; id: string; name: string | null; } | null",
@@ -4732,12 +4733,16 @@
       {
         "kind": "interface",
         "members": [
+          "caller?: string | undefined",
+          "cli_command?: string | undefined",
           "effect?: string | undefined",
           "job_id?: string | number | undefined",
           "job_name?: string | undefined",
+          "op?: string | undefined",
           "phase?: string | undefined",
           "request_id?: string | undefined",
-          "source_id?: string | undefined"
+          "source_id?: string | undefined",
+          "transport?: string | undefined"
         ],
         "name": "AIAttribution"
       },
@@ -4764,6 +4769,7 @@
         "members": [
           "attribution: AIAttribution | null",
           "call: AIInvocation",
+          "errorClass?: string | undefined",
           "ms: number",
           "outcome: \"error\" | \"ok\" | \"refused\"",
           "startedAt: number",
@@ -8638,6 +8644,8 @@
         "kind": "interface",
         "members": [
           "bytes?: Buffer<ArrayBufferLike> | undefined",
+          "fileMetadata?: Record<string, unknown> | undefined",
+          "inMemory?: Buffer<ArrayBufferLike> | undefined",
           "noEmbed?: boolean | undefined",
           "ocrConcurrency?: number | undefined",
           "prepare?: ((prepared: Omit<PreparedContentImport, \"parsedPage\">) => Promise<ImportResult>) | undefined",
@@ -9117,7 +9125,7 @@
         "kind": "type",
         "name": "LinkExtractionPack",
         "signature": [
-          "Pick<{ api_version: \"gbrain-schema-pack-v1\"; name: string; version: string; description: string; gbrain_min_version: string; extends: string | null; borrow_from: { pack: string; types?: string[] | undefined; link_types?: string[] | undefined; }[]; page_types: { name: string; primitive: \"entity\" | \"temporal\" | \"concept\" | \"media\" | \"annotation\"; path_prefixes: string[]; aliases: string[]; extractable: boolean | { eval_dimensions: string[]; prompt_template?: string | undefined; fixture_corpus?: string | undefined; benchmark_min_recall?: number | undefined; verifier_path?: string | undefined; }; expert_routing: boolean; subtypes?: { name: string; when: { path_pattern?: string | undefined; frontmatter_field?: string | undefined; frontmatter_value?: string | number | boolean | undefined; }; }[] | undefined; identity_keys?: string[] | undefined; }[]; link_types: { name: string; inverse?: string | undefined; inference?: { regex?: string | undefined; page_type?: string | undefined; target_type?: string | undefined; ner_only?: boolean | undefined; } | undefined; temporal?: \"state\" | \"event\" | undefined; cardinality?: \"many\" | \"one_per_from\" | undefined; }[]; frontmatter_links: { page_type: string; fields: string[]; link_type: string; }[]; takes_kinds: string[]; enrichable_types: { type: string; rubric?: string | undefined; }[]; filing_rules: { kind: string; directory: string; examples: string[]; description?: string | undefined; }[]; author?: string | undefined; license?: string | undefined; homepage?: string | undefined; phases?: string[] | undefined; calibration_domains?: { name: string; aggregator: \"scalar_brier\" | \"weighted_brier\" | \"count_based\" | \"cluster_summary\"; page_types: string[]; }[] | undefined; migration_from?: { pack: string; version: string; } | undefined; mapping_rules?: ({ kind: \"retype\"; from_type: string; to_type: string; subtype_field: \"kind\" | \"origin\" | \"format\" | \"subtype\" | \"legacy_type\" | \"period\" | \"domain\"; subtype?: string | undefined; path_filter?: string | undefined; slug_filter?: string | undefined; } | { kind: \"page_to_link\"; from_type: string; link_type: string; source_slug_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; target_slug_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; inverse?: string | undefined; preserve_notes?: boolean | undefined; } | { kind: \"page_to_alias\"; from_type: string; canonical_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; alias_slug_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; notes_from?: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; } | undefined; })[] | undefined; }, \"link_types\" | \"frontmatter_links\"> & Partial<Pick<{ api_version: \"gbrain-schema-pack-v1\"; name: string; version: string; description: string; gbrain_min_version: string; extends: string | null; borrow_from: { pack: string; types?: string[] | undefined; link_types?: string[] | undefined; }[]; page_types: { name: string; primitive: \"entity\" | \"temporal\" | \"concept\" | \"media\" | \"annotation\"; path_prefixes: string[]; aliases: string[]; extractable: boolean | { eval_dimensions: string[]; prompt_template?: string | undefined; fixture_corpus?: string | undefined; benchmark_min_recall?: number | undefined; verifier_path?: string | undefined; }; expert_routing: boolean; subtypes?: { name: string; when: { path_pattern?: string | undefined; frontmatter_field?: string | undefined; frontmatter_value?: string | number | boolean | undefined; }; }[] | undefined; identity_keys?: string[] | undefined; }[]; link_types: { name: string; inverse?: string | undefined; inference?: { regex?: string | undefined; page_type?: string | undefined; target_type?: string | undefined; ner_only?: boolean | undefined; } | undefined; temporal?: \"state\" | \"event\" | undefined; cardinality?: \"many\" | \"one_per_from\" | undefined; }[]; frontmatter_links: { page_type: string; fields: string[]; link_type: string; }[]; takes_kinds: string[]; enrichable_types: { type: string; rubric?: string | undefined; }[]; filing_rules: { kind: string; directory: string; examples: string[]; description?: string | undefined; }[]; author?: string | undefined; license?: string | undefined; homepage?: string | undefined; phases?: string[] | undefined; calibration_domains?: { name: string; aggregator: \"scalar_brier\" | \"weighted_brier\" | \"count_based\" | \"cluster_summary\"; page_types: string[]; }[] | undefined; migration_from?: { pack: string; version: string; } | undefined; mapping_rules?: ({ kind: \"retype\"; from_type: string; to_type: string; subtype_field: \"kind\" | \"origin\" | \"format\" | \"subtype\" | \"legacy_type\" | \"period\" | \"domain\"; subtype?: string | undefined; path_filter?: string | undefined; slug_filter?: string | undefined; } | { kind: \"page_to_link\"; from_type: string; link_type: string; source_slug_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; target_slug_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; inverse?: string | undefined; preserve_notes?: boolean | undefined; } | { kind: \"page_to_alias\"; from_type: string; canonical_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; alias_slug_from: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; }; notes_from?: \"slug\" | \"frontmatter\" | \"body_first_link\" | \"body_excerpt\" | { frontmatter_field: string; } | undefined; })[] | undefined; }, \"page_types\">>"
+          "Pick<{ api_version: \"gbrain-schema-pack-v1\"; name: string; version: string; description: string; gbrain_min_version: string; extends: string | null; borrow_from: { pack: string; types?: string[]; link_types?: string[]; }[]; page_types: { name: string; primitive: \"annotation\" | \"concept\" | \"entity\" | \"media\" | \"temporal\"; path_prefixes: string[]; aliases: string[]; extractable: boolean | { eval_dimensions: string[]; prompt_template?: string; fixture_corpus?: string; benchmark_min_recall?: number; verifier_path?: string; }; expert_routing: boolean; subtypes?: { name: string; when: { path_pattern?: string; frontmatter_field?: string; frontmatter_value?: string | number | boolean; }; }[]; identity_keys?: string[]; fact_target?: boolean; }[]; link_types: { name: string; inverse?: string; inference?: { regex?: string; page_type?: string; target_type?: string; ner_only?: boolean; }; temporal?: \"event\" | \"state\"; cardinality?: \"many\" | \"one_per_from\"; }[]; frontmatter_links: { page_type: string; fields: string[]; link_type: string; }[]; takes_kinds: string[]; enrichable_types: { type: string; rubric?: string; }[]; filing_rules: { kind: string; directory: string; examples: string[]; description?: string; }[]; author?: string; license?: string; homepage?: string; phases?: string[]; calibration_domains?: { name: string; aggregator: \"cluster_summary\" | \"count_based\" | \"scalar_brier\" | \"weighted_brier\"; page_types: string[]; }[]; migration_from?: { pack: string; version: string; }; mapping_rules?: ({ kind: \"retype\"; from_type: string; to_type: string; subtype_field: \"domain\" | \"format\" | \"kind\" | \"legacy_type\" | \"origin\" | \"period\" | \"subtype\"; subtype?: string; path_filter?: string; slug_filter?: string; } | { kind: \"page_to_link\"; from_type: string; link_type: string; source_slug_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; target_slug_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; inverse?: string; preserve_notes?: boolean; } | { kind: \"page_to_alias\"; from_type: string; canonical_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; alias_slug_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; notes_from?: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; })[]; }, \"frontmatter_links\" | \"link_types\"> & Partial<Pick<{ api_version: \"gbrain-schema-pack-v1\"; name: string; version: string; description: string; gbrain_min_version: string; extends: string | null; borrow_from: { pack: string; types?: string[]; link_types?: string[]; }[]; page_types: { name: string; primitive: \"annotation\" | \"concept\" | \"entity\" | \"media\" | \"temporal\"; path_prefixes: string[]; aliases: string[]; extractable: boolean | { eval_dimensions: string[]; prompt_template?: string; fixture_corpus?: string; benchmark_min_recall?: number; verifier_path?: string; }; expert_routing: boolean; subtypes?: { name: string; when: { path_pattern?: string; frontmatter_field?: string; frontmatter_value?: string | number | boolean; }; }[]; identity_keys?: string[]; fact_target?: boolean; }[]; link_types: { name: string; inverse?: string; inference?: { regex?: string; page_type?: string; target_type?: string; ner_only?: boolean; }; temporal?: \"event\" | \"state\"; cardinality?: \"many\" | \"one_per_from\"; }[]; frontmatter_links: { page_type: string; fields: string[]; link_type: string; }[]; takes_kinds: string[]; enrichable_types: { type: string; rubric?: string; }[]; filing_rules: { kind: string; directory: string; examples: string[]; description?: string; }[]; author?: string; license?: string; homepage?: string; phases?: string[]; calibration_domains?: { name: string; aggregator: \"cluster_summary\" | \"count_based\" | \"scalar_brier\" | \"weighted_brier\"; page_types: string[]; }[]; migration_from?: { pack: string; version: string; }; mapping_rules?: ({ kind: \"retype\"; from_type: string; to_type: string; subtype_field: \"domain\" | \"format\" | \"kind\" | \"legacy_type\" | \"origin\" | \"period\" | \"subtype\"; subtype?: string; path_filter?: string; slug_filter?: string; } | { kind: \"page_to_link\"; from_type: string; link_type: string; source_slug_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; target_slug_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; inverse?: string; preserve_notes?: boolean; } | { kind: \"page_to_alias\"; from_type: string; canonical_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; alias_slug_from: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; notes_from?: \"body_excerpt\" | \"body_first_link\" | \"frontmatter\" | \"slug\" | { frontmatter_field: string; }; })[]; }, \"page_types\">>"
         ]
       },
       {
@@ -10229,6 +10237,7 @@
           "private emitUnhealthy",
           "private engine",
           "private executeJob",
+          "private executeJobBody",
           "private executions",
           "private formatAbortMeta",
           "private formatEvictionTelemetry",
@@ -10393,6 +10402,7 @@
           "delegatedSlugPrefixes?: string[] | null | undefined",
           "effectiveSurface?: \"core\" | \"verbs\" | \"starter\" | \"full\" | undefined",
           "expiresAt?: number | undefined",
+          "externalIdentity?: { issuer: string; subject: string; matchedGroup: string; actor?: string; email?: string; name?: string; subjectKey?: string; actorTag?: string; } | undefined",
           "fenceProjectionDegraded?: boolean | undefined",
           "grantProfile?: string | null | undefined",
           "grantProjectionDegraded?: boolean | undefined",
@@ -10481,7 +10491,7 @@
           "publishGateKey?: \"mcp.publish_advisor\" | \"mcp.publish_episodes\" | \"mcp.publish_memory_settings\" | \"mcp.publish_skills\" | \"mcp.publish_wakeshift\" | undefined",
           "refuse?: ((ctx: OperationContext, params: Record<string, unknown>) => void) | undefined",
           "requiredScopes?: readonly string[] | undefined",
-          "scope?: \"agent\" | \"read\" | \"write\" | \"admin\" | \"sources_admin\" | \"users_admin\" | undefined",
+          "scope?: \"admin\" | \"agent\" | \"executor\" | \"files\" | \"read\" | \"sources_admin\" | \"users_admin\" | \"write\" | undefined",
           "verb?: boolean | undefined",
           "writeInference?: WriteInference | undefined"
         ],
@@ -10506,6 +10516,7 @@
           "emitNotice?: ((n: Notice) => void) | undefined",
           "emitResponseMeta?: ((key: string, value: unknown) => void) | undefined",
           "emitToolTail?: ((tail: { text?: string; meta?: Record<string, unknown>; }) => void) | undefined",
+          "endUser?: string | undefined",
           "enforcedWriteMember?: string | undefined",
           "engine: BrainEngine",
           "explicitReadBinding?: ExplicitReadBinding | undefined",
@@ -10563,11 +10574,12 @@
           "reason?: string | undefined",
           "receiptFields?: { operation: string; source_id: string; slug: string | null; principal_kind: string; principal_id: string; } | undefined",
           "requestId?: string | undefined",
+          "retryAfterMs?: number | undefined",
           "retryable?: boolean | undefined",
           "stack?: string | undefined",
           "suggestion?: string | undefined",
           "syncRefusal?: Record<string, unknown> | undefined",
-          "toJSON: () => { contract_version?: 1; not_admitted?: boolean; retryable?: boolean; writable_source_ids?: string[]; withdrawn?: WithdrawnDetail; fence_issues?: Record<string, unknown>[]; fence?: Record<string, unknown>; notices?: unknown[]; fix?: unknown; why?: string; reason?: string; write_error?: \"cancelled\" | \"checkpoint_validation_timeout\" | \"connection_inherited_read_only\" | \"connector_account_changed\" | \"connector_fence_below_timeline\" | \"connector_holds_exhausted\" | \"connector_intent_outdated\" | \"core_budget_exceeded\" | \"core_delete_owner_only\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"fact_already_expired\" | \"fence_unrenderable\" | \"idempotency_conflict\" | \"invalid_connector_text\" | \"invalid_params\" | \"invalid_source_uri\" | \"not_found\" | \"owner_marker_missing\" | \"owner_unavailable\" | \"page_body_rows_unreadable\" | \"page_body_segmented\" | \"page_identity_changed\" | \"page_not_found\" | \"permission_denied\" | \"preparation_stalled\" | \"purged_content\" | \"queue_capacity\" | \"readers_noncanonical\" | \"recovery_required\" | \"request_too_large\" | \"response_too_large\" | \"revision_changed\" | \"revision_conflict\" | \"revision_required\" | \"scope_denied\" | \"skill_bundle_required\" | \"source_changed\" | \"source_writeback_required\" | \"storage_error\" | \"tail_changed\" | \"take_row_collision\" | \"timeline_rows_would_be_removed\" | \"trust_lowering_refused\" | \"unsupported_mutation_protocol\" | \"withdrawal_capacity\" | \"write_capacity_backpressure\" | \"write_claim_lost\" | \"write_interrupted\" | \"write_outcome_unknown\" | \"write_pending\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"writer_admin_locked\" | \"writer_coordinator_required\" | \"writer_identity_invalid\" | \"writer_lock_unavailable\" | \"writer_not_initialized\" | \"writer_not_quiesced\" | \"writer_pool_capacity\" | \"writer_registration_required\" | \"writer_upgrade_required\"; request_id?: string; write_request?: WriteReceipt; error: ErrorCode; code: string; message: string; suggestion: string | undefined; docs: string | undefined; detail: string | undefined; protocol_version: number | undefined; }",
+          "toJSON: () => { contract_version?: 1; not_admitted?: boolean; retryable?: boolean; retry_after_ms?: number; writable_source_ids?: string[]; withdrawn?: WithdrawnDetail; fence_issues?: Record<string, unknown>[]; fence?: Record<string, unknown>; notices?: unknown[]; fix?: unknown; why?: string; reason?: string; write_error?: \"cancelled\" | \"checkpoint_validation_timeout\" | \"connection_inherited_read_only\" | \"connector_account_changed\" | \"connector_fence_below_timeline\" | \"connector_holds_exhausted\" | \"connector_intent_outdated\" | \"core_budget_exceeded\" | \"core_delete_owner_only\" | \"core_mark_owner_only\" | \"core_remote_edit_refused\" | \"fact_already_expired\" | \"fence_unrenderable\" | \"idempotency_conflict\" | \"invalid_connector_text\" | \"invalid_params\" | \"invalid_source_uri\" | \"not_found\" | \"owner_marker_missing\" | \"owner_unavailable\" | \"page_body_rows_unreadable\" | \"page_body_segmented\" | \"page_identity_changed\" | \"page_not_found\" | \"permission_denied\" | \"preparation_stalled\" | \"purged_content\" | \"queue_capacity\" | \"readers_noncanonical\" | \"recovery_required\" | \"request_too_large\" | \"response_too_large\" | \"revision_changed\" | \"revision_conflict\" | \"revision_required\" | \"scope_denied\" | \"skill_bundle_required\" | \"source_changed\" | \"source_writeback_required\" | \"storage_error\" | \"tail_changed\" | \"take_row_collision\" | \"timeline_rows_would_be_removed\" | \"trust_lowering_refused\" | \"unsupported_mutation_protocol\" | \"withdrawal_capacity\" | \"write_capacity_backpressure\" | \"write_claim_lost\" | \"write_interrupted\" | \"write_outcome_unknown\" | \"write_pending\" | \"write_quota_exhausted\" | \"write_quota_insufficient\" | \"writer_admin_locked\" | \"writer_coordinator_required\" | \"writer_identity_invalid\" | \"writer_lock_unavailable\" | \"writer_not_initialized\" | \"writer_not_quiesced\" | \"writer_pool_capacity\" | \"writer_registration_required\" | \"writer_upgrade_required\"; request_id?: string; write_request?: WriteReceipt; error: ErrorCode; code: string; message: string; suggestion: string | undefined; docs: string | undefined; detail: string | undefined; protocol_version: number | undefined; }",
           "why?: string | undefined",
           "withdrawn?: WithdrawnDetail | undefined",
           "writableSourceIds?: string[] | undefined",
@@ -15549,6 +15561,7 @@
         "members": [
           "agent_label?: string | undefined",
           "at: string | null",
+          "end_user?: string | undefined",
           "operation: string | null",
           "origin: \"request\" | \"maintenance\" | \"unrecorded\"",
           "principal: { kind: string; id: string; name: string | null; } | null",
