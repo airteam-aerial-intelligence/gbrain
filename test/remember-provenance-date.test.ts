@@ -14,7 +14,7 @@ import { parseFactsFence } from '../src/core/facts-fence.ts';
 import { provenanceDate } from '../src/core/ai/date-grounding.ts';
 
 const ENTITY = 'things/fictional-kiln';
-const engine = new PGLiteEngine();
+let engine: PGLiteEngine;
 async function call(op: string, args: Record<string, unknown>): Promise<Record<string, any>> {
   const result = await dispatchToolCall(engine, op, args, { remote: false, sourceId: 'default' });
   expect(result.isError).toBeFalsy();
@@ -25,7 +25,11 @@ const day = async (fact: string) => {
   return row!.valid_from === null ? null : new Date(row!.valid_from).toISOString().slice(0, 10);
 };
 
-beforeAll(async () => { await engine.connect({}); await engine.initSchema(); }, 180_000);
+beforeAll(async () => {
+  engine = new PGLiteEngine();
+  await engine.connect({});
+  await engine.initSchema();
+}, 180_000);
 afterAll(async () => { await engine.disconnect(); });
 
 describe('provenanceDate', () => {
