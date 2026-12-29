@@ -6765,6 +6765,11 @@ var init_config_runtime_keys = __esm(() => {
     "facts.dedup_veto",
     "think.trajectory_enabled",
     "think.remote_models",
+    "think.remote_max_rounds",
+    "think.remote_persist",
+    "jobs.remote_protected_allow",
+    "jobs.remote_max_usd",
+    "notify.sinks",
     "cycle.propose_takes.budget_usd",
     "cycle.grade_takes.budget_usd",
     "cycle.calibration_profile.budget_usd",
@@ -7664,6 +7669,10 @@ var init_config = __esm(() => {
     "facts.drain_budget_usd",
     "facts.drain_daily_budget_usd",
     "facts.drain_max_jobs",
+    "jobs.executor",
+    "executor.wake_url",
+    "executor.wake_secret_ref",
+    "executor.brain_id",
     "facts.absorb_retry.max_resubmits",
     "facts.extraction_prompt_appendix",
     "facts.extraction_junk_filter",
@@ -7968,6 +7977,7 @@ var init_config = __esm(() => {
     "sync.apply_held_deletions.source.",
     "persistence.adopt_local_edits.source.",
     "sources.auto_reconcile.source.",
+    "initiatives.",
     "connectors."
   ];
 });
@@ -8095,7 +8105,7 @@ function opError(code, message, suggestion, opts = {}) {
   e.contractVersion = 1;
   return e;
 }
-var wireRenderer = null, OperationError, notAdmittedWrites;
+var wireRenderer = null, OperationError, notAdmittedWrites, MCP_EXTRA_CONTENT;
 var init_contract = __esm(() => {
   init_types2();
   OperationError = class OperationError extends Error {
@@ -8116,6 +8126,7 @@ var init_contract = __esm(() => {
     fenceIssues;
     withdrawn;
     writableSourceIds;
+    retryAfterMs;
     syncRefusal;
     contractVersion;
     canonical;
@@ -8156,6 +8167,7 @@ var init_contract = __esm(() => {
         ...this.fenceIssues?.length ? { fence_issues: this.fenceIssues } : {},
         ...this.withdrawn ? { withdrawn: this.withdrawn } : {},
         ...this.writableSourceIds ? { writable_source_ids: this.writableSourceIds } : {},
+        ...this.retryAfterMs !== undefined ? { retry_after_ms: this.retryAfterMs } : {},
         ...this.retryable !== undefined ? { retryable: this.retryable } : {},
         ...provesNotAdmitted(this) ? { not_admitted: true } : {},
         ...this.contractVersion !== undefined ? { contract_version: this.contractVersion } : {}
@@ -8163,6 +8175,7 @@ var init_contract = __esm(() => {
     }
   };
   notAdmittedWrites = new WeakSet;
+  MCP_EXTRA_CONTENT = Symbol.for("gbrain.mcp_extra_content");
 });
 
 // src/core/trust/tier.ts
@@ -11949,7 +11962,7 @@ var BUNDLED, VALID_NAME;
 var init_schema_pack_resolver = __esm(() => {
   init_js_yaml();
   init_config();
-  BUNDLED = { "company-brain": { name: "company-brain", extends: "gbrain-base-v2", page_types: [{ name: "company", primitive: "entity", aliases: ["yc-company", "org", "people-org", "organization", "startup", "business"] }, { name: "customer", primitive: "entity" }, { name: "competitor", primitive: "entity" }, { name: "supplier", primitive: "entity" }, { name: "distributor", primitive: "entity" }, { name: "decision", primitive: "temporal" }, { name: "weekly", primitive: "temporal" }, { name: "extracted-facts", primitive: "annotation" }, { name: "sales", primitive: "concept" }, { name: "strategy", primitive: "concept" }, { name: "product", primitive: "concept" }, { name: "brand", primitive: "concept" }, { name: "ops", primitive: "concept" }, { name: "finance", primitive: "concept" }, { name: "runbook", primitive: "concept" }] }, "gbrain-base-v2": { name: "gbrain-base-v2", extends: null, page_types: [{ name: "person", primitive: "entity", aliases: ["people", "contact", "individual", "founder", "partner", "partner-profile"] }, { name: "company", primitive: "entity", aliases: ["yc-company", "product", "org", "people-org", "organization", "startup", "business"] }, { name: "account", primitive: "entity", aliases: ["crm"] }, { name: "media", primitive: "media", aliases: ["article", "video", "essay", "book", "podcast", "blog-post", "youtube-video", "podcast-episode"] }, { name: "tweet", primitive: "media", aliases: ["tweet-single", "tweet-thread", "tweet-bundle", "tweet-stub", "twitter-post"] }, { name: "social-digest", primitive: "temporal", aliases: ["social-digest-daily", "social-digest-monthly"] }, { name: "analysis", primitive: "media", aliases: ["pricing-analysis", "hiring-analysis", "market-analysis", "competitive-analysis", "research", "organization-research"] }, { name: "atom", primitive: "annotation", aliases: ["atom-extraction", "atom-manual", "atom-lore", "content-atom", "lore"] }, { name: "concept", primitive: "concept", aliases: ["concept-stub", "definition"] }, { name: "source", primitive: "media", aliases: ["sources/article", "source/article", "transcript", "ref"] }, { name: "deal", primitive: "temporal", aliases: ["investment", "term-sheet"] }, { name: "email", primitive: "temporal", aliases: ["email-thread"] }, { name: "slack", primitive: "temporal", aliases: ["slack-message", "slack-thread"] }, { name: "imessage", primitive: "temporal" }, { name: "meeting", primitive: "temporal" }, { name: "conversation", primitive: "temporal" }, { name: "writing", primitive: "media", aliases: ["draft", "post-draft"] }, { name: "project", primitive: "concept", aliases: ["initiative", "workstream"] }, { name: "note", primitive: "concept", aliases: ["memo", "anecdote", "insight", "principle", "framework"] }, { name: "event", primitive: "temporal" }, { name: "diary", primitive: "temporal" }, { name: "facts", primitive: "annotation" }, { name: "rule", primitive: "annotation" }, { name: "household", primitive: "annotation" }, { name: "agent_policy", primitive: "annotation" }, { name: "agent_action", primitive: "annotation" }, { name: "question", primitive: "annotation" }, { name: "code", primitive: "media" }, { name: "extract_receipt", primitive: "annotation" }, { name: "stored-object", primitive: "annotation" }, { name: "image", primitive: "media" }, { name: "synthesis", primitive: "annotation" }] }, "gbrain-base": { name: "gbrain-base", extends: null, page_types: [{ name: "writing", primitive: "media" }, { name: "analysis", primitive: "media" }, { name: "guide", primitive: "media" }, { name: "hardware", primitive: "media" }, { name: "architecture", primitive: "media" }, { name: "concept", primitive: "concept" }, { name: "person", primitive: "entity" }, { name: "company", primitive: "entity" }, { name: "deal", primitive: "temporal" }, { name: "yc", primitive: "entity" }, { name: "civic", primitive: "entity" }, { name: "project", primitive: "concept" }, { name: "source", primitive: "media" }, { name: "media", primitive: "media" }, { name: "email", primitive: "temporal" }, { name: "slack", primitive: "temporal" }, { name: "imessage", primitive: "temporal" }, { name: "calendar-event", primitive: "temporal" }, { name: "note", primitive: "concept" }, { name: "meeting", primitive: "temporal" }, { name: "conversation", primitive: "temporal" }, { name: "atom", primitive: "annotation" }, { name: "event", primitive: "temporal" }, { name: "diary", primitive: "temporal" }, { name: "code", primitive: "media" }, { name: "image", primitive: "media" }, { name: "synthesis", primitive: "annotation" }, { name: "facts", primitive: "annotation" }, { name: "household", primitive: "annotation" }, { name: "rule", primitive: "annotation" }, { name: "agent_policy", primitive: "annotation" }, { name: "agent_action", primitive: "annotation" }, { name: "question", primitive: "annotation" }, { name: "extract_receipt", primitive: "annotation" }] }, "gbrain-creator": { name: "gbrain-creator", extends: "gbrain-base", page_types: [{ name: "atom", primitive: "concept" }] }, "gbrain-engineer": { name: "gbrain-engineer", extends: "gbrain-base", borrow_from: [{ pack: "gbrain-base", types: ["code", "project"] }], page_types: [{ name: "learning", primitive: "annotation" }] }, "gbrain-everything": { name: "gbrain-everything", extends: "gbrain-investor", borrow_from: [{ pack: "gbrain-creator", types: ["atom"] }, { pack: "gbrain-engineer", types: ["learning"] }], page_types: [] }, "gbrain-investor": { name: "gbrain-investor", extends: "gbrain-base", borrow_from: [{ pack: "gbrain-base", types: ["deal", "person", "company", "yc"] }], page_types: [{ name: "thesis", primitive: "concept" }, { name: "bet_resolution_log", primitive: "temporal" }] }, "gbrain-recommended": { name: "gbrain-recommended", extends: "gbrain-base", page_types: [{ name: "deal", primitive: "temporal" }, { name: "meeting", primitive: "temporal" }, { name: "concept", primitive: "concept" }, { name: "project", primitive: "entity" }, { name: "source", primitive: "media" }, { name: "daily", primitive: "temporal" }, { name: "personal", primitive: "annotation" }, { name: "civic", primitive: "entity" }, { name: "original", primitive: "concept" }, { name: "place", primitive: "entity" }, { name: "trip", primitive: "temporal" }, { name: "writing", primitive: "media" }] } };
+  BUNDLED = { "company-brain": { name: "company-brain", extends: "gbrain-base-v2", page_types: [{ name: "company", primitive: "entity", aliases: ["yc-company", "org", "people-org", "organization", "startup", "business"] }, { name: "customer", primitive: "entity" }, { name: "competitor", primitive: "entity" }, { name: "supplier", primitive: "entity" }, { name: "distributor", primitive: "entity" }, { name: "decision", primitive: "temporal" }, { name: "weekly", primitive: "temporal" }, { name: "extracted-facts", primitive: "annotation" }, { name: "sales", primitive: "concept" }, { name: "strategy", primitive: "concept" }, { name: "product", primitive: "concept" }, { name: "brand", primitive: "concept" }, { name: "ops", primitive: "concept" }, { name: "finance", primitive: "concept" }, { name: "runbook", primitive: "concept" }] }, "gbrain-base-v2": { name: "gbrain-base-v2", extends: null, page_types: [{ name: "person", primitive: "entity", aliases: ["people", "contact", "individual", "founder", "partner", "partner-profile"] }, { name: "company", primitive: "entity", aliases: ["yc-company", "product", "org", "people-org", "organization", "startup", "business"] }, { name: "account", primitive: "entity", aliases: ["crm"] }, { name: "media", primitive: "media", aliases: ["article", "video", "essay", "book", "podcast", "blog-post", "youtube-video", "podcast-episode"] }, { name: "tweet", primitive: "media", aliases: ["tweet-single", "tweet-thread", "tweet-bundle", "tweet-stub", "twitter-post"] }, { name: "social-digest", primitive: "temporal", aliases: ["social-digest-daily", "social-digest-monthly"] }, { name: "analysis", primitive: "media", aliases: ["pricing-analysis", "hiring-analysis", "market-analysis", "competitive-analysis", "research", "organization-research"] }, { name: "atom", primitive: "annotation", aliases: ["atom-extraction", "atom-manual", "atom-lore", "content-atom", "lore"] }, { name: "concept", primitive: "concept", aliases: ["concept-stub", "definition"] }, { name: "source", primitive: "media", aliases: ["sources/article", "source/article", "transcript", "ref"] }, { name: "deal", primitive: "temporal", aliases: ["investment", "term-sheet"] }, { name: "email", primitive: "temporal", aliases: ["email-thread"] }, { name: "slack", primitive: "temporal", aliases: ["slack-message", "slack-thread"] }, { name: "imessage", primitive: "temporal" }, { name: "meeting", primitive: "temporal" }, { name: "conversation", primitive: "temporal" }, { name: "writing", primitive: "media", aliases: ["draft", "post-draft"] }, { name: "project", primitive: "concept", aliases: ["initiative", "workstream"] }, { name: "note", primitive: "concept", aliases: ["memo", "anecdote", "insight", "principle", "framework"] }, { name: "event", primitive: "temporal" }, { name: "diary", primitive: "temporal" }, { name: "facts", primitive: "annotation" }, { name: "rule", primitive: "annotation" }, { name: "household", primitive: "annotation" }, { name: "agent_policy", primitive: "annotation" }, { name: "agent_action", primitive: "annotation" }, { name: "question", primitive: "annotation" }, { name: "code", primitive: "media" }, { name: "extract_receipt", primitive: "annotation" }, { name: "stored-object", primitive: "annotation" }, { name: "image", primitive: "media" }, { name: "synthesis", primitive: "annotation" }] }, "gbrain-base": { name: "gbrain-base", extends: null, page_types: [{ name: "writing", primitive: "media" }, { name: "analysis", primitive: "media" }, { name: "guide", primitive: "media" }, { name: "hardware", primitive: "media" }, { name: "architecture", primitive: "media" }, { name: "concept", primitive: "concept" }, { name: "person", primitive: "entity" }, { name: "company", primitive: "entity" }, { name: "deal", primitive: "temporal" }, { name: "yc", primitive: "entity" }, { name: "civic", primitive: "entity" }, { name: "project", primitive: "concept" }, { name: "source", primitive: "media" }, { name: "media", primitive: "media" }, { name: "email", primitive: "temporal" }, { name: "slack", primitive: "temporal" }, { name: "imessage", primitive: "temporal" }, { name: "calendar-event", primitive: "temporal" }, { name: "note", primitive: "concept" }, { name: "meeting", primitive: "temporal" }, { name: "conversation", primitive: "temporal" }, { name: "atom", primitive: "annotation" }, { name: "event", primitive: "temporal" }, { name: "diary", primitive: "temporal" }, { name: "code", primitive: "media" }, { name: "image", primitive: "media" }, { name: "synthesis", primitive: "annotation" }, { name: "facts", primitive: "annotation" }, { name: "household", primitive: "annotation" }, { name: "rule", primitive: "annotation" }, { name: "agent_policy", primitive: "annotation" }, { name: "agent_action", primitive: "annotation" }, { name: "question", primitive: "annotation" }, { name: "extract_receipt", primitive: "annotation" }] }, "gbrain-creator": { name: "gbrain-creator", extends: "gbrain-base", page_types: [{ name: "atom", primitive: "concept" }] }, "gbrain-engineer": { name: "gbrain-engineer", extends: "gbrain-base", borrow_from: [{ pack: "gbrain-base", types: ["code", "project"] }], page_types: [{ name: "learning", primitive: "annotation" }] }, "gbrain-everything": { name: "gbrain-everything", extends: "gbrain-investor", borrow_from: [{ pack: "gbrain-creator", types: ["atom"] }, { pack: "gbrain-engineer", types: ["learning"] }], page_types: [] }, "gbrain-initiatives": { name: "gbrain-initiatives", extends: "gbrain-base-v2", page_types: [{ name: "idea", primitive: "concept" }, { name: "initiative", primitive: "concept" }, { name: "initiative-doc", primitive: "concept" }, { name: "project", primitive: "concept", aliases: ["workstream"] }] }, "gbrain-investor": { name: "gbrain-investor", extends: "gbrain-base", borrow_from: [{ pack: "gbrain-base", types: ["deal", "person", "company", "yc"] }], page_types: [{ name: "thesis", primitive: "concept" }, { name: "bet_resolution_log", primitive: "temporal" }] }, "gbrain-recommended": { name: "gbrain-recommended", extends: "gbrain-base", page_types: [{ name: "deal", primitive: "temporal" }, { name: "meeting", primitive: "temporal" }, { name: "concept", primitive: "concept" }, { name: "project", primitive: "entity" }, { name: "source", primitive: "media" }, { name: "daily", primitive: "temporal" }, { name: "personal", primitive: "annotation" }, { name: "civic", primitive: "entity" }, { name: "original", primitive: "concept" }, { name: "place", primitive: "entity" }, { name: "trip", primitive: "temporal" }, { name: "writing", primitive: "media" }] } };
   VALID_NAME = /^[a-z0-9._-]+$/;
 });
 
@@ -12615,7 +12628,10 @@ var init_scope = __esm(() => {
     "skill_publisher",
     "skills_member_self",
     "memory_confirm",
+    "files",
+    "declare_end_user",
     "known_names",
+    "executor",
     "work_read",
     "work_claim",
     "work_report",
@@ -12624,6 +12640,9 @@ var init_scope = __esm(() => {
   ALLOWED_SCOPES_LIST = Object.freeze([
     "admin",
     "agent",
+    "declare_end_user",
+    "executor",
+    "files",
     "known_names",
     "memory_confirm",
     "read",
@@ -12642,7 +12661,7 @@ var init_scope = __esm(() => {
   DCR_MACHINE_SCOPES = new Set(["read"]);
   LOCAL_CLI_ONLY_SCOPES = new Set(["memory_confirm"]);
   IMPLIES = {
-    admin: new Set(["admin", "sources_admin", "users_admin", "write", "read", "known_names"]),
+    admin: new Set(["admin", "sources_admin", "users_admin", "write", "read", "files", "known_names"]),
     write: new Set(["write", "read"]),
     sources_admin: new Set(["sources_admin"]),
     users_admin: new Set(["users_admin"]),
@@ -12652,7 +12671,10 @@ var init_scope = __esm(() => {
     skill_publisher: new Set(["skill_publisher"]),
     skills_member_self: new Set(["skills_member_self"]),
     memory_confirm: new Set(["memory_confirm"]),
+    files: new Set(["files"]),
+    declare_end_user: new Set(["declare_end_user"]),
     known_names: new Set(["known_names"]),
+    executor: new Set(["executor"]),
     work_read: new Set(["work_read"]),
     work_claim: new Set(["work_claim"]),
     work_report: new Set(["work_report"]),
@@ -12943,7 +12965,15 @@ var init_actor_model = __esm(() => {
     "log_action",
     "policy_reserve",
     "correct",
-    "save_scoped_correction"
+    "save_scoped_correction",
+    "takes_proposal_accept",
+    "takes_proposal_reject",
+    "initiative_start",
+    "initiative_bind_slack",
+    "finish_initiative",
+    "initiative_merge_apply",
+    "idea_submit",
+    "idea_resolve"
   ]);
 });
 

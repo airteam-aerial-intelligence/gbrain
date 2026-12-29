@@ -5,7 +5,7 @@
 <!-- Regenerate: bun run build:cli-reference (or bun run regen:all) -->
 <!-- Freshness-guarded by bun run check:cli-reference (scripts/ci-doc-checks.sh and bun run verify). -->
 
-Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **285 commands**, **827 flags**, **4 `--json` fields**, **618 config keys**, and **1123 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
+Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **293 commands**, **849 flags**, **4 `--json` fields**, **627 config keys**, and **1137 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
 
 Run `gbrain <command> --help` for full usage, subcommands, and examples. For MCP tools, see [MCP tool reference](mcp/TOOL_REFERENCE.md) (starter surface) and [MCP tool catalog](TOOL_CATALOG.md) (full MCP catalog).
 
@@ -225,6 +225,10 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | --- | --- | --- |
 | `gbrain notability-eval` | — | Run `gbrain notability-eval --help`. |
 | `gbrain notices` | — | Mute/unmute coaching notices; manage week-1 discovery tip |
+| `gbrain notify-backfill` | `--id`, `--limit`, `--min-weight`, `--sink` | Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). |
+| `gbrain notify-drain` | — | Deliver every due notification now, once (a running `gbrain serve --http` does this every 10 s). |
+| `gbrain notify-retry` | `--sink` | Put deliveries that gave up (status failed) back in the queue, e.g. after fixing a token or inviting the app to the channel. |
+| `gbrain notify-status` | — | Outbound notification sinks (notify.sinks / GBRAIN_NOTIFY_SINKS): each sink, whether this host can deliver it, and the delivery queue by sink, event and status. |
 
 ### O
 
@@ -379,6 +383,10 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain takes` | — | Run `gbrain takes --help`. |
 | `gbrain takes-calibration` | `--bucket-size`, `--holder` | Calibration curve: resolved correct/incorrect bets binned by stated weight; observed vs predicted per bucket. |
 | `gbrain takes-list` | `--active`, `--holder`, `--kind`, `--limit`, `--min-trust`, `--offset`, `--page-slug`, `--resolved`, `--sort-by` | List takes (typed/weighted/attributed claims) filtered by holder/kind/active/etc. |
+| `gbrain takes-proposal-accept` | `--claim`, `--holder`, `--id`, `--kind`, `--request-id`, `--weight` | Accept a pending take proposal: writes it as a take into the page's takes fence (markdown-canonical, the same write takes_add makes) and marks the proposal accepted. |
+| `gbrain takes-proposal-get` | `--id` | Read one take proposal by id (any status): claim, kind, holder, weight, page, and the decision once made. |
+| `gbrain takes-proposal-reject` | `--id`, `--reason`, `--request-id` | Reject a pending take proposal (optional reason). |
+| `gbrain takes-proposals-list` | `--holder`, `--kind`, `--limit`, `--min-weight`, `--offset`, `--page-slug`, `--status` | List take proposals: claims the dream cycle proposed from pages, waiting for review (accept with takes_proposal_accept, reject with takes_proposal_reject). |
 | `gbrain takes-scorecard` | `--domain-prefix`, `--group-by`, `--holder`, `--min-n`, `--since`, `--until` | Calibration scorecard for resolved bets: counts, accuracy, Brier (correct ∨ incorrect only), partial_rate. |
 | `gbrain takes-search` | `--limit`, `--min-trust`, `--query` | Keyword search across takes (pg_trgm similarity over claim text) |
 | `gbrain telemetry` | — | Opt-in usage telemetry: off unless you say yes; show prints what is sent |
@@ -412,7 +420,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | `gbrain wakeshift` | — | Run `gbrain wakeshift --help`. |
 | `gbrain wanted` | `--count-only`, `--limit`, `--offset`, `--source-id` | Link targets that have no page yet, most-referenced first: each was written as a link but its page does not exist, so no edge exists. |
 | `gbrain watch` | — | Push-based context: pipe conversation turns in, volunteered brain pages stream out (#2095) |
-| `gbrain whoami` | — | Your identity: transport, scopes and, over OAuth, client, source_id and federated_read. |
+| `gbrain whoami` | — | Your identity: transport, scopes and, over OAuth, client, source_id, federated_read and end_user. |
 | `gbrain whois` | `--query`, `--source-id`, `--types` | Exact identity lookup: entity pages whose email, phone, title or declared alias equals an email address, phone number or name, ignoring case, accents and quotes; phones compare in one canonical form (+, country code, digits). |
 | `gbrain whoknows` | — | Run `gbrain whoknows --help`. |
 | `gbrain works` | — | Manage first-party published works catalog (alias: published-works) |
@@ -431,7 +439,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 
 ## Config key namespaces
 
-All 618 contracted configuration keys grouped by namespace (read/write via `gbrain config get <key>` and `gbrain config set <key> <value>`; full list in [`docs/contracts/public-surface.json`](contracts/public-surface.json)).
+All 627 contracted configuration keys grouped by namespace (read/write via `gbrain config get <key>` and `gbrain config set <key> <value>`; full list in [`docs/contracts/public-surface.json`](contracts/public-surface.json)).
 
 | Namespace | Keys |
 | --- | ---: |
@@ -460,6 +468,7 @@ All 618 contracted configuration keys grouped by namespace (read/write via `gbra
 | `entity_identity.*` | 1 |
 | `episodes.*` | 5 |
 | `eval.*` | 2 |
+| `executor.*` | 3 |
 | `extraction.*` | 1 |
 | `facts.*` | 21 |
 | `feedback.*` | 9 |
@@ -475,6 +484,7 @@ All 618 contracted configuration keys grouped by namespace (read/write via `gbra
 | `import.*` | 2 |
 | `ingestion.*` | 5 |
 | `integrations.*` | 1 |
+| `jobs.*` | 3 |
 | `learning.*` | 1 |
 | `ledger.*` | 1 |
 | `libraries.*` | 6 |
@@ -488,6 +498,7 @@ All 618 contracted configuration keys grouped by namespace (read/write via `gbra
 | `mentions.*` | 9 |
 | `migrate.*` | 1 |
 | `models.*` | 25 |
+| `notify.*` | 1 |
 | `oauth.*` | 2 |
 | `orphans.*` | 2 |
 | `pages.*` | 3 |
@@ -516,7 +527,7 @@ All 618 contracted configuration keys grouped by namespace (read/write via `gbra
 | `storage.*` | 1 |
 | `sync.*` | 27 |
 | `takes.*` | 3 |
-| `think.*` | 6 |
+| `think.*` | 8 |
 | `transcripts.*` | 10 |
 | `trust.*` | 2 |
 | `value.*` | 1 |
@@ -528,13 +539,13 @@ All 618 contracted configuration keys grouped by namespace (read/write via `gbra
 
 ## Exit codes
 
-Summary of all 1123 registered error codes in [`docs/contracts/public-surface.json`](contracts/public-surface.json). See [error codes guide](guides/error-codes.md) and [error codes catalog](reference/error-codes-catalog.md) for per-code recovery guidance.
+Summary of all 1137 registered error codes in [`docs/contracts/public-surface.json`](contracts/public-surface.json). See [error codes guide](guides/error-codes.md) and [error codes catalog](reference/error-codes-catalog.md) for per-code recovery guidance.
 
 | Exit code | Count | Registered codes |
 | ---: | ---: | --- |
 | 0 | 3 | `maintenance_disabled`, `maintenance_owned_by_autopilot`, `maintenance_owned_by_serve` |
-| 1 | 1016 | `absent_from_worktree`, `access_command_failed`, `access_denied_test_user`, `access_env_missing`, `access_identity_unavailable`, +1011 more |
-| 2 | 53 | `creds_already_exists`, `creds_env_missing`, `creds_input_invalid`, `creds_secret_empty`, `creds_stdin_tty`, +48 more |
+| 1 | 1028 | `absent_from_worktree`, `access_command_failed`, `access_denied_test_user`, `access_env_missing`, `access_identity_unavailable`, +1023 more |
+| 2 | 55 | `creds_already_exists`, `creds_env_missing`, `creds_input_invalid`, `creds_secret_empty`, `creds_stdin_tty`, +50 more |
 | 3 | 28 | `access_labelled_only_owner`, `bulk_purge_aborted`, `confirmation_required`, `custody_unprotected_loss`, `downgrade_blocked_deferred_writes`, +23 more |
 | 4 | 1 | `push_unconfirmed` |
 | 10 | 1 | `write_pending` |

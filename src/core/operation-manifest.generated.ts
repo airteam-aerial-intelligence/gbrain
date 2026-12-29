@@ -6309,7 +6309,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
   },
   {
     "name": "plan_maintenance",
-    "description": "Plan work items for an agentic maintenance phase (synthesize, patterns, drift, enrich_thin). Each item carries instructions, context, the slug prefixes its result may write, the read operations its agent may use, and a spend cap.",
+    "description": "Plan work items for an agentic maintenance phase (synthesize, patterns, drift). Each item carries instructions, context, the slug prefixes its result may write, the read operations its agent may use, and a spend cap.",
     "params": {
       "phase": {
         "type": "string",
