@@ -4,7 +4,7 @@
  * `v0:<timestamp>:<raw body>`, timestamp within 5 minutes, constant-time compare), then the click is queued in the
  * outbox (`slack.interaction`) and acknowledged at once: Slack wants a 2xx within 3 s, and the decision (users.info,
  * the take write, chat.update) runs from the queue (sinks/slack.ts). Only clicks on our own buttons, from an
- * interactive slack sink's channel, are queued; anything else is acknowledged and dropped.
+ * interactive slack sink's channel or the channel a fact proposal was posted in, are queued; anything else is acknowledged and dropped.
  */
 import { createHmac } from 'node:crypto';
 import type { BrainEngine } from '../engine.ts';
@@ -13,7 +13,7 @@ import { loadSinks, sinkEnabled, type SinkConfig } from './config.ts';
 import { enqueue } from './outbox.ts';
 import { kickDispatcher } from './emit.ts';
 import { ACCEPT_ACTION, FACT_ACCEPT_ACTION, FACT_REJECT_ACTION, REJECT_ACTION } from './sinks/slack-blocks.ts';
-import { SLACK_INTERACTION_EVENT, slackSettings, type InteractionPayload } from './sinks/slack.ts';
+import { SLACK_INTERACTION_EVENT, clickChannelAllowed, slackSettings, type InteractionPayload } from './sinks/slack.ts';
 
 /** What each of our buttons decides. */
 const ACTIONS: Readonly<Record<string, Pick<InteractionPayload, 'action' | 'target'>>> = {
@@ -79,9 +79,9 @@ export async function receiveSlackInteraction(engine: BrainEngine, req: { body: 
   const channel = typeof payload.channel?.id === 'string' ? payload.channel.id : typeof payload.container?.channel_id === 'string' ? payload.container.channel_id : '';
   if (!match || !userId || !channel) return { status: 200, queued: false, reason: 'incomplete action' };
   const sink = sinks.find(s => s.config.name === match[1]);
-  if (!sink || sink.channel !== channel) return { status: 200, queued: false, reason: 'action from another sink or channel' };
   const messageTs = typeof payload.container?.message_ts === 'string' ? payload.container.message_ts : typeof payload.message?.ts === 'string' ? payload.message.ts : null;
   const click: InteractionPayload = { user_id: userId, ...ACTIONS[action.action_id]!, proposal_id: Number(match[2]), channel, message_ts: messageTs };
+  if (!sink || !await clickChannelAllowed(engine, sink.config.name, sink.channel, click)) return { status: 200, queued: false, reason: 'action from another sink or channel' };
   const actionTs = typeof action.action_ts === 'string' ? action.action_ts : String(Date.now() / 1000);
   const queued = await enqueue(engine, { sink: sink.config.name, event: SLACK_INTERACTION_EVENT,
     subject: `slack_action:${userId}:${actionTs}`, payload: click as unknown as Record<string, unknown> });
