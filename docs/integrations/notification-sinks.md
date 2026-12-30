@@ -21,6 +21,30 @@ hear about that too, and the Slack message is edited to show the decision.
 The proposal snapshot: `id`, `source_id`, `page_slug`, `claim`, `kind`, `holder`, `weight`, `domain`, `status`,
 `proposed_at`, `promoted_row_num`, `acted_by`, `acted_at`, `acted_via`, `reason`.
 
+### Fact replacement proposals
+
+The conflict check (`gbrain decide enable conflict`) and the claim-conflict lane suggest that a newer fact makes an
+older one outdated. Those suggestions go to the sinks too, with the same buttons:
+
+| Event | When |
+|---|---|
+| `fact_proposal.created` | a sweep wrote the suggestion, or `gbrain notify-backfill --facts` queued an existing one |
+| `fact_proposal.accepted` | it was accepted: the old fact is marked outdated and points to the newer one |
+| `fact_proposal.rejected` | it was rejected: both facts stay |
+| `fact_proposal.stale` | a fact changed since, so nothing was replaced |
+| `fact_proposal.undone` | an accept was undone (`gbrain decide proposals undo <id>`) |
+
+The payload is `fact_proposal`: `id`, `source_id`, `page_slug`, `status`, `p_supersede`, `new_fact` and `old_fact`
+(`id`, `text`, `date`), `created_at`, `acted_at`, `acted_by`, `acted_via`.
+
+- Only `page_prefixes` and `sources` filter these events; they have no weight, kind or holder.
+- A pair is sent only while both facts are `world`-visible.
+- A sink without an `events` list receives these as well. List the events to choose.
+- A click can't let a less trusted fact replace a more trusted one. The clicker is told that the owner has to confirm
+  it on the brain host, and the suggestion stays pending.
+- Add the `fact_proposal.*` names to a config only once every host runs a version that knows them. An older version
+  treats an unknown event as an invalid config and sends nothing.
+
 ## Configuration
 
 One JSON array of sinks, in the environment (`GBRAIN_NOTIFY_SINKS`, wins) or the brain's config:
@@ -36,7 +60,7 @@ Every sink has:
 | `name` | Unique, `[a-z0-9-]`, at most 40 characters. Recorded on each queued delivery. |
 | `type` | `slack`, `webhook`, or a type you registered. |
 | `enabled` | Default `true`. A disabled sink queues and delivers nothing. |
-| `events` | The events it receives; default all three. |
+| `events` | The events it receives; default every event. |
 | `filter` | Optional: `min_weight` (0..1), `kinds` (`fact`/`take`/`bet`/`hunch`), `page_prefixes` (slug prefixes such as `projects/`), `holders`, `sources`. Applies to every event of the proposal. |
 
 Credentials never go in this config: a sink names the environment variables that hold them.
@@ -126,6 +150,7 @@ gbrain notify-status                                   # sinks, readiness, queue
 gbrain notify-backfill --limit 10 --min-weight 0.7     # queue already-pending proposals (highest weight first)
 gbrain notify-backfill --id 42                         # queue exactly one proposal, e.g. to test a sink
 gbrain notify-backfill --limit 10 --dry-run            # what would be queued
+gbrain notify-backfill --facts --limit 10              # pending fact replacement proposals instead (oldest first)
 gbrain notify-drain                                    # deliver everything due now, once
 gbrain notify-retry [--sink team]                      # requeue deliveries that gave up
 ```

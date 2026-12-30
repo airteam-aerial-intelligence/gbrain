@@ -103,6 +103,8 @@ interface SweepContext {
   now: () => number;
   result: ConflictSweepResult;
   receipts: Promise<void>[];
+  /** Proposals this sweep wrote, announced to the notification sinks when it ends. */
+  proposed: number[];
   signal?: AbortSignal;
   /** Withdrawal review is on: a swept fact re-queues withdrawn claims it may restate. */
   reviewWithdraw: boolean;
@@ -200,7 +202,7 @@ async function judgePairs(ctx: SweepContext, fact: SweepFact, claim: PairFact, o
           direction: proposalDirection(claim.id, candidate.id), p_supersede: supersedeProbability(answer), threshold: policy.threshold ?? null,
           proposal_floor: ctx.floor, model_resolved: sub.model_resolved || null,
         });
-        if (proposalId !== null) result.proposals++;
+        if (proposalId !== null) { result.proposals++; ctx.proposed.push(proposalId); }
       }
     }
     ctx.receipts.push(writeReceipts(engine, {
@@ -286,7 +288,7 @@ export async function runConflictSweep(engine: BrainEngine, opts: ConflictSweepO
   const start = opts.since ?? stored!;
   const ctx: SweepContext = {
     engine, cfg, policy, floor: proposalFloor(snapshot, policy.thresholdSource === 'override' ? undefined : policy.calibration?.proposal_floor), sweepId: result.sweep_id, sourceId, salt: await receiptSalt(engine),
-    judged: new Set(), pairIndex: 0, deadlineMs: opts.deadlineMs ?? SWEEP_REQUEST_DEADLINE_MS, now, result, receipts: [], signal: opts.signal,
+    judged: new Set(), pairIndex: 0, deadlineMs: opts.deadlineMs ?? SWEEP_REQUEST_DEADLINE_MS, now, result, receipts: [], proposed: [], signal: opts.signal,
     reviewWithdraw: reviewKindEnabled(snapshot, 'withdraw'),
     cosineBands: parseS9ConflictBandOverrides(snapshot?.[S9_CONFLICT_BANDS_KEY]),
   };
@@ -313,6 +315,7 @@ export async function runConflictSweep(engine: BrainEngine, opts: ConflictSweepO
   result.watermark = { from: start, to: next };
   await Promise.all(ctx.receipts);
   await flushDecideWrites();
+  if (ctx.proposed.length > 0) await (await import('../../notifications/emit-facts.ts')).emitFactProposalEvent(engine, 'fact_proposal.created', ctx.proposed);
   return result;
 }
 

@@ -12,8 +12,14 @@ import { safeHexEqual } from '../timing-safe.ts';
 import { loadSinks, sinkEnabled, type SinkConfig } from './config.ts';
 import { enqueue } from './outbox.ts';
 import { kickDispatcher } from './emit.ts';
-import { ACCEPT_ACTION, REJECT_ACTION } from './sinks/slack-blocks.ts';
+import { ACCEPT_ACTION, FACT_ACCEPT_ACTION, FACT_REJECT_ACTION, REJECT_ACTION } from './sinks/slack-blocks.ts';
 import { SLACK_INTERACTION_EVENT, slackSettings, type InteractionPayload } from './sinks/slack.ts';
+
+/** What each of our buttons decides. */
+const ACTIONS: Readonly<Record<string, Pick<InteractionPayload, 'action' | 'target'>>> = {
+  [ACCEPT_ACTION]: { action: 'accept' }, [REJECT_ACTION]: { action: 'reject' },
+  [FACT_ACCEPT_ACTION]: { action: 'accept', target: 'fact' }, [FACT_REJECT_ACTION]: { action: 'reject', target: 'fact' },
+};
 
 export const SLACK_INTERACTIONS_PATH = '/integrations/slack/interactions';
 const MAX_SKEW_SECONDS = 300;
@@ -66,7 +72,7 @@ export async function receiveSlackInteraction(engine: BrainEngine, req: { body: 
     return { status: 200, queued: false, reason: 'unparseable payload' };
   }
   if (payload?.type !== 'block_actions' || !Array.isArray(payload.actions)) return { status: 200, queued: false, reason: `ignored ${String(payload?.type)}` };
-  const action = payload.actions.find((a: any) => a?.action_id === ACCEPT_ACTION || a?.action_id === REJECT_ACTION);
+  const action = payload.actions.find((a: any) => typeof a?.action_id === 'string' && Object.hasOwn(ACTIONS, a.action_id));
   if (!action) return { status: 200, queued: false, reason: 'not a gbrain action' };
   const match = /^([a-z0-9][a-z0-9-]{0,39}):(\d{1,15})$/.exec(String(action.value ?? ''));
   const userId = typeof payload.user?.id === 'string' ? payload.user.id : '';
@@ -75,7 +81,7 @@ export async function receiveSlackInteraction(engine: BrainEngine, req: { body: 
   const sink = sinks.find(s => s.config.name === match[1]);
   if (!sink || sink.channel !== channel) return { status: 200, queued: false, reason: 'action from another sink or channel' };
   const messageTs = typeof payload.container?.message_ts === 'string' ? payload.container.message_ts : typeof payload.message?.ts === 'string' ? payload.message.ts : null;
-  const click: InteractionPayload = { user_id: userId, action: action.action_id === ACCEPT_ACTION ? 'accept' : 'reject', proposal_id: Number(match[2]), channel, message_ts: messageTs };
+  const click: InteractionPayload = { user_id: userId, ...ACTIONS[action.action_id]!, proposal_id: Number(match[2]), channel, message_ts: messageTs };
   const actionTs = typeof action.action_ts === 'string' ? action.action_ts : String(Date.now() / 1000);
   const queued = await enqueue(engine, { sink: sink.config.name, event: SLACK_INTERACTION_EVENT,
     subject: `slack_action:${userId}:${actionTs}`, payload: click as unknown as Record<string, unknown> });

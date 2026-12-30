@@ -5,7 +5,7 @@
 <!-- Regenerate: bun run build:cli-reference (or bun run regen:all) -->
 <!-- Freshness-guarded by bun run check:cli-reference (scripts/ci-doc-checks.sh and bun run verify). -->
 
-Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **293 commands**, **849 flags**, **4 `--json` fields**, **627 config keys**, and **1137 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
+Contracted CLI surface generated from [`docs/contracts/public-surface.json`](contracts/public-surface.json): **293 commands**, **850 flags**, **4 `--json` fields**, **627 config keys**, and **1137 registered error exit codes** (see [stability policy](STABILITY.md#what-stays-the-same-on-stable)).
 
 Run `gbrain <command> --help` for full usage, subcommands, and examples. For MCP tools, see [MCP tool reference](mcp/TOOL_REFERENCE.md) (starter surface) and [MCP tool catalog](TOOL_CATALOG.md) (full MCP catalog).
 
@@ -225,7 +225,7 @@ Flags listed below are the contracted flags tracked in `public-surface.json` (op
 | --- | --- | --- |
 | `gbrain notability-eval` | — | Run `gbrain notability-eval --help`. |
 | `gbrain notices` | — | Mute/unmute coaching notices; manage week-1 discovery tip |
-| `gbrain notify-backfill` | `--id`, `--limit`, `--min-weight`, `--sink` | Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). |
+| `gbrain notify-backfill` | `--facts`, `--id`, `--limit`, `--min-weight`, `--sink` | Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). |
 | `gbrain notify-drain` | — | Deliver every due notification now, once (a running `gbrain serve --http` does this every 10 s). |
 | `gbrain notify-retry` | `--sink` | Put deliveries that gave up (status failed) back in the queue, e.g. after fixing a token or inviting the app to the channel. |
 | `gbrain notify-status` | — | Outbound notification sinks (notify.sinks / GBRAIN_NOTIFY_SINKS): each sink, whether this host can deliver it, and the delivery queue by sink, event and status. |

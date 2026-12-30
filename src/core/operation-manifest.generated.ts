@@ -7279,7 +7279,7 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
     "outputRedaction": {
       "exempt": "local-only operator command: returns proposal ids and sink names only"
     },
-    "description": "Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). Highest weight first, at most `limit` (default 20); each sink's filter applies and a proposal already queued for a sink is skipped. Local-only. CLI: `gbrain notify-backfill --limit 10 [--min-weight 0.7] [--sink <name>] [--id <proposal id>] [--dry-run]`.",
+    "description": "Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). Highest weight first, at most `limit` (default 20); each sink's filter applies and a proposal already queued for a sink is skipped. Local-only. CLI: `gbrain notify-backfill --limit 10 [--min-weight 0.7] [--sink <name>] [--id <proposal id>] [--facts] [--dry-run]`. With `facts`, the pending fact replacement proposals instead (fact_proposal.created, oldest first; min_weight does not apply).",
     "params": {
       "sink": {
         "type": "string",
@@ -7292,6 +7292,10 @@ export const OPERATION_MANIFEST: OperationMeta[] = [
       "limit": {
         "type": "number",
         "description": "Most proposals to queue (default 20, cap 1000)."
+      },
+      "facts": {
+        "type": "boolean",
+        "description": "Queue pending fact replacement proposals (gbrain decide proposals) instead of take proposals."
       },
       "id": {
         "type": "number",

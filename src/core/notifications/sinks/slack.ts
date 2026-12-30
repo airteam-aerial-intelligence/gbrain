@@ -11,6 +11,9 @@
  *   email (users.info, users:read.email) becomes the reviewer, and the decision runs through the same
  *   takes_proposal_accept / takes_proposal_reject operations MCP callers use, as `end_user` with agent label
  *   `slack:<sink>`. A refused or already-decided click gets an ephemeral reply.
+ * - fact_proposal.* events (a newer fact makes an older one outdated) work the same way; their clicks accept or reject
+ *   through facts/proposal-supersede.ts, the write path `gbrain decide proposals` uses. An accept that would let a
+ *   less trusted fact replace a more trusted one is refused here: only the owner confirms that, on the brain host.
  *
  * Token: the Slack connector's bot token (`resolveApiToken('slack', token_env)`: the named variable, else
  * GBRAIN_CONNECTOR_SLACK_TOKEN, else the token saved with `gbrain connectors auth slack --token -`).
@@ -27,8 +30,11 @@ import { ALL_SOURCES } from '../../source-id.ts';
 import type { SinkConfig } from '../config.ts';
 import { deliveryOf, type OutboxRow } from '../outbox.ts';
 import { proposalPayload, readProposalRows } from '../emit.ts';
+import { emitFactProposalDecision, readFactProposal, type ProposalActor } from '../emit-facts.ts';
+import { applyProposalAction, rejectProposal } from '../../facts/proposal-supersede.ts';
 import { NonRetryableSinkError, type DeliveryOutcome, type NotificationSink, type SinkContext } from '../types.ts';
-import { renderProposalMessage } from './slack-blocks.ts';
+import type { FactProposalEventPayload } from '../types.ts';
+import { renderFactProposalMessage, renderProposalMessage } from './slack-blocks.ts';
 
 export const SLACK_INTERACTION_EVENT = 'slack.interaction';
 export const DEFAULT_SIGNING_SECRET_ENV = 'GBRAIN_SLACK_SIGNING_SECRET';
@@ -56,7 +62,8 @@ export function slackSettings(config: SinkConfig): SlackSinkSettings {
   };
 }
 
-export interface InteractionPayload { user_id: string; action: 'accept' | 'reject'; proposal_id: number; channel: string; message_ts: string | null }
+/** `target` is absent on a take proposal click. */
+export interface InteractionPayload { user_id: string; action: 'accept' | 'reject'; target?: 'fact'; proposal_id: number; channel: string; message_ts: string | null }
 
 const opByName = (name: string) => takeProposalOperations.find(op => op.name === name)!;
 
@@ -103,6 +110,48 @@ export function createSlackSink(config: SinkConfig, deps: { api?: (token: string
     return { status: 'delivered', delivery: { channel: ref.channel, ts: ref.ts } };
   }
 
+  const renderFact = (proposal: FactProposalEventPayload['fact_proposal'], hidden: boolean) =>
+    renderFactProposalMessage(proposal, { sink: config.name, interactive: settings.interactive, hidden, ...(settings.pageUrl ? { pageUrlTemplate: settings.pageUrl } : {}) });
+
+  async function deliverFactProposal(row: OutboxRow, ctx: SinkContext): Promise<DeliveryOutcome> {
+    const created = row.event === 'fact_proposal.created';
+    if (created && row.delivery?.ts) return { status: 'delivered', delivery: row.delivery };
+    const id = Number(row.subject.replace(/^fact_proposal:/, ''));
+    const read = Number.isSafeInteger(id) ? await readFactProposal(ctx.engine, id) : null;
+    if (!read) return { status: 'skipped', reason: 'proposal no longer exists' };
+    if (created) {
+      if (!read.shareable) return { status: 'skipped', reason: 'a fact of this proposal is missing or not world-visible' };
+      const posted = await apiFor(ctx).postMessage({ channel: settings.channel, ...renderFact(read.proposal, false) }).catch(fatal);
+      return { status: 'delivered', delivery: { channel: posted.channel, ts: posted.ts } };
+    }
+    const posted = await deliveryOf(ctx.engine, config.name, 'fact_proposal.created', row.subject);
+    const ref = posted?.status === 'delivered' ? posted.delivery : null;
+    if (!ref?.channel || !ref?.ts) return { status: 'skipped', reason: 'no posted message to update (the post shows the decision)' };
+    const decided = (row.payload as unknown as Partial<FactProposalEventPayload>).fact_proposal;
+    // The stored proposal has no reviewer column: the event carries who decided. It only names the status it was raised for.
+    const actor = decided?.status === read.proposal.status ? { acted_by: decided.acted_by, acted_via: decided.acted_via } : {};
+    await apiFor(ctx).updateMessage(String(ref.channel), String(ref.ts), renderFact({ ...read.proposal, ...actor }, !read.shareable)).catch(fatal);
+    return { status: 'delivered', delivery: { channel: ref.channel, ts: ref.ts } };
+  }
+
+  async function decideFactProposal(click: InteractionPayload, email: string, ctx: SinkContext, reply: (text: string, outcome: string) => Promise<DeliveryOutcome>): Promise<DeliveryOutcome> {
+    const id = click.proposal_id;
+    const actor: ProposalActor = { by: email, via: `slack:${config.name}` };
+    // A write that is still committing throws, so the queue retries the click and finds the outcome.
+    const result = click.action === 'accept' ? await applyProposalAction(ctx.engine, id, 'accept', ctx.config, undefined, { actor }) : await rejectProposal(ctx.engine, id, actor);
+    if (result.status === 'accepted' || result.status === 'rejected') return { status: 'delivered', delivery: { outcome: result.status, reviewer: email } };
+    if (result.status === 'stale') return reply(`Nothing was replaced: a fact in proposal #${id} changed since it was suggested.`, 'stale');
+    if (result.status === 'not_found') return reply(`Proposal #${id} no longer exists.`, 'not_found');
+    if (result.reason === 'confirmation_required') {
+      return reply(`Proposal #${id} was not accepted: the old fact is more trusted than the newer one, so the owner has to confirm it on the brain host (\`gbrain decide proposals accept ${id}\`).`, 'confirmation_required');
+    }
+    if (['accepted', 'rejected', 'stale', 'undone'].includes(result.reason ?? '')) {
+      await emitFactProposalDecision(ctx.engine, id, result.reason!);
+      return reply(`Proposal #${id} was already ${result.reason}.`, 'already_decided');
+    }
+    return reply(`Proposal #${id} was not ${click.action}ed: ${result.reason ?? result.status}`, 'refused');
+  }
+
   async function handleInteraction(row: OutboxRow, ctx: SinkContext): Promise<DeliveryOutcome> {
     const click = row.payload as unknown as InteractionPayload;
     const api = apiFor(ctx);
@@ -115,8 +164,9 @@ export function createSlackSink(config: SinkConfig, deps: { api?: (token: string
     const allowed = settings.allowedUsers.length > 0
       ? settings.allowedUsers.includes(user.id) || (!!user.email && settings.allowedUsers.map(u => u.toLowerCase()).includes(user.email.toLowerCase()))
       : await api.isChannelMember(settings.channel, user.id).catch(fatal);
-    if (!allowed || user.deleted || user.bot) return reply(`You can't review take proposals from this channel.`, 'refused_not_allowed');
+    if (!allowed || user.deleted || user.bot) return reply(`You can't review proposals from this channel.`, 'refused_not_allowed');
     if (!user.email) return reply(`gbrain could not read your email address from Slack, so it can't record you as the reviewer.`, 'refused_no_email');
+    if (click.target === 'fact') return decideFactProposal(click, user.email, ctx, reply);
     const ctxFor: OperationContext = {
       engine: ctx.engine, config: ctx.config, remote: false, dryRun: false, sourceId: ALL_SOURCES,
       logger: { info: ctx.log, warn: ctx.log, error: ctx.log },
@@ -142,6 +192,7 @@ export function createSlackSink(config: SinkConfig, deps: { api?: (token: string
     async deliver(row, ctx) {
       if (row.event === 'take_proposal.created') return postProposal(row, ctx);
       if (row.event === 'take_proposal.accepted' || row.event === 'take_proposal.rejected') return updateProposal(row, ctx);
+      if (row.event.startsWith('fact_proposal.')) return deliverFactProposal(row, ctx);
       if (row.event === SLACK_INTERACTION_EVENT) return handleInteraction(row, ctx);
       return { status: 'skipped', reason: `slack sink does not handle ${row.event}` };
     },

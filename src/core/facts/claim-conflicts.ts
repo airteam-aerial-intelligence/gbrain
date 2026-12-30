@@ -137,16 +137,17 @@ export async function runClaimConflicts(engine: BrainEngine, opts: { sourceIds?:
   for (const sourceId of sourceIds) {
     try {
       const { pairs, deferred } = await findClaimConflicts(engine, sourceId, maxPairs);
-      let written = 0;
+      const written: number[] = [];
       if (!dryRun) {
         for (const pair of pairs) {
           const id = await insertProposal(engine, { source_id: sourceId, sweep_id: sweepId, pair_index: pairIndex++, new_fact_id: pair.new_fact_id, old_fact_id: pair.old_fact_id,
             direction: 'new_supersedes_old', p_supersede: 1, threshold: null, proposal_floor: 1, model_resolved: null });
-          if (id !== null) written++;
+          if (id !== null) written.push(id);
         }
       }
-      sources.push({ source_id: sourceId, status: deferred > 0 ? 'partial' : 'complete', pairs, proposals_written: written,
-        already_proposed: dryRun ? 0 : pairs.length - written, deferred });
+      if (written.length > 0) await (await import('../notifications/emit-facts.ts')).emitFactProposalEvent(engine, 'fact_proposal.created', written);
+      sources.push({ source_id: sourceId, status: deferred > 0 ? 'partial' : 'complete', pairs, proposals_written: written.length,
+        already_proposed: dryRun ? 0 : pairs.length - written.length, deferred });
     } catch (error) {
       sources.push({ source_id: sourceId, status: 'failed', pairs: [], proposals_written: 0, already_proposed: 0, deferred: 0, error: error instanceof Error ? error.message : String(error) });
     }

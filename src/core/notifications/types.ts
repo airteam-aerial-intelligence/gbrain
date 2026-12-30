@@ -46,3 +46,15 @@ export interface ProposalEventPayload {
     acted_by: string | null; acted_at: string | null; acted_via: string | null; reason: string | null;
   };
 }
+
+/** The snapshot every fact_proposal.* event carries: `new_fact` makes `old_fact` outdated. */
+export interface FactProposalEventPayload {
+  event: string;
+  occurred_at: string;
+  fact_proposal: {
+    id: number; source_id: string; page_slug: string; status: string; p_supersede: number;
+    new_fact: { id: number; text: string | null; date: string | null };
+    old_fact: { id: number; text: string | null; date: string | null };
+    created_at: string; acted_at: string | null; acted_by: string | null; acted_via: string | null;
+  };
+}
