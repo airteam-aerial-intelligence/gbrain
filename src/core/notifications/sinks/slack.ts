@@ -14,14 +14,17 @@
  * - fact_proposal.* events (a newer fact makes an older one outdated) work the same way; their clicks accept or reject
  *   through facts/proposal-supersede.ts, the write path `gbrain decide proposals` uses. An accept that would let a
  *   less trusted fact replace a more trusted one is refused here: only the owner confirms that, on the brain host.
+ *   With `fact_page_channels`, they go to the Slack channel of the fact's page (page-channel.ts), and to `channel` when
+ *   the page has none or the app cannot post there. Members of the channel a message was posted in decide it.
  *
  * Token: the Slack connector's bot token (`resolveApiToken('slack', token_env)`: the named variable, else
  * GBRAIN_CONNECTOR_SLACK_TOKEN, else the token saved with `gbrain connectors auth slack --token -`).
  * Bot scopes: chat:write, users:read, users:read.email, channels:read (groups:read for a private channel).
  */
+import type { BrainEngine } from '../../engine.ts';
 import { resolveApiToken } from '../../connectors/credentials.ts';
 import { ConnectorAccessDeniedError, ConnectorAuthError } from '../../connectors/client.ts';
-import { slackApi, SlackChannelUnavailableError, type SlackApi } from '../../slack/client.ts';
+import { slackApi, SlackApiError, SlackChannelUnavailableError, type SlackApi } from '../../slack/client.ts';
 import { SLACK_CHANNEL_ID_RE } from '../../slack/source-config.ts';
 import { VERSION } from '../../../version.ts';
 import { OperationError, type OperationContext } from '../../ops/contract.ts';
@@ -30,10 +33,11 @@ import { ALL_SOURCES } from '../../source-id.ts';
 import type { SinkConfig } from '../config.ts';
 import { deliveryOf, type OutboxRow } from '../outbox.ts';
 import { proposalPayload, readProposalRows } from '../emit.ts';
-import { emitFactProposalDecision, readFactProposal, type ProposalActor } from '../emit-facts.ts';
+import { emitFactProposalDecision, factProposalSubject, readFactProposal, type ProposalActor } from '../emit-facts.ts';
 import { applyProposalAction, rejectProposal } from '../../facts/proposal-supersede.ts';
 import { NonRetryableSinkError, type DeliveryOutcome, type NotificationSink, type SinkContext } from '../types.ts';
 import type { FactProposalEventPayload } from '../types.ts';
+import { pageSlackChannel } from '../page-channel.ts';
 import { renderFactProposalMessage, renderProposalMessage } from './slack-blocks.ts';
 
 export const SLACK_INTERACTION_EVENT = 'slack.interaction';
@@ -45,6 +49,8 @@ export interface SlackSinkSettings {
   signingSecretEnv: string;
   interactive: boolean;
   allowedUsers: string[];
+  /** Post fact proposals in the Slack channel of the fact's page when it has one. */
+  factPageChannels: boolean;
   pageUrl?: string;
 }
 
@@ -58,12 +64,28 @@ export function slackSettings(config: SinkConfig): SlackSinkSettings {
     signingSecretEnv: typeof config.signing_secret_env === 'string' && config.signing_secret_env.trim() ? config.signing_secret_env.trim() : DEFAULT_SIGNING_SECRET_ENV,
     interactive: config.interactive !== false,
     allowedUsers: allowed,
+    factPageChannels: config.fact_page_channels === true,
     ...(typeof config.page_url === 'string' && config.page_url.trim() ? { pageUrl: config.page_url.trim() } : {}),
   };
 }
 
 /** `target` is absent on a take proposal click. */
 export interface InteractionPayload { user_id: string; action: 'accept' | 'reject'; target?: 'fact'; proposal_id: number; channel: string; message_ts: string | null }
+
+/** Slack errors that say this channel takes no message from the app, whatever the message is. */
+const CLOSED_CHANNEL_ERRORS = new Set(['is_archived', 'restricted_action', 'restricted_action_read_only_channel']);
+const channelClosed = (error: unknown) => error instanceof SlackChannelUnavailableError || (error instanceof SlackApiError && CLOSED_CHANNEL_ERRORS.has(error.slackError));
+
+/**
+ * True when a click in `channel` may decide the proposal: the sink's channel, or, for a fact proposal, the channel its
+ * message was posted in. The recorded delivery decides, so a later change of the page or the config keeps old buttons working.
+ */
+export async function clickChannelAllowed(engine: BrainEngine, sink: string, sinkChannel: string, click: Pick<InteractionPayload, 'target' | 'proposal_id' | 'channel'>): Promise<boolean> {
+  if (click.channel === sinkChannel) return true;
+  if (click.target !== 'fact') return false;
+  const posted = await deliveryOf(engine, sink, 'fact_proposal.created', factProposalSubject(click.proposal_id));
+  return posted?.status === 'delivered' && posted.delivery?.channel === click.channel;
+}
 
 const opByName = (name: string) => takeProposalOperations.find(op => op.name === name)!;
 
@@ -113,6 +135,21 @@ export function createSlackSink(config: SinkConfig, deps: { api?: (token: string
   const renderFact = (proposal: FactProposalEventPayload['fact_proposal'], hidden: boolean) =>
     renderFactProposalMessage(proposal, { sink: config.name, interactive: settings.interactive, hidden, ...(settings.pageUrl ? { pageUrlTemplate: settings.pageUrl } : {}) });
 
+  async function postFact(proposal: FactProposalEventPayload['fact_proposal'], ctx: SinkContext) {
+    const api = apiFor(ctx);
+    const message = renderFact(proposal, false);
+    const pageChannel = settings.factPageChannels ? await pageSlackChannel(ctx.engine, proposal.page_slug, proposal.source_id) : null;
+    if (pageChannel && pageChannel !== settings.channel) {
+      try {
+        return await api.postMessage({ channel: pageChannel, ...message });
+      } catch (error) {
+        if (!channelClosed(error)) return fatal(error);
+        ctx.log(`[notify] ${config.name}: cannot post in ${pageChannel}, the channel of ${proposal.page_slug}; using ${settings.channel}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    return await api.postMessage({ channel: settings.channel, ...message }).catch(fatal);
+  }
+
   async function deliverFactProposal(row: OutboxRow, ctx: SinkContext): Promise<DeliveryOutcome> {
     const created = row.event === 'fact_proposal.created';
     if (created && row.delivery?.ts) return { status: 'delivered', delivery: row.delivery };
@@ -121,7 +158,7 @@ export function createSlackSink(config: SinkConfig, deps: { api?: (token: string
     if (!read) return { status: 'skipped', reason: 'proposal no longer exists' };
     if (created) {
       if (!read.shareable) return { status: 'skipped', reason: 'a fact of this proposal is missing or not world-visible' };
-      const posted = await apiFor(ctx).postMessage({ channel: settings.channel, ...renderFact(read.proposal, false) }).catch(fatal);
+      const posted = await postFact(read.proposal, ctx);
       return { status: 'delivered', delivery: { channel: posted.channel, ts: posted.ts } };
     }
     const posted = await deliveryOf(ctx.engine, config.name, 'fact_proposal.created', row.subject);
@@ -156,14 +193,14 @@ export function createSlackSink(config: SinkConfig, deps: { api?: (token: string
     const click = row.payload as unknown as InteractionPayload;
     const api = apiFor(ctx);
     const reply = async (text: string, outcome: string): Promise<DeliveryOutcome> => {
-      await api.postEphemeral(settings.channel, click.user_id, text).catch(e => ctx.log(`[notify] ${config.name}: ephemeral reply failed: ${e instanceof Error ? e.message : String(e)}`));
+      await api.postEphemeral(click.channel, click.user_id, text).catch(e => ctx.log(`[notify] ${config.name}: ephemeral reply failed: ${e instanceof Error ? e.message : String(e)}`));
       return { status: 'delivered', delivery: { outcome } };
     };
-    if (click.channel !== settings.channel) return { status: 'skipped', reason: `click from channel ${click.channel}, sink posts to ${settings.channel}` };
+    if (!await clickChannelAllowed(ctx.engine, config.name, settings.channel, click)) return { status: 'skipped', reason: `click from channel ${click.channel}, where sink '${config.name}' did not post it` };
     const user = await api.userInfo(click.user_id).catch(fatal);
     const allowed = settings.allowedUsers.length > 0
       ? settings.allowedUsers.includes(user.id) || (!!user.email && settings.allowedUsers.map(u => u.toLowerCase()).includes(user.email.toLowerCase()))
-      : await api.isChannelMember(settings.channel, user.id).catch(fatal);
+      : await api.isChannelMember(click.channel, user.id).catch(fatal);
     if (!allowed || user.deleted || user.bot) return reply(`You can't review proposals from this channel.`, 'refused_not_allowed');
     if (!user.email) return reply(`gbrain could not read your email address from Slack, so it can't record you as the reviewer.`, 'refused_no_email');
     if (click.target === 'fact') return decideFactProposal(click, user.email, ctx, reply);

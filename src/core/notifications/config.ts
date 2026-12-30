@@ -39,7 +39,7 @@ export interface SinkConfig {
   /** Events delivered; default every event. */
   events?: NotificationEvent[];
   filter?: SinkFilter;
-  /** Type-specific keys (slack: channel, token_env, signing_secret_env, interactive, allowed_users, page_url). */
+  /** Type-specific keys (slack: channel, token_env, signing_secret_env, interactive, allowed_users, page_url, fact_page_channels). */
   [key: string]: unknown;
 }
 

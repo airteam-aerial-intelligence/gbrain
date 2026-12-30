@@ -73,12 +73,19 @@ Credentials never go in this config: a sink names the environment variables that
 | `token_env` | Variable holding the bot token. Default: the Slack connector's token (`GBRAIN_CONNECTOR_SLACK_TOKEN`, else the one saved with `gbrain connectors auth slack --token -`). |
 | `interactive` | Default `true`: Accept / Reject buttons. `false` posts and edits messages without buttons. |
 | `signing_secret_env` | Variable holding the app's signing secret, which verifies button clicks. Default `GBRAIN_SLACK_SIGNING_SECRET`. |
-| `allowed_users` | Who may decide, as Slack user ids or emails. Unset: any member of `channel`. |
+| `allowed_users` | Who may decide, as Slack user ids or emails. Unset: any member of the channel the message was posted in. |
 | `page_url` | Optional link for the page slug, with `{slug}` and `{source}` placeholders (an `https://` URL). |
+| `fact_page_channels` | Default `false`. `true` posts fact proposals in the Slack channel of the fact's page, see below. |
 
 One proposal posts one message (the outbox queues each event once per sink, and the posted channel and message ts
 are recorded, so re-runs and backfills never post it twice). A decision edits that message: the buttons are replaced
 by who decided, through which surface (`slack:<sink>`, `mcp:<client>`, `cli`) and when.
+
+With `fact_page_channels: true`, a `fact_proposal.created` message goes to the first channel in the `slack_channels`
+frontmatter of the fact's page, or of the nearest page above it in the slug, so the people working on an initiative
+review its facts. It goes to `channel` when no such page names a channel, when a finished initiative has released its
+channels, and when the app cannot post there (not invited, archived). Members of the channel the message was posted in
+decide it, unless `allowed_users` is set. Take proposals always go to `channel`.
 
 **Bot scopes:** `chat:write`, `users:read`, `users:read.email`, `channels:read` (and `groups:read` for a private
 channel). The app's **Interactivity Request URL** is `https://<your public host>/integrations/slack/interactions`.
