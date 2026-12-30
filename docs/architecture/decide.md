@@ -71,7 +71,9 @@ const result = await runDecide({
 
 Within one logical decision, mixed resolved model ids fail it (`mixed_model`).
 `on` refuses an `llm:` route whose path ignores structured output
-(`llm_capability`). Key presence never selects a provider.
+(`llm_capability`). Two kinds of route enforce it: openai-compatible recipes that
+declare `supports_structured_outputs`, and the native Anthropic models listed in
+the recipe. Key presence never selects a provider.
 
 ## Packing and runtime
 
