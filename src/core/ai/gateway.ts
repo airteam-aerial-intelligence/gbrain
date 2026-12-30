@@ -96,6 +96,7 @@ import { cachedQueryEmbedding, clearQueryEmbedCache, queryEmbedCacheKey, queryEm
 import { createGuardedGeneration, chatInvocation } from './guarded-generation.ts';
 import { callDeadline, EXPANSION_TIMEOUT_MS } from './call-deadline.ts';
 import { CHAT_RETRIES, sendUntilAccepted } from './chat-retry.ts';
+import { enforcesNativeSchema } from './native-schema.ts';
 installAiSdkWarningWriter();
 const guardedGeneration = createGuardedGeneration(() => DEFAULT_MAX_OUTPUT_TOKENS);
 const guardedExpansionCall = createGuardedGeneration(() => DEFAULT_MAX_OUTPUT_TOKENS, 'gateway.expand');
@@ -3156,12 +3157,14 @@ export interface ChatOpts {
    * JSON Schema the reply must conform to (#4863). Honored ONLY on
    * openai-compatible recipes that declare `supports_structured_outputs` —
    * backends that enforce `response_format: json_schema` server-side
-   * (Ollama's grammar-constrained decoding). Every other lane ignores the
-   * field, so native / claude-cli calls are byte-identical with or without
-   * it, and the reply still arrives as `text`: callers keep parsing and
-   * validating it themselves (see `jsonSchemaOutput`).
+   * (Ollama's grammar-constrained decoding) — and, when `native` is set, on
+   * native Anthropic models (`enforcesNativeSchema`). Every other lane ignores
+   * the field, so its calls are byte-identical with or without it, and the
+   * reply still arrives as `text`: callers keep parsing and validating it
+   * themselves (see `jsonSchemaOutput`). Set `native` only for a schema whose
+   * objects are all closed; Anthropic returns an open map empty.
    */
-  responseSchema?: { name: string; description?: string; schema: Record<string, unknown> };
+  responseSchema?: { name: string; description?: string; schema: Record<string, unknown>; native?: boolean };
   /** Caller purpose (`skillopt.judge`, …) stamped on the BudgetTracker ledger row. */
   purpose?: string;
   /**
@@ -3762,11 +3765,12 @@ async function chatAdmitted(opts: ChatOpts, admitted: {
   // honor json_schema. Gated on the recipe declaration so a backend that
   // would reject the schema is never sent one; a declared backend that
   // ignores it just returns unconstrained text, which the caller's parse
-  // lane already handles. Native + claude-cli lanes never see the field.
+  // lane already handles. A native Anthropic model gets it only when the
+  // caller asks (`native`); claude-cli and other native lanes never see it.
   // Remember schema rejection even when the caller must reserve its own retry.
   const output = opts.responseSchema
-    && recipe.implementation === 'openai-compatible'
-    && recipeSupportsStructuredOutputs(recipe)
+    && ((recipe.implementation === 'openai-compatible' && recipeSupportsStructuredOutputs(recipe))
+      || (opts.responseSchema.native === true && enforcesNativeSchema(recipe, modelId)))
     && !gw().structuredOutputRejected.has(recipe.id)
     ? jsonSchemaOutput(opts.responseSchema)
     : undefined;

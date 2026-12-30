@@ -15,7 +15,7 @@
  */
 import { createHash } from 'node:crypto';
 import { DEFAULT_TYPESAFE_PROVIDER, providerKind, isTypesafeAlias, type DecideConfig } from './config.ts';
-import { llmCapability, llmChatModel } from './providers/llm-structured.ts';
+import { enforcesAnswers, llmCapability, llmChatModel } from './providers/llm-structured.ts';
 import { PROTECTION_VERSION } from './protection.ts';
 import { REFERENCE_CALIBRATIONS, type ReferenceCalibration } from './reference-calibrations.ts';
 import { SLOT_SPECS } from './slots.ts';
@@ -187,7 +187,7 @@ export function resolveSlotPolicy(inputs: PolicyInputs): SlotPolicy {
   if (kind === 'none') return inactive('no_provider');
   if (kind === 'typesafe' && !inputs.hasTypesafeKey) return inactive('no_key');
   if (sc.mode === 'shadow') return base;
-  if (kind === 'llm' && llmCapability(provider) !== 'structured') return inactive('llm_capability');
+  if (kind === 'llm' && !enforcesAnswers(llmCapability(provider))) return inactive('llm_capability');
   if (threshold === undefined) return inactive('no_calibration');
   if (calibration && sc.threshold === undefined && calibration.pack_shape !== inputs.packShape) return inactive('pack_shape_mismatch');
   if (spec.harmful && !sc.forceOn) {
