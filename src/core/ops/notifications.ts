@@ -45,11 +45,12 @@ const notify_backfill: Operation = {
   writeInference: 'non_content',
   idempotent: true,
   outputRedaction: { exempt: 'local-only operator command: returns proposal ids and sink names only' },
-  description: 'Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). Highest weight first, at most `limit` (default 20); each sink\'s filter applies and a proposal already queued for a sink is skipped. Local-only. CLI: `gbrain notify-backfill --limit 10 [--min-weight 0.7] [--sink <name>] [--id <proposal id>] [--dry-run]`.',
+  description: 'Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). Highest weight first, at most `limit` (default 20); each sink\'s filter applies and a proposal already queued for a sink is skipped. Local-only. CLI: `gbrain notify-backfill --limit 10 [--min-weight 0.7] [--sink <name>] [--id <proposal id>] [--facts] [--dry-run]`. With `facts`, the pending fact replacement proposals instead (fact_proposal.created, oldest first; min_weight does not apply).',
   params: {
     sink: { type: 'string', description: 'Only this sink (default every sink that receives take_proposal.created).' },
     min_weight: { type: 'number', description: 'Only proposals with at least this weight.' },
     limit: { type: 'number', description: 'Most proposals to queue (default 20, cap 1000).' },
+    facts: { type: 'boolean', description: 'Queue pending fact replacement proposals (gbrain decide proposals) instead of take proposals.' },
     id: { type: 'number', description: 'Queue exactly this proposal (any status), e.g. to test a sink.' },
   },
   scope: 'admin',
@@ -63,7 +64,7 @@ const notify_backfill: Operation = {
     try {
       return await backfillCreated(ctx.engine, {
         ...(p.sink ? { sink: String(p.sink) } : {}), ...(minWeight !== undefined ? { minWeight } : {}),
-        ...(p.limit !== undefined ? { limit: Number(p.limit) } : {}), ...(id !== undefined ? { ids: [id] } : {}), dryRun: ctx.dryRun,
+        ...(p.limit !== undefined ? { limit: Number(p.limit) } : {}), ...(id !== undefined ? { ids: [id] } : {}), ...(p.facts === true ? { facts: true } : {}), dryRun: ctx.dryRun,
       });
     } catch (error) {
       throw opError('invalid_params', error instanceof Error ? error.message : String(error), `Check ${NOTIFY_SINKS_KEY} with gbrain notify-status.`);

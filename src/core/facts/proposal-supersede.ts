@@ -49,6 +49,7 @@ import { compareTrust, storedTrustTier, type TrustTier } from '../trust/tier.ts'
 import { lockedBeliefBatch } from '../belief/writers.ts';
 import { fileBodyMatchesStored, fileDatabaseDriftToken, mirrorFileBody, readStoredBody, type StoredBody } from './file-body-guard.ts';
 import { lossyRewriteRefusal } from '../lossy-rewrite.ts';
+import type { ProposalActor } from '../notifications/emit-facts.ts';
 
 export const DECIDE_PROPOSAL_OPERATION = 'decide_proposal';
 
@@ -81,7 +82,8 @@ export interface FenceState { slug: string; row_num: number; row: ParsedFact; pa
 export interface SupersedeState { old: FactFields; new: FactFields; fence: FenceState | null }
 
 export type ProposalAction = 'accept' | 'undo';
-export interface ProposalActionOptions { writeWaitMs?: number; confirmedTiers?: ConfirmedTiers }
+/** `actor`: who decided, for the notification sinks (default: the CLI, unnamed). */
+export interface ProposalActionOptions { writeWaitMs?: number; confirmedTiers?: ConfirmedTiers; actor?: ProposalActor }
 export interface ProposalActionResult {
   id: number;
   action: ProposalAction | 'reject';
@@ -629,9 +631,21 @@ async function managed(engine: BrainEngine): Promise<boolean> {
   return managedPersistenceEnabled(engine);
 }
 
+/** Tell the notification sinks what a decision reached. Loaded lazily: the emitter reads pairs through this module. */
+async function notifyDecision(engine: BrainEngine, result: ProposalActionResult, actor: ProposalActor = { by: null, via: 'cli' }): Promise<ProposalActionResult> {
+  await (await import('../notifications/emit-facts.ts')).emitFactProposalDecision(engine, result.id, result.status, actor);
+  return result;
+}
+
 /** Accept or undo one proposal through the brain's supersede write path. */
 export async function applyProposalAction(engine: BrainEngine, id: number, action: ProposalAction, config?: GBrainConfig,
   store: PairProposalStore = DECIDE_PROPOSAL_STORE, opts?: ProposalActionOptions): Promise<ProposalActionResult> {
+  const result = await decidePair(engine, id, action, config, store, opts);
+  return store === DECIDE_PROPOSAL_STORE ? notifyDecision(engine, result, opts?.actor) : result;
+}
+
+async function decidePair(engine: BrainEngine, id: number, action: ProposalAction, config: GBrainConfig | undefined,
+  store: PairProposalStore, opts?: ProposalActionOptions): Promise<ProposalActionResult> {
   const proposal = await store.get(engine, id);
   if (!proposal) return { id, action, status: 'not_found' };
   const want = action === 'accept' ? 'pending' : 'accepted';
@@ -647,9 +661,9 @@ export async function applyProposalAction(engine: BrainEngine, id: number, actio
   }
 }
 
-export async function rejectProposal(engine: BrainEngine, id: number): Promise<ProposalActionResult> {
+export async function rejectProposal(engine: BrainEngine, id: number, actor?: ProposalActor): Promise<ProposalActionResult> {
   const proposal = await getProposal(engine, id);
   if (!proposal) return { id, action: 'reject', status: 'not_found' };
-  if (await transitionProposal(engine, id, 'pending', 'rejected')) return { id, action: 'reject', status: 'rejected' };
+  if (await transitionProposal(engine, id, 'pending', 'rejected')) return notifyDecision(engine, { id, action: 'reject', status: 'rejected' }, actor);
   return { id, action: 'reject', status: 'refused', reason: (await getProposal(engine, id))?.status ?? 'not_found' };
 }

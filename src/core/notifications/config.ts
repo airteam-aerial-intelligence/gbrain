@@ -12,7 +12,11 @@ import type { BrainEngine } from '../engine.ts';
 export const NOTIFY_SINKS_KEY = 'notify.sinks';
 export const NOTIFY_SINKS_ENV = 'GBRAIN_NOTIFY_SINKS';
 
-export const NOTIFICATION_EVENTS = ['take_proposal.created', 'take_proposal.accepted', 'take_proposal.rejected'] as const;
+export const TAKE_PROPOSAL_EVENTS = ['take_proposal.created', 'take_proposal.accepted', 'take_proposal.rejected'] as const;
+/** A fact replacement proposal (decide_proposals), by the status it reached. */
+export const FACT_PROPOSAL_EVENTS = ['fact_proposal.created', 'fact_proposal.accepted', 'fact_proposal.rejected', 'fact_proposal.stale', 'fact_proposal.undone'] as const;
+export const NOTIFICATION_EVENTS = [...TAKE_PROPOSAL_EVENTS, ...FACT_PROPOSAL_EVENTS] as const;
+export type FactProposalEvent = typeof FACT_PROPOSAL_EVENTS[number];
 export type NotificationEvent = typeof NOTIFICATION_EVENTS[number];
 
 export interface SinkFilter {
@@ -118,6 +122,12 @@ export function sinkWantsEvent(sink: SinkConfig, event: NotificationEvent): bool
 
 /** The proposal fields a filter reads. */
 export interface FilterSubject { weight: number; kind: string; page_slug: string; holder: string; source_id: string }
+
+/** Fact proposals have no weight, kind or holder, so only the page and source filters apply to them. */
+export function factFilterMatches(filter: SinkFilter | undefined, subject: Pick<FilterSubject, 'page_slug' | 'source_id'>): boolean {
+  if (filter?.page_prefixes && !filter.page_prefixes.some(prefix => subject.page_slug.startsWith(prefix))) return false;
+  return !filter?.sources || filter.sources.includes(subject.source_id);
+}
 
 export function filterMatches(filter: SinkFilter | undefined, subject: FilterSubject): boolean {
   if (!filter) return true;

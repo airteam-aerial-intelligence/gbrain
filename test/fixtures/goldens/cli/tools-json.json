@@ -2,8 +2,8 @@
   "golden": {
     "exitCode": 0,
     "stderr": "",
-    "stdoutBytes": 406418,
-    "stdoutSha256": "4878dfbb1a6b882115ff3779b11c6eb0ed048257307510917f8aa0b4aab05f32",
+    "stdoutBytes": 406762,
+    "stdoutSha256": "f1e86d7c700fed88c0c62e0903d9ef08fd994b5b5b415e5bf05c66d38cfcf6f1",
     "toolNames": [
       "remember",
       "entity",
@@ -8045,12 +8045,13 @@
         "scope": "admin"
       },
       {
-        "description": "Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). Highest weight first, at most `limit` (default 20); each sink's filter applies and a proposal already queued for a sink is skipped. Local-only. CLI: `gbrain notify-backfill --limit 10 [--min-weight 0.7] [--sink <name>] [--id <proposal id>] [--dry-run]`.",
+        "description": "Queue take_proposal.created for proposals that are already pending, so the sinks post them (nothing posts the existing backlog on its own). Highest weight first, at most `limit` (default 20); each sink's filter applies and a proposal already queued for a sink is skipped. Local-only. CLI: `gbrain notify-backfill --limit 10 [--min-weight 0.7] [--sink <name>] [--id <proposal id>] [--facts] [--dry-run]`. With `facts`, the pending fact replacement proposals instead (fact_proposal.created, oldest first; min_weight does not apply).",
         "idempotent": true,
         "local_only": true,
         "mutating": true,
         "name": "notify_backfill",
         "parameters": {
+          "facts": "boolean?",
           "id": "number?",
           "limit": "number?",
           "min_weight": "number?",
@@ -8059,6 +8060,10 @@
         "required_scopes": [],
         "schema": {
           "properties": {
+            "facts": {
+              "description": "Queue pending fact replacement proposals (gbrain decide proposals) instead of take proposals.",
+              "type": "boolean"
+            },
             "id": {
               "description": "Queue exactly this proposal (any status), e.g. to test a sink.",
               "type": "number"
