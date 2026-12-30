@@ -95,6 +95,23 @@ describe('issue #1801 fix #3 — computeWedgedQueueCheck', () => {
     expect(check.message).toContain("'default'");
   });
 
+  it('leaves the default queue to the external_executor check when an external executor drains it; other queues still fail', async () => {
+    const withExecutor = (value: string | null) => Object.assign(Object.create(pgLike), { kind: 'postgres', getConfig: async () => value }) as BrainEngine;
+    await seed('default', 'facts-absorb', 'waiting');
+    await seed('default', 'facts-absorb', 'completed', { updatedAtSql: "now() - interval '20 hours'" });
+    const check = await computeWedgedQueueCheck(withExecutor('external'), { readWorkers: () => [] });
+    expect(check.status).toBe('ok');
+    expect(check.message).toContain('external executor');
+    expect((await computeWedgedQueueCheck(withExecutor(null), { readWorkers: () => [] })).status).toBe('fail');
+
+    await seed('other', 'cycle', 'waiting');
+    await seed('other', 'cycle', 'completed', { updatedAtSql: "now() - interval '20 min'" });
+    const both = await computeWedgedQueueCheck(withExecutor('external'), { readWorkers: () => [] });
+    expect(both.status).toBe('fail');
+    expect(both.message).toContain("'other'");
+    expect(both.message).not.toContain("'default'");
+  });
+
   // #3063: the check must not claim "worker alive" when no worker is
   // registered for the wedged queue, and must keep the original "worker
   // alive but stuck" wording when one genuinely is.

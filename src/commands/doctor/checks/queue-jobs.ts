@@ -323,8 +323,15 @@ export async function computeWedgedQueueCheck(
         });
       }
     }
+    // airteam: under jobs.executor = external no worker ever holds the default queue; the executor drains it on its
+    // own schedule. The external_executor check warns when a job there has really waited too long.
+    const external = wedged.some(w => w.queue === 'default')
+      && await (await import('../../../core/executor/config.ts')).readConfiguredExecutorKind(engine) === 'external';
+    const drained = external ? wedged.splice(wedged.findIndex(w => w.queue === 'default'), 1) : [];
     if (wedged.length === 0) {
-      return { name: 'wedged_queue', status: 'ok', message: 'No wedged queues' };
+      return { name: 'wedged_queue', status: 'ok', message: drained.length
+        ? `No wedged queues; ${drained[0]!.label} waits for the external executor's next run (see external_executor)`
+        : 'No wedged queues' };
     }
     // The verify-step doctor of an engine graduation runs on the fenced target before any worker may
     // start, so waiting jobs carried from the quiesced source cannot have progressed yet.

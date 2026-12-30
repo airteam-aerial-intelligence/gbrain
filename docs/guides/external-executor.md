@@ -37,6 +37,9 @@ In external mode:
 - Finishing an initiative and binding a Slack channel to one still queue a job,
   as does a large sync that defers its link extraction. The executor runs these
   through the phase `jobs_drain`, so schedule it every few minutes.
+- `gbrain doctor` does not report the `default` queue as wedged while a job waits
+  for the next `jobs_drain`. The `external_executor` check warns once one has
+  waited over 6 hours.
 
 ## Credentials
 
