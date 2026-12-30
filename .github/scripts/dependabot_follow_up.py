@@ -60,13 +60,14 @@ def shown(runtime: Runtime) -> str:
     return ".".join(map(str, runtime))
 
 
-def fits(file: str, python: Runtime) -> bool:
-    """Whether this wheel installs on that Python in our images (Linux, x86-64)."""
+def fits(file: str, python: Runtime, alpine: bool = False) -> bool:
+    """Whether this wheel installs on that Python in our images (Linux, x86-64); Alpine has its own wheels."""
     parts = file.removesuffix(".whl").split("-")
     if not file.endswith(".whl") or len(parts) < 5:
         return False
     tags, abis, platforms = (part.split(".") for part in parts[-3:])
-    if not any(p == "any" or (p.endswith("_x86_64") and p.startswith(("manylinux", "linux"))) for p in platforms):
+    systems = ("musllinux" if alpine else "manylinux", "linux")
+    if not any(p == "any" or (p.endswith("_x86_64") and p.startswith(systems)) for p in platforms):
         return False
     major, minor = python
     if "none" in abis and any(tag in (f"py{major}", f"py{major}{minor}", f"cp{major}{minor}") for tag in tags):
@@ -89,12 +90,15 @@ def locked(text: str) -> list[Package]:
 
 def pinned(text: str) -> list[tuple[str, str]]:
     """Names and versions of a requirements.txt."""
-    return re.findall(r"^\s*([A-Za-z0-9._-]+)(?:\[[^]]*\])?\s*==\s*([A-Za-z0-9.!+_-]+)", text, re.M)
+    return re.findall(r"^\s*([A-Za-z0-9._-]+)(?:\[[^]]*\])?\s*==\s*([A-Za-z0-9.!+_-]+\*?)", text, re.M)
 
 
 @functools.cache
 def release(name: str, version: str | None = None) -> Package | None:
-    """A release on PyPI, the newest one without VERSION."""
+    """A release on PyPI, the newest one without VERSION, or the newest one of a line such as `2.3.*`."""
+    line = version.removesuffix("*") if version and version.endswith(".*") else None
+    if line:
+        version = None
     path = "/".join(urllib.parse.quote(part) for part in (name, version) if part)
     try:
         # The address is always https with a fixed host.
@@ -105,10 +109,20 @@ def release(name: str, version: str | None = None) -> Package | None:
         if error.code == 404:
             return None
         raise
+    if line:
+        same_line = re.compile(re.escape(line[:-1]) + r"(\.\d+)*")
+        usable = {v: [f for f in files if not f["yanked"]] for v, files in found["releases"].items()}
+        good = {v: files for v, files in usable.items() if files and same_line.fullmatch(v)}
+        if not good:
+            return None
+        newest = max(good, key=order)
+        return Package(name, newest, tuple(f["filename"] for f in good[newest]))
     return Package(name, found["info"]["version"], tuple(f["filename"] for f in found["urls"] if not f["yanked"]))
 
 
-def missing(packages: list[Package], old: Runtime, new: Runtime, newest: Any = release) -> list[str]:
+def missing(
+    packages: list[Package], old: Runtime, new: Runtime, newest: Any = release, alpine: bool = False
+) -> list[str]:
     """The packages that have a build for OLD and none for NEW, neither in use nor in their newest release."""
     versions: dict[str, list[Package]] = {}
     for package in packages:
@@ -116,12 +130,12 @@ def missing(packages: list[Package], old: Runtime, new: Runtime, newest: Any = r
     found = []
     for name, used in sorted(versions.items()):
         # Without a build for the present Python it is built from source, or for another system only.
-        if not any(fits(file, old) for package in used for file in package.files):
+        if not any(fits(file, old, alpine) for package in used for file in package.files):
             continue
-        if any(fits(file, new) for package in used for file in package.files):
+        if any(fits(file, new, alpine) for package in used for file in package.files):
             continue
         latest = newest(name)
-        if latest and not any(fits(file, new) for file in latest.files):
+        if latest and not any(fits(file, new, alpine) for file in latest.files):
             now = ", ".join(sorted({package.version for package in used}))
             found.append(f"`{name}` (in use: {now}, newest: {latest.version})")
     return found
@@ -238,10 +252,12 @@ def held_up(repo: str, folder: str, base: str, kind: str, old: Runtime, new: Run
                     {n: max(used[same(n)], key=order) for n in direct if same(n) in used}, old[0], new[0]
                 )
         return []
+    image = content(repo, f"{folder}Dockerfile", base) or ""
+    alpine = bool(re.search(r"^FROM (?:--platform=\S+ )?\S*python:\S*alpine", image, re.M))
     if lock := content(repo, f"{folder}uv.lock", base):
-        return missing(locked(lock), old, new)
+        return missing(locked(lock), old, new, alpine=alpine)
     pins = pinned(content(repo, f"{folder}requirements.txt", base) or "")
-    return missing([package for name, version in pins if (package := release(name, version))], old, new)
+    return missing([package for name, version in pins if (package := release(name, version))], old, new, alpine=alpine)
 
 
 # ── leftovers ───────────────────────────────────────────────────────────
@@ -256,6 +272,7 @@ def reaches(have: str, want: str) -> bool:
     plain = re.compile(r"v?\d+(\.\d+)*")
     if have == want:
         return True
+    have, want = have.removesuffix(".*"), want.removesuffix(".*")
     if not plain.fullmatch(have) or not plain.fullmatch(want):
         return False
     old, new = order(want), order(have)
@@ -307,14 +324,19 @@ def covered(name: str, before: str, after: str, base: str, updated: set[str]) ->
     return True if changed else None
 
 
+def made_by(commit: dict[str, Any], logins: set[str]) -> bool:
+    """Whether GitHub made this commit for one of LOGINS. Anybody can write another author into a commit of
+    their own, and sign it, but only GitHub signs as this committer."""
+    author, committer = ((commit.get(who) or {}).get("login") for who in ("author", "committer"))
+    return author in logins and committer == "web-flow" and commit["commit"]["verification"]["verified"]
+
+
 def is_leftover(repo: str, number: int, base: str) -> bool:
     """Whether BASE has every version that Dependabot's commit brings."""
     first, *later = pages(f"repos/{repo}/pulls/{number}/commits")
     # Closing drops what others added. Carrier's fixes were for this update, which BASE has without them.
     machines = {DEPENDABOT, UPDATER, os.environ.get("CARRIER_BOT", "")}
-    if any((commit["author"] or {}).get("login") not in machines for commit in later):
-        return False
-    if (first["author"] or {}).get("login") != DEPENDABOT or not first["commit"]["verification"]["verified"]:
+    if not made_by(first, {DEPENDABOT}) or not all(made_by(commit, machines) for commit in later):
         return False
     names = re.findall(r"^- dependency-name: ['\"]?(.+?)['\"]?$", first["commit"]["message"], re.M)
     updated = {same(name) for name in names}
@@ -393,7 +415,25 @@ def wait(repo: str, base: str, pull: dict[str, Any], dry: bool) -> str | None:
         # With a conflict carrier merges BASE itself.
         write(f"{RETURNED}\nAll packages support the new version now. Carrier gets this pull request again.")
         api(f"repos/{repo}/issues/{number}/labels/{LABEL}", "-X", "DELETE")
+        if pull["mergeable"] is not False:
+            start_checks(repo, pull)
     return "handed back to carrier: all packages support it now"
+
+
+def start_checks(repo: str, pull: dict[str, Any]) -> None:
+    """GitHub merges BASE into the branch in the background, and starts no checks for it."""
+    for _ in range(12):
+        time.sleep(5)
+        if api(f"repos/{repo}/pulls/{pull['number']}")["head"]["sha"] != pull["head"]["sha"]:
+            break
+    for workflow in os.environ.get("CI_ON_PULL", "").split():
+        done = gh_run("workflow", "run", workflow, "-R", repo, "--ref", pull["head"]["ref"])
+        if done.returncode:
+            raise RuntimeError(f"GitHub did not start {workflow} on {pull['head']['ref']}: {done.stderr.strip()}")
+
+
+def gh_run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["gh", *args], capture_output=True, text=True)
 
 
 def look(repo: str, base: str, number: int, dry: bool) -> str | None:
@@ -420,7 +460,7 @@ def main() -> int:
     repo, base, dry = os.environ["GH_REPO"], os.environ["BASE"], "--dry-run" in sys.argv
     failed = False
     for pull in pages(f"repos/{repo}/pulls?state=open&base={base}"):
-        if pull["user"]["login"] != DEPENDABOT:
+        if (pull["user"] or {}).get("login") != DEPENDABOT:
             continue
         try:
             done = look(repo, base, pull["number"], dry)
