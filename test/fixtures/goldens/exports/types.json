@@ -3914,7 +3914,7 @@
           "model?: string | undefined",
           "providerOptions?: Record<string, Record<string, unknown>> | undefined",
           "purpose?: string | undefined",
-          "responseSchema?: { name: string; description?: string; schema: Record<string, unknown>; } | undefined",
+          "responseSchema?: { name: string; description?: string; schema: Record<string, unknown>; native?: boolean; } | undefined",
           "seed?: number | undefined",
           "system?: string | undefined",
           "temperature?: number | undefined",
